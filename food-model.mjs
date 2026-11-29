@@ -76,25 +76,7 @@ export function handleFoodModel(url,method,res,db,user,body){
   const recipes=db.prepare('SELECT * FROM food_recipes WHERE product_id IS NOT NULL').all().map(r=>costed(db,r));
   out(res,200,{linked_recipes:recipes});return true;
  }
- if(method==='POST'&&p[0]==='recipes'&&p[2]==='publish'){
-  const draft=lookup(db,p[1]);if(!draft)fail(404,'Recipe not found.');
-  if(draft.product_id)fail(409,'This recipe is already linked to a POS menu item.');
-  const costing=costed(db,draft);
-  if(costing.cost_per_serve_minor==null)fail(409,'Complete the ingredient costs before publishing a menu item.');
-  const record=body||{},name=label(record.name,'menu item name'),category=label(record.category,'category');
-  const price=integer(record.priceMinor,1,1000000000,'selling price');
-  if(!db.prepare('SELECT id FROM categories WHERE name=? AND active=1').get(category))fail(400,'Select an existing active menu category.');
-  if(db.prepare('SELECT id FROM products WHERE name=? COLLATE NOCASE AND active=1').get(name))fail(409,'An active menu item with this name already exists.');
-  const productId=randomUUID();
-  db.exec('BEGIN IMMEDIATE');
-  try{
-    db.prepare('INSERT INTO products(id,name,category,price,active) VALUES(?,?,?,?,1)').run(productId,name,category,price);
-    db.prepare('UPDATE food_recipes SET product_id=?,updated_at=? WHERE id=?').run(productId,new Date().toISOString(),draft.id);
-    audit(db,user,'recipe',draft.id,'published_to_pos');
-    db.exec('COMMIT');
-  }catch(e){db.exec('ROLLBACK');throw e;}
-  out(res,201,{product_id:productId,recipe:costed(db,lookup(db,draft.id))});return true;
- }
+ if(p[0]==='recipes'&&p[2]==='publish')fail(410,'Create a menu item in the Menu Item Editor and select an approved recipe.');
  if(!['POST','PATCH'].includes(method)||!['ingredients','recipes'].includes(p[0]))fail(405,'This action is not supported.');
  const record=body||{};
  if(p[0]==='ingredients'){
