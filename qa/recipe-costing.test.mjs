@@ -108,13 +108,13 @@ test('trial recipe costs manual ingredients without purchasing records and later
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM manual_recipe_cost_lines').get().n,0);
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM food_recipe_components').get().n,1);
 });
-test('a manual-only trial recipe is publishable with authoritative cost',()=>{
+test('direct recipe publishing is disabled for draft and approved recipes',()=>{
  const d=db();d.exec("ALTER TABLE products ADD COLUMN category TEXT;CREATE TABLE categories(id TEXT PRIMARY KEY,name TEXT,active INTEGER);INSERT INTO categories VALUES('burgers','Burgers',1)");
  const input={name:'Pineapple trial',yieldQuantity:1,lines:[{manual:true,manualName:'Pineapple rings',lineType:'ingredient',quantity:1,unitUsed:'each',manualPackQuantity:6,manualPackUnit:'each',manualPackCostMinor:6000}]};
  const created=call(d,'','POST',input);assert.equal(created.status,201);const id=created.data.recipe.id;
  const res={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};
  handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+id+'/publish'),'POST',res,d,owner,{name:'Pineapple Burger',category:'Burgers',priceMinor:18000});
- assert.equal(res.status,201);assert.equal(res.data.recipe.cost_per_serve_minor,1000);assert.equal(d.prepare('SELECT COUNT(*) AS n FROM products').get().n,1);
+ assert.equal(res.status,410);assert.equal(call(d,'/'+id).data.recipe.cost_per_serve_minor,1000);assert.equal(call(d,'/'+id,'PATCH',{...input,status:'Approved'}).status,200);handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+id+'/publish'),'POST',res,d,owner,{name:'Pineapple Burger',category:'Burgers',priceMinor:18000});assert.equal(res.status,410);assert.equal(d.prepare('SELECT COUNT(*) AS n FROM products').get().n,0);
 });
 test('manual costing rejects mismatched units, missing prices and unauthorized access',()=>{
  const d=db(),base={name:'Trial',yieldQuantity:1,lines:[{manual:true,manualName:'Sauce',lineType:'ingredient',quantity:20,unitUsed:'g',manualPackQuantity:1,manualPackUnit:'kg',manualPackCostMinor:10000}]};
