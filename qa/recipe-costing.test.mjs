@@ -3,7 +3,7 @@ import {migrateFoodModel,handleFoodModel} from '../food-model.mjs';import {migra
 import {migrateSaleCosts,snapshotSaleCost} from '../sales-costs.mjs';
 import {consumptionFromSnapshots} from '../stock-math.mjs';
 function db(){const d=new DatabaseSync(':memory:');d.exec('PRAGMA foreign_keys=ON;CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);');migrateFoodModel(d);migratePurchasing(d);migrateRecipeCosting(d);return d}
-const owner={id:'owner',role:'Owner',permissions:new Set(['operations.recipes','operations.costing'])};
+const owner={id:'owner',tenantId:'recipe-test-tenant',role:'Owner',permissions:new Set(['operations.recipes','operations.costing'])};
 function call(d,path,method='GET',body={},user=owner){const res={writeHead(status){this.status=status},end(s){this.data=JSON.parse(s)}};handleRecipeCosting(new URL('http://localhost/v5/api/recipe-costing'+path),method,res,d,user,body);return res}
 test('purchasing costs and multiple menu links recalculate, existing sales snapshots stay immutable',()=>{
  const d=db();d.exec("INSERT INTO products(id,name,active,price) VALUES('one','Single',1,17000),('two','Set',1,25000);CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY,per_item_cost_minor INTEGER)");
@@ -147,3 +147,5 @@ test('mixed manual ingredient, purchasing item and manual packaging keep entered
  assert.equal(current.total_cost_minor,2700);assert.deepEqual(current.lines.map(x=>x.name),['Pineapple','Bacon','Trial box']);
  const legacy={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+created.data.recipe.id),'GET',legacy,d,owner,{});assert.equal(legacy.status,200);assert.equal(legacy.data.recipe.total_cost_minor,2700);assert.equal(legacy.data.recipe.has_manual_lines,true);
 });
+
+test('independent catalogue persists measured portions and isolates catalogue reads',()=>{const d=db();const line={manual:true,manualName:'Cheese',lineType:'ingredient',quantity:2,unitUsed:'each',manualPackQuantity:1,manualPackUnit:'kg',manualEachQuantity:10,manualEachUnit:'g',manualPackCostMinor:35000};const body={name:'Cheese burger',yieldQuantity:1,lines:[line]};assert.equal(call(d,'','POST',body,{...owner,tenantId:undefined}).status,403);const saved=call(d,'','POST',body);assert.equal(saved.status,201);assert.equal(saved.data.recipe.cost_per_serve_minor,700);assert.equal(call(d,'','POST',{...body,name:'Double cheese'}).status,201);assert.equal(call(d,'/ingredients').data.ingredients.length,1);assert.equal(call(d,'/ingredients','GET',{}, {...owner,tenantId:'other'}).data.ingredients.length,0);assert.equal(d.prepare('SELECT count(*) AS n FROM food_ingredients').get().n,0);d.close()});
