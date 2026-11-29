@@ -45,9 +45,9 @@ assert.equal(invoke(handleFoodModel,'/v5-test/api/food-model/ingredients','GET',
 assert.equal(invoke(handleFoodModel,'/v5-test/api/food-model/ingredients/'+ingredientId,'PATCH',{name:'Fresh beef',packQuantity:1,packUnit:'L',packCostMinor:40000}).status,409);
 db.prepare('INSERT INTO categories VALUES(?,?,?)').run('c1','Burgers',1);
 const published=invoke(handleFoodModel,'/v5-test/api/food-model/recipes/'+rid+'/publish','POST',{name:'My Single Burger',category:'Burgers',priceMinor:19000});
-assert.equal(published.status,201);
-assert.equal(db.prepare('SELECT price FROM products WHERE id=?').get(published.data.product_id).price,19000);
-assert.equal(invoke(handleFoodModel,'/v5-test/api/food-model/recipes/'+rid+'/publish','POST',{name:'My Single Burger',category:'Burgers',priceMinor:19000}).status,409);
-console.log('PASS explicit recipe-to-POS publish, audited and duplicate protected');
+assert.equal(published.status,410);
+assert.equal(db.prepare('SELECT COUNT(*) AS n FROM products').get().n,0);
+assert.equal(invoke(handleFoodModel,'/v5-test/api/food-model/recipes/'+rid+'/publish','POST',{name:'My Single Burger',category:'Burgers',priceMinor:19000}).status,410);
+console.log('PASS direct recipe-to-POS publishing blocked without creating products');
 console.log('PASS V3-derived ingredients, kg-to-g conversion, packaging/waste, live recosting and access control');
 db.close();
