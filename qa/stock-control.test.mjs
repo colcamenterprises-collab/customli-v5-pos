@@ -253,7 +253,7 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
  migrateSaleCosts(db);
  const recipeRes={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};
  handleRecipeCosting(new URL('https://example.test/v5/api/recipe-costing'),'POST',recipeRes,db,owner,{
-  name:'Test Burger',yieldQuantity:1,yieldUnit:'burger',productIds:['burger'],
+  name:'Test Burger',status:'Approved',yieldQuantity:1,yieldUnit:'burger',productIds:['burger'],
   lines:[{itemId:'beef',lineType:'ingredient',quantity:90,unitUsed:'g',wastePercent:0}]
  });
  assert.equal(recipeRes.status,201,'Recipe configured with a purchasing-linked ingredient');
