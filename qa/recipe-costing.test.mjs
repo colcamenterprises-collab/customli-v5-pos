@@ -42,7 +42,7 @@ test('nested import is atomic and retains historical values separately',()=>{
 test('checkout snapshots use purchasing and packaging cost for every linked menu item',()=>{
  const d=db();d.exec("CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO products VALUES('set','Set',1,22000);INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('beef','Beef','g',1,'kg',30000,'2026-11-19'),('box','Box','each',100,'each',10000,'2026-11-19')");
  migrateSaleCosts(d);
- assert.equal(call(d,'','POST',{name:'Set recipe',yieldQuantity:1,productIds:['set'],lines:[{itemId:'beef',lineType:'ingredient',quantity:90,unitUsed:'g'},{itemId:'box',lineType:'packaging',quantity:1,unitUsed:'each'}]}).status,201);
+ assert.equal(call(d,'','POST',{name:'Set recipe',status:'Approved',yieldQuantity:1,productIds:['set'],lines:[{itemId:'beef',lineType:'ingredient',quantity:90,unitUsed:'g'},{itemId:'box',lineType:'packaging',quantity:1,unitUsed:'each'}]}).status,201);
  d.exec("INSERT INTO order_items VALUES('sale-1'),('sale-2')");snapshotSaleCost(d,'sale-1','set',1);
  assert.equal(d.prepare("SELECT per_item_cost_minor FROM order_item_cost_snapshots WHERE order_item_id='sale-1'").get().per_item_cost_minor,2800);
  d.exec("UPDATE food_ingredients SET pack_cost_minor=40000 WHERE id='beef'");snapshotSaleCost(d,'sale-2','set',1);
@@ -52,7 +52,7 @@ test('checkout snapshots use purchasing and packaging cost for every linked menu
 test('sale-time modifier removals reduce stock usage and additions increase it',()=>{
  const d=db();d.exec("CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO products VALUES('burger','Burger',1,10000);INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('pickle','Pickles','g',1000,'g',1000,'2026-11-20'),('cheese','Cheese','g',1000,'g',2000,'2026-11-20');INSERT INTO modifier_options VALUES('no-pickle'),('extra-cheese')");
  migrateSaleCosts(d);
- const recipe=call(d,'','POST',{name:'Burger',yieldQuantity:1,productIds:['burger'],lines:[{itemId:'pickle',lineType:'ingredient',quantity:10,unitUsed:'g'}]});assert.equal(recipe.status,201);
+ const recipe=call(d,'','POST',{name:'Burger',status:'Approved',yieldQuantity:1,productIds:['burger'],lines:[{itemId:'pickle',lineType:'ingredient',quantity:10,unitUsed:'g'}]});assert.equal(recipe.status,201);
  d.exec("INSERT INTO order_items VALUES('sale-line');INSERT INTO order_item_modifiers VALUES('sale-line','no-pickle','No pickles',1),('sale-line','extra-cheese','Extra cheese',1);INSERT INTO food_modifier_ingredients VALUES('no-pickle','pickle',-10),('extra-cheese','cheese',15)");
  snapshotSaleCost(d,'sale-line','burger',2);
  const sale=d.prepare('SELECT order_item_id,quantity,complete,reason,components_json FROM order_item_cost_snapshots WHERE order_item_id=?').get('sale-line');
@@ -89,7 +89,8 @@ test('bulk bacon purchase costs a recipe portion measured in milligrams without 
 
 test('trial recipe costs manual ingredients without purchasing records and later links a chosen item',()=>{
  const d=db();d.exec("INSERT INTO products VALUES('pineapple-burger','Pineapple Burger',1,18000);CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY,per_item_cost_minor INTEGER)");
- const trial={name:'Pineapple test',status:'Draft',yieldQuantity:1,productIds:['pineapple-burger'],lines:[{manual:true,manualName:'Pineapple rings',manualBrand:'Trial',manualSupplier:'Local market',lineType:'ingredient',quantity:1,unitUsed:'each',wastePercent:10,manualPackQuantity:6,manualPackUnit:'each',manualEachQuantity:1,manualEachUnit:'each',manualPackCostMinor:6000,notes:'Test portion'}]};
+ const trial={name:'Pineapple test',status:'Draft',yieldQuantity:1,productIds:[],lines:[{manual:true,manualName:'Pineapple rings',manualBrand:'Trial',manualSupplier:'Local market',lineType:'ingredient',quantity:1,unitUsed:'each',wastePercent:10,manualPackQuantity:6,manualPackUnit:'each',manualEachQuantity:1,manualEachUnit:'each',manualPackCostMinor:6000,notes:'Test portion'}]};
+ assert.equal(call(d,'','POST',{...trial,productIds:['pineapple-burger']}).status,400);
  const saved=call(d,'','POST',trial);assert.equal(saved.status,201);const id=saved.data.recipe.id;
  assert.equal(saved.data.recipe.cost_per_serve_minor,1111);assert.equal(saved.data.recipe.lines[0].cost_source,'manual estimate');
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM food_ingredients').get().n,0);
@@ -98,11 +99,11 @@ test('trial recipe costs manual ingredients without purchasing records and later
  assert.equal(call(d,'/'+id).data.recipe.lines[0].name,'Pineapple rings');
  const legacyRead=(path,method='GET',body={})=>{const res={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model'+path),method,res,d,owner,body);return res};
  const legacyCost=legacyRead('/recipes/'+id);assert.equal(legacyCost.status,200);assert.equal(legacyCost.data.recipe.cost_per_serve_minor,1111);assert.equal(legacyCost.data.recipe.cost_status,'calculated');assert.equal(legacyCost.data.recipe.has_manual_lines,true);
- assert.equal(legacyRead('/menu-costing').data.linked_recipes[0].cost_per_serve_minor,1111);
+ assert.equal(legacyRead('/menu-costing').data.linked_recipes.length,0);
  migrateRecipeCosting(d);assert.equal(d.prepare('SELECT COUNT(*) AS n FROM manual_recipe_cost_lines').get().n,1);
  d.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('pineapple','Pineapple rings','each',6,'each',7200,'2026-11-20')");
  const legacy={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+id),'PATCH',legacy,d,owner,{name:'Pineapple test',yieldQuantity:1,components:[{ingredientId:'pineapple',quantity:1}]});assert.equal(legacy.status,409);
- const linked=call(d,'/'+id,'PATCH',{...trial,status:'Tested',lines:[{itemId:'pineapple',lineType:'ingredient',quantity:1,unitUsed:'each',wastePercent:10}]});
+ const linked=call(d,'/'+id,'PATCH',{...trial,status:'Approved',productIds:['pineapple-burger'],lines:[{itemId:'pineapple',lineType:'ingredient',quantity:1,unitUsed:'each',wastePercent:10}]});
  assert.equal(linked.status,200);assert.equal(linked.data.recipe.cost_per_serve_minor,1320);
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM manual_recipe_cost_lines').get().n,0);
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM food_recipe_components').get().n,1);
@@ -127,7 +128,7 @@ test('manual costing rejects mismatched units, missing prices and unauthorized a
 test('manual trial cost is snapshotted for past sales',()=>{
  const d=db();d.exec("CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO products VALUES('trial','Trial burger',1,18000)");
  migrateSaleCosts(d);
- const body={name:'Trial burger',yieldQuantity:1,productIds:['trial'],lines:[{manual:true,manualName:'Pineapple',lineType:'ingredient',quantity:1,unitUsed:'each',manualPackQuantity:6,manualPackUnit:'each',manualPackCostMinor:6000}]};
+ const body={name:'Trial burger',status:'Approved',yieldQuantity:1,productIds:['trial'],lines:[{manual:true,manualName:'Pineapple',lineType:'ingredient',quantity:1,unitUsed:'each',manualPackQuantity:6,manualPackUnit:'each',manualPackCostMinor:6000}]};
  assert.equal(call(d,'','POST',body).status,201);
  d.exec("INSERT INTO order_items VALUES('sale-1'),('sale-2')");snapshotSaleCost(d,'sale-1','trial',1);
  const id=d.prepare("SELECT id FROM food_recipes WHERE name='Trial burger'").get().id;
