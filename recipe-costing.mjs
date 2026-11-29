@@ -34,7 +34,7 @@ export function costRecipe(db,recipe){
  const costed=[...lines,...manual].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||a.line_type.localeCompare(b.line_type)||a.row_index-b.row_index).map(l=>{const purchase=units[l.pack_unit],used=units[l.unit_used],contents=units[l.each_unit];const multi=l.pack_unit==='each'&&l.each_unit!=='each'&&!!contents;const portion=!l.item_id&&l.pack_unit!=='each'&&l.each_unit!=='each'&&contents?.[0]===purchase?.[0]&&l.unit_used==='each';
   const base=multi?contents[0]:purchase?.[0],valid=!!used&&(used[0]===base||multi&&l.unit_used==='each'||portion);const quantityBase=valid?((multi&&l.unit_used==='each'||portion)?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
   const price=valid&&packBase>0?(l.item_id?(l.manual_unit_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):Math.round(quantityBase*l.manual_unit_cost_minor)):(l.manual_line_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):l.manual_line_cost_minor)):null;
-  return {...l,quantity_base:quantityBase,cost_minor:price===null?null:Math.round(price*(1+l.waste_percent/100)),cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
+  return {...l,quantity_base:quantityBase,cost_minor:price===null?null:(!l.item_id&&l.line_type==='ingredient'?(l.waste_percent>=100?null:Math.round(price/(1-l.waste_percent/100))):Math.round(price*(1+l.waste_percent/100))),cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
  });
  const complete=costed.length>0&&costed.every(l=>l.cost_minor!==null),base=complete?costed.reduce((sum,l)=>sum+l.cost_minor,0)+recipe.packaging_cost_minor:null;
  const total=base===null?null:Math.round(base*(1+recipe.waste_percent/100)),per=total===null?null:Math.round(total/recipe.yield_quantity);
@@ -52,6 +52,7 @@ function validate(db,input,existing=null){
   const type=line.lineType==='packaging'?'packaging':line.lineType==='ingredient'?'ingredient':null;if(!type)fail(400,'Choose ingredient or packaging.');
   const quantity=positive(line.quantity,'quantity'),wastePercent=percent(line.wastePercent,'waste percentage'),notes=string(line.notes,500);
   if(line.manual===true){
+   if(type==='ingredient'&&wastePercent>=100)fail(400,'Ingredient waste must be below 100%.');
    const manualName=string(line.manualName,120);if(!manualName)fail(400,'Line '+(index+1)+': enter the ingredient name.');
    const unitUsed=String(line.unitUsed||''),packUnit=String(line.manualPackUnit||''),eachUnit=String(line.manualEachUnit||'each');
    const purchase=units[packUnit],used=units[unitUsed],each=units[eachUnit],multi=packUnit==='each'&&eachUnit!=='each';
