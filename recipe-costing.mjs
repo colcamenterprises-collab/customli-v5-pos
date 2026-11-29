@@ -31,8 +31,8 @@ export function migrateRecipeCosting(db){
 export function costRecipe(db,recipe){
  const lines=db.prepare('SELECT l.*,l.rowid AS row_index,i.name,i.pack_quantity,i.pack_unit,i.each_quantity,i.each_unit,i.pack_cost_minor,i.active,i.category_id FROM recipe_cost_lines l JOIN food_ingredients i ON i.id=l.item_id WHERE l.recipe_id=? ORDER BY l.line_type,l.rowid').all(recipe.id);
  const manual=db.prepare('SELECT m.*,m.rowid AS row_index,NULL AS item_id,m.pack_cost_minor AS purchase_cost_minor FROM manual_recipe_cost_lines m WHERE m.recipe_id=? ORDER BY m.line_type,m.rowid').all(recipe.id);
- const costed=[...lines,...manual].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||a.line_type.localeCompare(b.line_type)||a.row_index-b.row_index).map(l=>{const purchase=units[l.pack_unit],used=units[l.unit_used],contents=units[l.each_unit];const multi=l.pack_unit==='each'&&l.each_unit!=='each'&&!!contents;
-  const base=multi?contents[0]:purchase?.[0],valid=!!used&&(used[0]===base||multi&&l.unit_used==='each');const quantityBase=valid?(multi&&l.unit_used==='each'?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
+ const costed=[...lines,...manual].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||a.line_type.localeCompare(b.line_type)||a.row_index-b.row_index).map(l=>{const purchase=units[l.pack_unit],used=units[l.unit_used],contents=units[l.each_unit];const multi=l.pack_unit==='each'&&l.each_unit!=='each'&&!!contents;const portion=!l.item_id&&l.pack_unit!=='each'&&l.each_unit!=='each'&&contents?.[0]===purchase?.[0]&&l.unit_used==='each';
+  const base=multi?contents[0]:purchase?.[0],valid=!!used&&(used[0]===base||multi&&l.unit_used==='each'||portion);const quantityBase=valid?((multi&&l.unit_used==='each'||portion)?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
   const price=valid?(l.item_id?(l.manual_unit_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):Math.round(quantityBase*l.manual_unit_cost_minor)):(l.manual_line_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):l.manual_line_cost_minor)):null;
   return {...l,quantity_base:quantityBase,cost_minor:price===null?null:Math.round(price*(1+l.waste_percent/100)),cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
  });
@@ -55,7 +55,7 @@ function validate(db,input,existing=null){
    const manualName=string(line.manualName,120);if(!manualName)fail(400,'Line '+(index+1)+': enter the ingredient name.');
    const unitUsed=String(line.unitUsed||''),packUnit=String(line.manualPackUnit||''),eachUnit=String(line.manualEachUnit||'each');
    const purchase=units[packUnit],used=units[unitUsed],each=units[eachUnit],multi=packUnit==='each'&&eachUnit!=='each';
-   if(!purchase||!each||!used||(used[0]!== (multi?each[0]:purchase[0])&&!(multi&&unitUsed==='each')))fail(400,'Line '+(index+1)+': choose matching purchase and portion measurements.');
+   if(!purchase||!each||!used||(used[0]!== (multi?each[0]:purchase[0])&&!(multi&&unitUsed==='each')&&!(packUnit!=='each'&&unitUsed==='each'&&eachUnit!=='each'&&each[0]===purchase[0])))fail(400,'Line '+(index+1)+': choose matching purchase and portion measurements.');
    const packCostMinor=minor(line.manualPackCostMinor,'estimated purchase price');if(packCostMinor===null)fail(400,'Line '+(index+1)+': enter the estimated purchase price.');
    return {manual:true,manualName,brand:string(line.manualBrand,120),supplier:string(line.manualSupplier,120),lineType:type,quantity,unitUsed,wastePercent,packQuantity:positive(line.manualPackQuantity,'purchase quantity'),packUnit,eachQuantity:positive(line.manualEachQuantity??1,'quantity per unit'),eachUnit,packCostMinor,manualLineCostMinor:minor(line.manualLineCostMinor,'portion cost'),notes};
   }
