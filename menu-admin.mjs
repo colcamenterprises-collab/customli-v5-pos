@@ -51,7 +51,7 @@ export function handleProductConfiguration({db,p,method,b,user,res}){
    }
   }
   const recipeId=b.recipeId;
-  if(recipeId&&(!idOk(recipeId)||!db.prepare('SELECT id FROM food_recipes WHERE id=?').get(recipeId)))fail(400,'Select a valid recipe.');
+  if(recipeId&&(!idOk(recipeId)||!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1 AND status=\'Approved\'').get(recipeId)))fail(400,'Select an approved, active recipe.');
   db.exec('BEGIN IMMEDIATE');
   try{
    db.prepare('UPDATE products SET name=?,category=?,price=?,image=?,description=?,available=? WHERE id=?').run(name,category,price,image,description,available,id);
@@ -136,7 +136,7 @@ export function handleMenuAdmin({db,p,method,b,user,res,seedProductPrices}){
   const recipeId=b?.recipeId;
   if(recipeId && !idOk(recipeId))fail(400,'Select an existing recipe.');
   if(recipeId){
-   if(!db.prepare('SELECT id FROM food_recipes WHERE id=?').get(recipeId))fail(404,'Recipe not found.');
+   if(!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1 AND status=\'Approved\'').get(recipeId))fail(404,'Approved, active recipe not found.');
   }
   const productId=method==='POST'?randomUUID():id;
   db.exec('BEGIN IMMEDIATE');
