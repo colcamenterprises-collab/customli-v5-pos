@@ -9,6 +9,13 @@ const percent=(v,field)=>{const n=Number(v||0);if(!Number.isFinite(n)||n<0||n>10
 const minor=(v,field)=>{if(v===null||v===undefined||v==='')return null;const n=Number(v);if(!Number.isSafeInteger(n)||n<0||n>1e11)fail(400,'Enter a valid '+field+'.');return n};
 const properties={description:"TEXT NOT NULL DEFAULT ''",category:"TEXT NOT NULL DEFAULT ''",yield_unit:"TEXT NOT NULL DEFAULT 'portion'",image_url:"TEXT NOT NULL DEFAULT ''",status:"TEXT NOT NULL DEFAULT 'Draft'",delivery_price_minor:'INTEGER',direct_price_minor:'INTEGER',suggested_price_minor:'INTEGER',notes:"TEXT NOT NULL DEFAULT ''",preparation_instructions:"TEXT NOT NULL DEFAULT ''",cooking_instructions:"TEXT NOT NULL DEFAULT ''",special_notes:"TEXT NOT NULL DEFAULT ''",historical_metadata:"TEXT NOT NULL DEFAULT '{}'",active:'INTEGER NOT NULL DEFAULT 1'};
 export function migrateRecipeCosting(db){
+ db.exec(`CREATE TABLE IF NOT EXISTS recipe_ingredient_library (
+ id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
+ name_key TEXT NOT NULL, pack_quantity REAL NOT NULL, pack_unit TEXT NOT NULL,
+ each_quantity REAL NOT NULL DEFAULT 1, each_unit TEXT NOT NULL DEFAULT 'each',
+ pack_cost_minor INTEGER NOT NULL, created_at TEXT NOT NULL,
+ UNIQUE(tenant_id,name_key,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor)
+ )`);
  const existing=new Set(db.prepare('PRAGMA table_info(food_recipes)').all().map(x=>x.name));
  for(const [column,definition] of Object.entries(properties))if(!existing.has(column))db.exec(`ALTER TABLE food_recipes ADD COLUMN ${column} ${definition}`);
  db.exec(`CREATE TABLE IF NOT EXISTS recipe_cost_lines(id TEXT PRIMARY KEY,recipe_id TEXT NOT NULL REFERENCES food_recipes(id) ON DELETE CASCADE,item_id TEXT NOT NULL REFERENCES food_ingredients(id) ON DELETE RESTRICT,line_type TEXT NOT NULL CHECK(line_type IN ('ingredient','packaging')),quantity REAL NOT NULL CHECK(quantity>0),unit_used TEXT NOT NULL,waste_percent REAL NOT NULL DEFAULT 0,manual_unit_cost_minor INTEGER,notes TEXT NOT NULL DEFAULT '');
@@ -24,10 +31,10 @@ export function migrateRecipeCosting(db){
 export function costRecipe(db,recipe){
  const lines=db.prepare('SELECT l.*,l.rowid AS row_index,i.name,i.pack_quantity,i.pack_unit,i.each_quantity,i.each_unit,i.pack_cost_minor,i.active,i.category_id FROM recipe_cost_lines l JOIN food_ingredients i ON i.id=l.item_id WHERE l.recipe_id=? ORDER BY l.line_type,l.rowid').all(recipe.id);
  const manual=db.prepare('SELECT m.*,m.rowid AS row_index,NULL AS item_id,m.pack_cost_minor AS purchase_cost_minor FROM manual_recipe_cost_lines m WHERE m.recipe_id=? ORDER BY m.line_type,m.rowid').all(recipe.id);
- const costed=[...lines,...manual].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||a.line_type.localeCompare(b.line_type)||a.row_index-b.row_index).map(l=>{const purchase=units[l.pack_unit],used=units[l.unit_used],contents=units[l.each_unit];const multi=l.pack_unit==='each'&&l.each_unit!=='each'&&!!contents;
-  const base=multi?contents[0]:purchase?.[0],valid=!!used&&(used[0]===base||multi&&l.unit_used==='each');const quantityBase=valid?(multi&&l.unit_used==='each'?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
-  const price=valid?(l.item_id?(l.manual_unit_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):Math.round(quantityBase*l.manual_unit_cost_minor)):(l.manual_line_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):l.manual_line_cost_minor)):null;
-  return {...l,quantity_base:quantityBase,cost_minor:price===null?null:Math.round(price*(1+l.waste_percent/100)),cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
+ const costed=[...lines,...manual].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0)||a.line_type.localeCompare(b.line_type)||a.row_index-b.row_index).map(l=>{const purchase=units[l.pack_unit],used=units[l.unit_used],contents=units[l.each_unit];const multi=l.pack_unit==='each'&&l.each_unit!=='each'&&!!contents;const portion=!l.item_id&&l.pack_unit!=='each'&&l.each_unit!=='each'&&contents?.[0]===purchase?.[0]&&l.unit_used==='each';
+  const base=multi?contents[0]:purchase?.[0],valid=!!used&&(used[0]===base||multi&&l.unit_used==='each'||portion);const quantityBase=valid?((multi&&l.unit_used==='each'||portion)?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
+  const price=valid&&packBase>0?(l.item_id?(l.manual_unit_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):Math.round(quantityBase*l.manual_unit_cost_minor)):(l.manual_line_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):l.manual_line_cost_minor)):null;
+  return {...l,quantity_base:quantityBase,cost_minor:price===null?null:(!l.item_id&&l.line_type==='ingredient'?(l.waste_percent>=100?null:Math.round(price/(1-l.waste_percent/100))):Math.round(price*(1+l.waste_percent/100))),cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
  });
  const complete=costed.length>0&&costed.every(l=>l.cost_minor!==null),base=complete?costed.reduce((sum,l)=>sum+l.cost_minor,0)+recipe.packaging_cost_minor:null;
  const total=base===null?null:Math.round(base*(1+recipe.waste_percent/100)),per=total===null?null:Math.round(total/recipe.yield_quantity);
@@ -45,10 +52,11 @@ function validate(db,input,existing=null){
   const type=line.lineType==='packaging'?'packaging':line.lineType==='ingredient'?'ingredient':null;if(!type)fail(400,'Choose ingredient or packaging.');
   const quantity=positive(line.quantity,'quantity'),wastePercent=percent(line.wastePercent,'waste percentage'),notes=string(line.notes,500);
   if(line.manual===true){
+   if(type==='ingredient'&&wastePercent>=100)fail(400,'Ingredient waste must be below 100%.');
    const manualName=string(line.manualName,120);if(!manualName)fail(400,'Line '+(index+1)+': enter the ingredient name.');
    const unitUsed=String(line.unitUsed||''),packUnit=String(line.manualPackUnit||''),eachUnit=String(line.manualEachUnit||'each');
    const purchase=units[packUnit],used=units[unitUsed],each=units[eachUnit],multi=packUnit==='each'&&eachUnit!=='each';
-   if(!purchase||!each||!used||(used[0]!== (multi?each[0]:purchase[0])&&!(multi&&unitUsed==='each')))fail(400,'Line '+(index+1)+': choose matching purchase and portion measurements.');
+   if(!purchase||!each||!used||(used[0]!== (multi?each[0]:purchase[0])&&!(multi&&unitUsed==='each')&&!(packUnit!=='each'&&unitUsed==='each'&&eachUnit!=='each'&&each[0]===purchase[0])))fail(400,'Line '+(index+1)+': choose matching purchase and portion measurements.');
    const packCostMinor=minor(line.manualPackCostMinor,'estimated purchase price');if(packCostMinor===null)fail(400,'Line '+(index+1)+': enter the estimated purchase price.');
    return {manual:true,manualName,brand:string(line.manualBrand,120),supplier:string(line.manualSupplier,120),lineType:type,quantity,unitUsed,wastePercent,packQuantity:positive(line.manualPackQuantity,'purchase quantity'),packUnit,eachQuantity:positive(line.manualEachQuantity??1,'quantity per unit'),eachUnit,packCostMinor,manualLineCostMinor:minor(line.manualLineCostMinor,'portion cost'),notes};
   }
@@ -61,6 +69,12 @@ function validate(db,input,existing=null){
  const productIds=[...new Set(input.productIds||[])];for(const id of productIds)if(!db.prepare('SELECT id FROM products WHERE id=?').get(id))fail(400,'Choose an existing menu item.');
  return {name,yieldQuantity,yieldUnit:string(input.yieldUnit,60)||'portion',waste,packaging:minor(input.packagingCostMinor??0,'packaging allowance'),description:string(input.description,2000),category:string(input.category,120),imageUrl:string(input.imageUrl,500),status:string(input.status,30)||'Draft',active:input.active===false||input.active===0?0:1,instructions:string(input.instructions),notes:string(input.notes),target:minor(input.targetPriceMinor,'target price'),direct:minor(input.directPriceMinor,'direct price'),delivery:minor(input.deliveryPriceMinor,'delivery price'),suggested:minor(input.suggestedPriceMinor,'suggested price'),preparationInstructions:string(input.preparationInstructions,5000),cookingInstructions:string(input.cookingInstructions??input.instructions,5000),specialNotes:string(input.specialNotes??input.notes,3000),historical:input.historical||{},lines,productIds};
 }
+function rememberIngredient(db,user,line){
+ if(!line.manual||line.lineType!=='ingredient')return;
+ const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID;
+ if(!tenant)fail(403,'Restaurant identity required.');
+ db.prepare('INSERT OR IGNORE INTO recipe_ingredient_library(id,tenant_id,name,name_key,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),tenant,line.manualName,line.manualName.normalize('NFKC').toLowerCase(),line.packQuantity,line.packUnit,line.eachQuantity,line.eachUnit,line.packCostMinor,new Date().toISOString());
+}
 function save(db,user,input,existing){const row=validate(db,input,existing),id=existing?.id||randomUUID(),now=new Date().toISOString();
  const clash=db.prepare('SELECT id FROM food_recipes WHERE name=? COLLATE NOCASE AND id<>?').get(row.name,id);if(clash)fail(409,'A recipe with this name already exists.');
  for(const productId of row.productIds){const prior=db.prepare('SELECT recipe_id FROM recipe_menu_links WHERE product_id=? AND recipe_id<>?').get(productId,id);if(prior)fail(409,'A menu item is linked to another recipe.');}
@@ -69,7 +83,7 @@ function save(db,user,input,existing){const row=validate(db,input,existing),id=e
  else db.prepare('INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,target_price_minor,product_id,instructions,updated_at,description,category,yield_unit,image_url,status,delivery_price_minor,direct_price_minor,suggested_price_minor,notes,preparation_instructions,cooking_instructions,special_notes,historical_metadata,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,row.name,row.yieldQuantity,row.packaging,row.waste,row.target,row.productIds[0]||null,row.instructions,now,row.description,row.category,row.yieldUnit,row.imageUrl,row.status,row.delivery,row.direct,row.suggested,row.notes,row.preparationInstructions,row.cookingInstructions,row.specialNotes,historical,row.active);
  db.prepare('DELETE FROM recipe_cost_lines WHERE recipe_id=?').run(id);db.prepare('DELETE FROM manual_recipe_cost_lines WHERE recipe_id=?').run(id);db.prepare('DELETE FROM food_recipe_components WHERE recipe_id=?').run(id);db.prepare('DELETE FROM recipe_menu_links WHERE recipe_id=?').run(id);
  const add=db.prepare('INSERT INTO recipe_cost_lines(id,recipe_id,item_id,line_type,quantity,unit_used,waste_percent,manual_unit_cost_minor,notes,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?)'),addManual=db.prepare('INSERT INTO manual_recipe_cost_lines(id,recipe_id,line_type,name,brand,supplier,quantity,unit_used,waste_percent,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor,manual_line_cost_minor,notes,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),legacy=db.prepare('INSERT OR IGNORE INTO food_recipe_components(recipe_id,ingredient_id,quantity) VALUES(?,?,?)');
- for(const [position,l] of row.lines.entries()){if(l.manual){addManual.run(randomUUID(),id,l.lineType,l.manualName,l.brand,l.supplier,l.quantity,l.unitUsed,l.wastePercent,l.packQuantity,l.packUnit,l.eachQuantity,l.eachUnit,l.packCostMinor,l.manualLineCostMinor,l.notes,position+1);continue}add.run(randomUUID(),id,l.itemId,l.lineType,l.quantity,l.unitUsed,l.wastePercent,l.manualUnitCostMinor,l.notes,position+1);if(l.lineType==='ingredient'){const item=db.prepare('SELECT pack_unit,each_unit,each_quantity FROM food_ingredients WHERE id=?').get(l.itemId);legacy.run(id,l.itemId,l.quantity*(item.pack_unit==='each'&&item.each_unit!=='each'&&l.unitUsed==='each'?item.each_quantity*units[item.each_unit][1]:units[l.unitUsed][1]))}}
+ for(const [position,l] of row.lines.entries()){if(l.manual){rememberIngredient(db,user,l);addManual.run(randomUUID(),id,l.lineType,l.manualName,l.brand,l.supplier,l.quantity,l.unitUsed,l.wastePercent,l.packQuantity,l.packUnit,l.eachQuantity,l.eachUnit,l.packCostMinor,l.manualLineCostMinor,l.notes,position+1);continue}add.run(randomUUID(),id,l.itemId,l.lineType,l.quantity,l.unitUsed,l.wastePercent,l.manualUnitCostMinor,l.notes,position+1);if(l.lineType==='ingredient'){const item=db.prepare('SELECT pack_unit,each_unit,each_quantity FROM food_ingredients WHERE id=?').get(l.itemId);legacy.run(id,l.itemId,l.quantity*(item.pack_unit==='each'&&item.each_unit!=='each'&&l.unitUsed==='each'?item.each_quantity*units[item.each_unit][1]:units[l.unitUsed][1]))}}
  for(const productId of row.productIds)db.prepare('INSERT INTO recipe_menu_links VALUES(?,?)').run(id,productId);
  db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,'recipe',id,existing?'updated':'created',now);
  return costRecipe(db,db.prepare('SELECT * FROM food_recipes WHERE id=?').get(id));
@@ -80,6 +94,11 @@ export function handleRecipeCosting(url,method,res,db,user,body){
   if(user.permissions?!user.permissions.has('operations.recipes')||!user.permissions.has('operations.costing'):user.role!=='Owner')fail(403,'Recipe costing access is required.');
   if(user.tenantId&&process.env.PLATFORM_TENANT_ID&&user.tenantId!==process.env.PLATFORM_TENANT_ID)fail(403,'This restaurant is unavailable.');
   const p=path.slice('/recipe-costing'.length).split('/').filter(Boolean),b=body||{};
+  if(method==='GET'&&p.length===1&&p[0]==='ingredients'){
+   const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID;
+   if(!tenant)fail(403,'Restaurant identity required.');
+   send(res,200,{ingredients:db.prepare('SELECT id,name,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor FROM recipe_ingredient_library WHERE tenant_id=? ORDER BY name COLLATE NOCASE,pack_cost_minor').all(tenant)});return true;
+  }
   if(method==='GET'&&p.length===0){send(res,200,{recipes:db.prepare('SELECT * FROM food_recipes ORDER BY name COLLATE NOCASE').all().map(r=>costRecipe(db,r))});return true}
   if(p[0]==='import'&&method==='POST'){
    if(!Array.isArray(b.records)||!b.records.length||b.records.length>100)fail(400,'Choose 1 to 100 recipes.');

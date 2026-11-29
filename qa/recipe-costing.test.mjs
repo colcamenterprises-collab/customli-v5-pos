@@ -3,7 +3,7 @@ import {migrateFoodModel,handleFoodModel} from '../food-model.mjs';import {migra
 import {migrateSaleCosts,snapshotSaleCost} from '../sales-costs.mjs';
 import {consumptionFromSnapshots} from '../stock-math.mjs';
 function db(){const d=new DatabaseSync(':memory:');d.exec('PRAGMA foreign_keys=ON;CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);');migrateFoodModel(d);migratePurchasing(d);migrateRecipeCosting(d);return d}
-const owner={id:'owner',role:'Owner',permissions:new Set(['operations.recipes','operations.costing'])};
+const owner={id:'owner',tenantId:'recipe-test-tenant',role:'Owner',permissions:new Set(['operations.recipes','operations.costing'])};
 function call(d,path,method='GET',body={},user=owner){const res={writeHead(status){this.status=status},end(s){this.data=JSON.parse(s)}};handleRecipeCosting(new URL('http://localhost/v5/api/recipe-costing'+path),method,res,d,user,body);return res}
 test('purchasing costs and multiple menu links recalculate, existing sales snapshots stay immutable',()=>{
  const d=db();d.exec("INSERT INTO products(id,name,active,price) VALUES('one','Single',1,17000),('two','Set',1,25000);CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY,per_item_cost_minor INTEGER)");
@@ -91,14 +91,14 @@ test('trial recipe costs manual ingredients without purchasing records and later
  const d=db();d.exec("INSERT INTO products VALUES('pineapple-burger','Pineapple Burger',1,18000);CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY,per_item_cost_minor INTEGER)");
  const trial={name:'Pineapple test',status:'Draft',yieldQuantity:1,productIds:['pineapple-burger'],lines:[{manual:true,manualName:'Pineapple rings',manualBrand:'Trial',manualSupplier:'Local market',lineType:'ingredient',quantity:1,unitUsed:'each',wastePercent:10,manualPackQuantity:6,manualPackUnit:'each',manualEachQuantity:1,manualEachUnit:'each',manualPackCostMinor:6000,notes:'Test portion'}]};
  const saved=call(d,'','POST',trial);assert.equal(saved.status,201);const id=saved.data.recipe.id;
- assert.equal(saved.data.recipe.cost_per_serve_minor,1100);assert.equal(saved.data.recipe.lines[0].cost_source,'manual estimate');
+ assert.equal(saved.data.recipe.cost_per_serve_minor,1111);assert.equal(saved.data.recipe.lines[0].cost_source,'manual estimate');
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM food_ingredients').get().n,0);
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM manual_recipe_cost_lines').get().n,1);
  assert.equal(d.prepare('SELECT COUNT(*) AS n FROM food_recipe_components').get().n,0);
  assert.equal(call(d,'/'+id).data.recipe.lines[0].name,'Pineapple rings');
  const legacyRead=(path,method='GET',body={})=>{const res={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model'+path),method,res,d,owner,body);return res};
- const legacyCost=legacyRead('/recipes/'+id);assert.equal(legacyCost.status,200);assert.equal(legacyCost.data.recipe.cost_per_serve_minor,1100);assert.equal(legacyCost.data.recipe.cost_status,'calculated');assert.equal(legacyCost.data.recipe.has_manual_lines,true);
- assert.equal(legacyRead('/menu-costing').data.linked_recipes[0].cost_per_serve_minor,1100);
+ const legacyCost=legacyRead('/recipes/'+id);assert.equal(legacyCost.status,200);assert.equal(legacyCost.data.recipe.cost_per_serve_minor,1111);assert.equal(legacyCost.data.recipe.cost_status,'calculated');assert.equal(legacyCost.data.recipe.has_manual_lines,true);
+ assert.equal(legacyRead('/menu-costing').data.linked_recipes[0].cost_per_serve_minor,1111);
  migrateRecipeCosting(d);assert.equal(d.prepare('SELECT COUNT(*) AS n FROM manual_recipe_cost_lines').get().n,1);
  d.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('pineapple','Pineapple rings','each',6,'each',7200,'2026-11-20')");
  const legacy={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+id),'PATCH',legacy,d,owner,{name:'Pineapple test',yieldQuantity:1,components:[{ingredientId:'pineapple',quantity:1}]});assert.equal(legacy.status,409);
@@ -147,3 +147,7 @@ test('mixed manual ingredient, purchasing item and manual packaging keep entered
  assert.equal(current.total_cost_minor,2700);assert.deepEqual(current.lines.map(x=>x.name),['Pineapple','Bacon','Trial box']);
  const legacy={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};handleFoodModel(new URL('http://localhost/v5/api/food-model/recipes/'+created.data.recipe.id),'GET',legacy,d,owner,{});assert.equal(legacy.status,200);assert.equal(legacy.data.recipe.total_cost_minor,2700);assert.equal(legacy.data.recipe.has_manual_lines,true);
 });
+
+test('independent catalogue persists measured portions and isolates catalogue reads',()=>{const d=db();const line={manual:true,manualName:'Cheese',lineType:'ingredient',quantity:2,unitUsed:'each',manualPackQuantity:1,manualPackUnit:'kg',manualEachQuantity:10,manualEachUnit:'g',manualPackCostMinor:35000};const body={name:'Cheese burger',yieldQuantity:1,lines:[line]};assert.equal(call(d,'','POST',body,{...owner,tenantId:undefined}).status,403);const saved=call(d,'','POST',body);assert.equal(saved.status,201);assert.equal(saved.data.recipe.cost_per_serve_minor,700);assert.equal(call(d,'','POST',{...body,name:'Double cheese'}).status,201);assert.equal(call(d,'/ingredients').data.ingredients.length,1);assert.equal(call(d,'/ingredients','GET',{}, {...owner,tenantId:'other'}).data.ingredients.length,0);assert.equal(d.prepare('SELECT count(*) AS n FROM food_ingredients').get().n,0);d.close()});
+
+test('manual food ingredient yield loss is rounded to minor currency units',()=>{const d=db();const line={manual:true,manualName:'Cheese',lineType:'ingredient',quantity:20,unitUsed:'g',manualPackQuantity:1,manualPackUnit:'kg',manualPackCostMinor:35000,wastePercent:5};const body={name:'Waste test',yieldQuantity:1,lines:[line]};const saved=call(d,'','POST',body);assert.equal(saved.status,201);assert.equal(saved.data.recipe.cost_per_serve_minor,737);assert.equal(call(d,'','POST',{...body,name:'Invalid waste',lines:[{...line,wastePercent:100}]}).status,400);d.close()});
