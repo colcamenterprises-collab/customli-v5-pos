@@ -303,12 +303,12 @@ def main():
             for path in [runtime_release, *runtime_release.rglob('*')]:
                 os.chown(path, 0, app_gid, follow_symlinks=False)
                 if path.is_dir():
-                    path.chmod(0o750)
+                    path.chmod(0o755)
                 elif path.is_file():
-                    path.chmod(0o640)
+                    path.chmod(0o644)
             release_record = {'repository': REPOSITORY, 'environment': 'test', 'commit': commit, 'run_id': manifest['run_id'], 'run_attempt': manifest['run_attempt'], 'deployed_at': datetime.now(timezone.utc).isoformat(), 'backup': str(backup)}
             (runtime_release / 'CUSTOMLI_V5_RELEASE.json').write_text(json.dumps(release_record, indent=2) + '\n')
-            (runtime_release / 'CUSTOMLI_V5_RELEASE.json').chmod(0o640)
+            (runtime_release / 'CUSTOMLI_V5_RELEASE.json').chmod(0o644)
             os.chown(runtime_release / 'CUSTOMLI_V5_RELEASE.json', 0, app_gid)
             require(runtime_release.resolve() == RELEASES / f'v5-pos-runtime-test-{commit}', 'Release path resolution failed.')
             run('systemctl', 'stop', SERVICE)
