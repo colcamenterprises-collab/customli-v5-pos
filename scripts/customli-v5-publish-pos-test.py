@@ -159,6 +159,20 @@ def service_state():
     return workdir
 
 
+def verify_running_test_configuration():
+    pid = subprocess.check_output(['systemctl', 'show', SERVICE, '--property=MainPID', '--value'], text=True).strip()
+    require(pid.isdigit() and int(pid) > 1, 'POS test service has no valid main process.')
+    raw = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+    environment = {}
+    for entry in raw:
+        if b'=' in entry:
+            key, value = entry.split(b'=', 1)
+            environment[key.decode('utf-8', 'ignore')] = value.decode('utf-8', 'ignore')
+    require(environment.get('V5_DATA_DIR') == str(DATA), 'POS test service is not configured with its isolated data directory.')
+    require(environment.get('V5_API_PREFIX') == '/v5-test/api', 'POS test service is not configured with the test API prefix.')
+    require(environment.get('PORT') == str(PORT), 'POS test service is not configured on the test API port.')
+
+
 def db_snapshot():
     require(DB.is_file() and not DB.is_symlink(), 'POS test database is missing or unsafe.')
     with sqlite3.connect('file:' + str(DB) + '?mode=ro', uri=True, timeout=10) as connection:
@@ -249,6 +263,7 @@ def main():
         commit = manifest['commit']
         runtime_release = RELEASES / f'v5-pos-runtime-test-{commit}'
         if runtime_release.exists():
+            verify_running_test_configuration()
             active = link_target(RUNTIME_LINK)
             require(active == runtime_release.resolve(), 'A release for this commit already exists but is not active; refusing to overwrite it.')
             health()
@@ -256,6 +271,7 @@ def main():
             shutil.rmtree(private_stage)
             return
         old_workdir = service_state()
+        verify_running_test_configuration()
         old_runtime = link_target(RUNTIME_LINK)
         old_static = link_target(STATIC_LINK)
         RELEASES.mkdir(parents=True, exist_ok=True)
@@ -310,6 +326,7 @@ def main():
             run('systemctl', 'daemon-reload')
             run('systemctl', 'start', SERVICE)
             health()
+            verify_running_test_configuration()
             after = db_snapshot()
             require(after == before, 'POS financial records changed during deployment.')
             db_integrity()
