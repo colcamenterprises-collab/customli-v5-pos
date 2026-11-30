@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
         add_file(archive, 'server.mjs', b'console.log("ok")\n')
         add_file(archive, 'package.json', b'{}\n')
         add_file(archive, 'test-dist/index.html', b'<script src="/v5-test/app.js"></script>')
+        add_file(archive, 'CUSTOMLI_V5_SOURCE_COMMIT', b'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n')
     extracted = root / 'extract'
     extracted.mkdir()
     publisher.safe_extract(good, extracted)
@@ -101,22 +102,28 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
     responses = {
         f"{publisher.API_ROOT}/actions/runs/12345": json.dumps(run_record).encode(),
         f"{publisher.API_ROOT}/git/ref/heads/main": json.dumps({'object': {'sha': 'a' * 40}}).encode(),
-        f"{publisher.API_ROOT}/actions/runs/12345/artifacts?per_page=100": json.dumps({'artifacts': [{'name': publisher.ARTIFACT_NAME, 'expired': False, 'digest': trusted_digest, 'id': 77}]}).encode(),
+        f"{publisher.API_ROOT}/actions/runs/12345/artifacts?per_page=100": json.dumps({'artifacts': [{'name': publisher.ARTIFACT_NAME_PREFIX + '1', 'expired': False, 'digest': trusted_digest, 'id': 77}]}).encode(),
         f"{publisher.API_ROOT}/actions/artifacts/77/zip": zipped,
     }
-    original_request = publisher.github_request
+    original_github_request = publisher.github_request
     publisher.github_request = lambda url, token, limit: responses[url]
     artifact_payload, proof = publisher.retrieve_attested_release(accepted, private, 'ghs_abcdefghijklmnopqrstuvwxyz1234567890')
     assert artifact_payload.read_bytes() == blob.read_bytes()
     assert proof['source_run_id'] == 12345 and proof['artifact_id'] == 77
-    publisher.github_request = original_request
+
+    redirect = publisher.SafeArtifactRedirect()
+    redirect_request = publisher.Request('https://api.github.com/download', headers={'Authorization': 'Bearer do-not-forward'})
+    redirected = redirect.redirect_request(redirect_request, None, 302, 'Found', {}, 'https://artifact.blob.core.windows.net/release')
+    assert redirected is not None and not any(key.lower() == 'authorization' for key in redirected.headers)
+    expect_rejected(lambda: redirect.redirect_request(redirect_request, None, 302, 'Found', {}, 'https://attacker.example/release'))
+    publisher.github_request = original_github_request
 
     def wrong_main():
         responses[f"{publisher.API_ROOT}/git/ref/heads/main"] = json.dumps({'object': {'sha': 'b' * 40}}).encode()
         publisher.github_request = lambda url, token, limit: responses[url]
         publisher.retrieve_attested_release(accepted, root / 'bad-private', 'ghs_abcdefghijklmnopqrstuvwxyz1234567890')
     expect_rejected(wrong_main)
-    publisher.github_request = original_request
+    publisher.github_request = original_github_request
     publisher.INCOMING_ROOT, publisher.INCOMING = original_root, original_incoming
 
 print('PASS: publisher accepts a valid release and rejects traversal, links and hash mismatches')
