@@ -26,6 +26,11 @@ jobs:
           name: pos-test-release-${{ github.event.workflow_run.run_attempt }}
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+      - name: Check out the exact tested POS source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
       - name: Verify and publish immutable source release
         env:
           GH_TOKEN: ${{ github.token }}
