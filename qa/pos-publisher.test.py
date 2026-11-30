@@ -130,6 +130,23 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
     publisher.verify_non_destructive_migration(before_shape, publisher.database_shape(database))
     expect_rejected(lambda: publisher.verify_non_destructive_migration({'counts': {'sales': 1}, 'columns': {'sales': ['id','total']}}, {'counts': {'sales': 0}, 'columns': {'sales': ['id','total']}}))
 
+    # The runtime release parent is read-only to the app identity. SQLite still
+    # needs to create WAL/journal sidecars, so the rehearsal DB belongs in an
+    # app-writable child directory that already exists under that parent.
+    release_readonly = root / 'release-readonly'
+    release_readonly.mkdir()
+    rehearsal = release_readonly / '.migration-rehearsal'
+    rehearsal.mkdir(mode=0o700)
+    release_readonly.chmod(0o550)
+    try:
+        with sqlite3.connect(rehearsal / 'dry-run.sqlite') as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('CREATE TABLE migration_probe(id INTEGER PRIMARY KEY)')
+            connection.execute('INSERT INTO migration_probe DEFAULT VALUES')
+        assert (rehearsal / 'dry-run.sqlite').is_file()
+    finally:
+        release_readonly.chmod(0o750)
+
     def wrong_main():
         responses[f"{publisher.API_ROOT}/git/ref/heads/main"] = json.dumps({'object': {'sha': 'b' * 40}}).encode()
         publisher.github_request = lambda url, token, limit: responses[url]
