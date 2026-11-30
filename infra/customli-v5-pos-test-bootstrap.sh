@@ -9,7 +9,7 @@ readonly HELPER_DEST=/usr/local/sbin/customli-v5-publish-pos-test
 readonly SUDOERS_FILE=/etc/sudoers.d/customli-v5-pos-test-publisher
 readonly RUNNER=customli-v5-deploy
 readonly APP_USER=customli-v5-pos-test
-readonly HELPER_SHA256=aa37ea69858c8f781bca8be1a6900b2ba0c0473b1207c103d87c0415a78f8623
+readonly HELPER_SHA256=bdcaeee8f3c6b41ef9508bedc857bda91c76d3d184c0b34aeeabd3e62932e966
 readonly SUDOERS_LINE='customli-v5-deploy ALL=(root) NOPASSWD: /usr/local/sbin/customli-v5-publish-pos-test ""'
 
 fail() { printf 'Setup stopped safely: %s\n' "$1" >&2; exit 1; }
