@@ -9,7 +9,7 @@ readonly HELPER_DEST=/usr/local/sbin/customli-v5-publish-pos-test
 readonly SUDOERS_FILE=/etc/sudoers.d/customli-v5-pos-test-publisher
 readonly RUNNER=customli-v5-deploy
 readonly APP_USER=customli-v5-pos-test
-readonly HELPER_SHA256=bdcaeee8f3c6b41ef9508bedc857bda91c76d3d184c0b34aeeabd3e62932e966
+readonly HELPER_SHA256=744f1986a06f646972dd64543f008e161f95a34ec54b66f247f24bd2fdcad231
 readonly SUDOERS_LINE='customli-v5-deploy ALL=(root) NOPASSWD: /usr/local/sbin/customli-v5-publish-pos-test ""'
 
 fail() { printf 'Setup stopped safely: %s\n' "$1" >&2; exit 1; }
@@ -21,6 +21,31 @@ command -v sha256sum >/dev/null || fail 'sha256sum is required.'
 [[ $(stat -c '%U' "$HELPER_SOURCE") == "$RUNNER" ]] || fail 'Publisher helper is not owned by the deployment account.'
 actual_sha=$(sha256sum "$HELPER_SOURCE" | cut -d' ' -f1)
 [[ "$actual_sha" == "$HELPER_SHA256" ]] || fail 'Publisher helper checksum does not match the reviewed release.'
+
+# Snapshot and authenticate the exact bytes that will be installed. O_NOFOLLOW
+# prevents a runner-owned path swap to a symlink while root copies the helper.
+helper_snapshot=$(mktemp /usr/local/sbin/.customli-v5-pos-test-helper.XXXXXX)
+chmod 0600 "$helper_snapshot"
+python3 - "$HELPER_SOURCE" "$helper_snapshot" <<'PY'
+import os, sys
+source = os.open(sys.argv[1], os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+destination = os.open(sys.argv[2], os.O_WRONLY | os.O_TRUNC)
+try:
+    while True:
+        chunk = os.read(source, 1024 * 1024)
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(destination, view):]
+finally:
+    os.close(source)
+    os.close(destination)
+PY
+snapshot_sha=$(sha256sum "$helper_snapshot" | cut -d' ' -f1)
+[[ "$snapshot_sha" == "$HELPER_SHA256" ]] || { rm -f "$helper_snapshot"; fail 'Publisher changed while being copied; no helper was installed.'; }
+chown root:root "$helper_snapshot"
+trap 'rm -f "$helper_snapshot"' EXIT
 
 runner_uid=$(id -u "$RUNNER") || fail 'Deployment account does not exist.'
 [[ "$runner_uid" == 1003 ]] || fail 'Deployment account identity differs from the verified VPS runner.'
@@ -37,7 +62,7 @@ if [[ -e "$HELPER_DEST" ]]; then
   installed_sha=$(sha256sum "$HELPER_DEST" | cut -d' ' -f1)
   [[ "$installed_sha" == "$HELPER_SHA256" ]] || fail 'A different publisher is already installed; no files were replaced.'
 else
-  install -o root -g root -m 0755 "$HELPER_SOURCE" "$HELPER_DEST"
+  install -o root -g root -m 0755 "$helper_snapshot" "$HELPER_DEST"
 fi
 
 if [[ -e "$SUDOERS_FILE" ]]; then
