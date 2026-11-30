@@ -34,7 +34,7 @@ export function snapshotSaleCost(db,lineId,productId,qty){
    else{components=current.lines.map(l=>({ingredient_id:l.item_id,name:l.name,quantity:l.quantity,unit:l.unit_used,line_type:l.line_type,cost_minor:l.cost_minor,cost_source:l.cost_source,
     // Capture physical consumption at sale time. Future recipe and pack edits
     // must not rewrite the history of this order.
-    stock_base_per_item:l.item_id&&l.quantity_base!=null?l.quantity_base/recipe.yield_quantity*(1+l.waste_percent/100)*(1+recipe.waste_percent/100):null}));unitCost=current.cost_per_serve_minor;}
+    stock_base_per_item:l.item_id&&l.quantity_base!=null?l.quantity_base/recipe.yield_quantity*(l.line_type==='ingredient'?1/(1-l.waste_percent/100):1+l.waste_percent/100)*(1+recipe.waste_percent/100):null}));unitCost=current.cost_per_serve_minor;}
   }else if(!ingredients.length){complete=false;reason='Recipe has no ingredient quantities';}
   else if(!hasLines||!current?.lines.length){
    components=ingredients.map(r=>({ingredient_id:r.id,name:r.name,quantity:r.quantity,cost_minor:costOf(r,r.quantity),stock_base_per_item:r.quantity/recipe.yield_quantity*(1+recipe.waste_percent/100)}));
