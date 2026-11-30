@@ -18,6 +18,7 @@ const auth=http.createServer(async(req,res)=>{
 await new Promise(resolve=>auth.listen(0,'127.0.0.1',resolve));
 const reserve=http.createServer();await new Promise(resolve=>reserve.listen(0,'127.0.0.1',resolve));const port=reserve.address().port;await new Promise(resolve=>reserve.close(resolve));
 const api=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url).pathname,env:{...process.env,PORT:String(port),V5_DATA_DIR:dir,V5_DEMO_SEED:'1',V5_API_PREFIX:'/v5-test/api',V5_PRINT_KDS_DB:'',PLATFORM_AUTH_INTROSPECT_URL:`http://127.0.0.1:${auth.address().port}/api/auth/introspect`,PLATFORM_AUTH_SERVICE_SECRET:'isolated-test',PLATFORM_TENANT_ID:'tenant',PLATFORM_LOCATION_ID:'restaurant'},stdio:['ignore','pipe','pipe']});
+const exited=new Promise(resolve=>api.once('exit',(code,signal)=>resolve({code,signal})));
 let log='';api.stderr.on('data',chunk=>log+=chunk);
 async function call(path,method='GET',body){const response=await fetch(`http://127.0.0.1:${port}/v5-test/api${path}`,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});return{status:response.status,data:await response.json()}}
 const ok=(response,status=200)=>{assert.equal(response.status,status,JSON.stringify(response.data));return response.data};
@@ -50,10 +51,11 @@ try{
  const incomplete=ok(await call('/shift-analytics/detail?shiftId='+opened.id));
  assert.equal(incomplete.costs_available,false,'Unlinked product cost must be marked incomplete');
  assert.equal(incomplete.cogs_minor,null,'Unlinked product must not be treated as zero cost');
- const date=new Date().toISOString().slice(0,10);
+ const dateParts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(first.created_at)).map(part=>[part.type,part.value]));
+ const date=`${dateParts.year}-${dateParts.month}-${dateParts.day}`;
  const margins=ok(await call(`/shift-analytics/margins?from=${date}&to=${date}`));
  const unlinkedMargin=margins.items.find(item=>item.name==='Unlinked Cost Acceptance Item');
  assert.equal(unlinkedMargin.costs_available,false);
  assert.equal(unlinkedMargin.cogs_minor,null);
  console.log('PASS actual HTTP POS API financial acceptance: 10 x THB 100 sale, THB 8.00 recipe COGS, 92% margin, immutable historical snapshot, updated future cost and unavailable COGS for unlinked item');
-}finally{api.kill();await new Promise(resolve=>api.once('exit',resolve));await new Promise(resolve=>auth.close(resolve));rmSync(dir,{recursive:true,force:true})}
+}finally{if(api.exitCode===null)api.kill();await exited;await new Promise(resolve=>auth.close(resolve));rmSync(dir,{recursive:true,force:true})}
