@@ -25,6 +25,11 @@ async function call(route,method='GET',data=null,auth=true){
 function success(x,code=200){assert.equal(x.status,code,JSON.stringify(x.body));return x.body;}
 try{
  await wait();
+ const readiness=await call('/readyz','GET',null,false);
+ success(readiness);
+ assert.deepEqual(readiness.body,{ready:true},'Local readiness must verify database access and required recipe/menu schema without authentication');
+ const legacyHealth=await call('/health','GET',null,false);
+ assert.equal(legacyHealth.status,401,'Existing application health route remains protected by login');
  bearer=identity.token;
  const cats=success(await call('/categories')),products=success(await call('/products'));
  assert(cats.length>=1&&products.length>=1);

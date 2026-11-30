@@ -1,0 +1,65 @@
+name: Publish POS runtime release asset
+on:
+  workflow_run:
+    workflows: [POS release gate]
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: pos-runtime-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download artifact from the successful POS release gate
+        uses: actions/download-artifact@v4
+        with:
+          name: pos-test-release-${{ github.event.workflow_run.run_attempt }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Verify and publish immutable source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SOURCE_REPOSITORY" = "$GITHUB_REPOSITORY"
+          printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test -s pos-test-release.tar.gz
+          sha256sum pos-test-release.tar.gz > pos-release.sha256
+          python3 - "$SOURCE_SHA" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" <<'PY'
+          import json, os, sys
+          sha, run_id, attempt = sys.argv[1:]
+          with open('pos-release-manifest.json','x',encoding='utf-8') as f:
+              json.dump({
+                  'schema': 1,
+                  'repository': os.environ['GITHUB_REPOSITORY'],
+                  'source_commit': sha,
+                  'workflow': 'POS release gate',
+                  'workflow_run_id': int(run_id),
+                  'workflow_run_attempt': int(attempt),
+                  'artifact': 'pos-test-release.tar.gz'
+              }, f, sort_keys=True, separators=(',', ':'))
+              f.write('\n')
+          PY
+          tag="v5-pos-$SOURCE_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite immutable release $tag" >&2
+            exit 1
+          fi
+          gh release create "$tag" pos-test-release.tar.gz pos-release-manifest.json pos-release.sha256 \
+            --target "$SOURCE_SHA" --title "Customli V5 POS $SOURCE_SHA" \
+            --notes "Verified by POS release gate run $SOURCE_RUN_ID attempt $SOURCE_RUN_ATTEMPT."

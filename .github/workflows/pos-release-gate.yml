@@ -24,16 +24,17 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run release:gate
       - name: Assemble runtime artifact from the exact tested commit
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
           rm -rf release-package
           mkdir release-package
-          git archive "$GITHUB_SHA" | tar -x -C release-package
+          git archive HEAD | tar -x -C release-package
           npm ci --omit=dev --prefix release-package
           cp -a test-dist release-package/test-dist
-          printf '%s\n' "$GITHUB_SHA" > release-package/CUSTOMLI_V5_SOURCE_COMMIT
+          cp -a dist release-package/dist
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          printf '%s\n' "$SOURCE_SHA" > release-package/CUSTOMLI_V5_SOURCE_COMMIT
           if find release-package/node_modules -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
             echo 'Unexpected dependency symlink in runtime package' >&2
             exit 1

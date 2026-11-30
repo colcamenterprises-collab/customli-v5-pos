@@ -36,19 +36,21 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
     root = Path(temp)
     good = root / 'good.tar.gz'
     with tarfile.open(good, 'w:gz') as archive:
-        for name in ('node_modules', 'test-dist'):
+        for name in ('node_modules', 'test-dist', 'dist'):
             info = tarfile.TarInfo(name)
             info.type = tarfile.DIRTYPE
             archive.addfile(info)
         add_file(archive, 'server.mjs', b'console.log("ok")\n')
         add_file(archive, 'package.json', b'{}\n')
         add_file(archive, 'test-dist/index.html', b'<script src="/v5-test/app.js"></script>')
+        add_file(archive, 'dist/index.html', b'<script src="/v5/app.js"></script>')
         add_file(archive, 'CUSTOMLI_V5_SOURCE_COMMIT', b'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n')
     extracted = root / 'extract'
     extracted.mkdir()
     publisher.safe_extract(good, extracted)
     assert (extracted / 'server.mjs').is_file()
     assert '/v5-test/' in (extracted / 'test-dist/index.html').read_text()
+    assert '/v5/' in (extracted / 'dist/index.html').read_text()
 
     traversal = root / 'traversal.tar.gz'
     with tarfile.open(traversal, 'w:gz') as archive:
