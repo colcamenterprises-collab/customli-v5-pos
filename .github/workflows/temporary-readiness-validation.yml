@@ -1,0 +1,23 @@
+name: Temporary POS readiness PR validation
+on:
+  push:
+    branches: [infra/local-readiness-endpoint]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  release-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run release:gate
