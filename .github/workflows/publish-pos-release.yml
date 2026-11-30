@@ -20,6 +20,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Check out the exact tested POS source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
       - name: Download artifact from the successful POS release gate
         uses: actions/download-artifact@v4
         with:
