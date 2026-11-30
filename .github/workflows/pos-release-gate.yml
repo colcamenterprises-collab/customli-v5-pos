@@ -33,6 +33,7 @@ jobs:
           git archive "$GITHUB_SHA" | tar -x -C release-package
           npm ci --omit=dev --prefix release-package
           cp -a test-dist release-package/test-dist
+          cp -a dist release-package/dist
           printf '%s\n' "$GITHUB_SHA" > release-package/CUSTOMLI_V5_SOURCE_COMMIT
           if find release-package/node_modules -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
             echo 'Unexpected dependency symlink in runtime package' >&2
