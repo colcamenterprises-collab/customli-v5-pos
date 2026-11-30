@@ -13,3 +13,6 @@ android-v5/app/src/main/assets/customli-environment.txt
 
 __pycache__/
 *.py[cod]
+release-package/
+pos-test-release.tar.gz
+
