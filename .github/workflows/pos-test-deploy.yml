@@ -37,6 +37,52 @@ jobs:
           printf '%s' "$EVENT_SHA" | grep -Eq '^[0-9a-f]{40}$'
           test "$(id -un)" = customli-v5-deploy
           test "$(hostname)" = srv1377272
+      - name: Check test isolation without printing environment secrets
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, pwd, grp, shlex, stat, subprocess
+          service = 'customli-v5-test.service'
+          def systemd_value(key):
+              return subprocess.check_output(['systemctl','show',service,'--property='+key,'--value'], text=True).strip()
+          env = {}
+          for item in shlex.split(systemd_value('Environment')):
+              key, sep, value = item.partition('=')
+              if sep:
+                  env[key] = value
+          try:
+              pid = int(systemd_value('MainPID'))
+              for item in open('/proc/%d/environ' % pid, 'rb').read().split(bytes([0])):
+                  key, sep, value = item.partition(b'=')
+                  if sep:
+                      env[key.decode('utf-8','ignore')] = value.decode('utf-8','ignore')
+          except (OSError, ValueError):
+              pass
+          print('TEST_DATA_DIR_CONFIGURED=' + str(env.get('V5_DATA_DIR') == '/var/lib/customli-v5-test').lower())
+          print('TEST_API_PREFIX_CONFIGURED=' + str(env.get('V5_API_PREFIX') == '/v5-test/api').lower())
+          print('TEST_PORT_CONFIGURED=' + str(env.get('PORT') == '4396').lower())
+          print('KDS_PRINT_CONFIGURED=' + str(bool(env.get('V5_PRINT_KDS_DB') and env.get('V5_PRINT_KDS_TENANT'))).lower())
+          db = env.get('V5_PRINT_KDS_DB')
+          root = '/var/lib/customli-v5-kds-test'
+          if db:
+              try:
+                  path = os.path.realpath(db)
+                  isolated = os.path.commonpath([root, path]) == root
+                  info = os.stat(path)
+                  print('KDS_DATABASE_TEST_ISOLATED=' + str(isolated).lower())
+                  print('KDS_DATABASE_OWNER_GROUP_MODE=%s:%s:%04o' % (pwd.getpwuid(info.st_uid).pw_name, grp.getgrgid(info.st_gid).gr_name, stat.S_IMODE(info.st_mode)))
+                  modes = []
+                  for parent in reversed([pathlib.Path(path), *pathlib.Path(path).parents]):
+                      if parent == pathlib.Path('/'):
+                          continue
+                      item = os.stat(parent)
+                      modes.append('%s:%s:%04o' % (pwd.getpwuid(item.st_uid).pw_name, grp.getgrgid(item.st_gid).gr_name, stat.S_IMODE(item.st_mode)))
+                  print('KDS_PATH_OWNER_GROUP_MODES=' + ','.join(modes))
+              except (OSError, ValueError, KeyError):
+                  print('KDS_DATABASE_METADATA=unavailable')
+          else:
+              print('KDS_DATABASE_TEST_ISOLATED=not-configured')
+          PY
       - name: Check out the exact verified main commit
         uses: actions/checkout@v4
         with:
