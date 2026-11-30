@@ -37,7 +37,7 @@ REPOSITORY = 'colcamenterprises-collab/customli-v5-pos'
 RUNNER = 'customli-v5-deploy'
 APP_USER = 'customli-v5-pos-test'
 PORT = 4396
-HEALTH = 'http://127.0.0.1:4396/v5-test/api/health'
+HEALTH = 'http://127.0.0.1:4396/v5-test/api/readyz'
 MAX_ARCHIVE = 700 * 1024 * 1024
 MAX_UNPACKED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 120_000
@@ -194,10 +194,13 @@ def safe_extract(archive_path, destination):
     require((destination / 'server.mjs').is_file() and (destination / 'package.json').is_file(), 'Release is missing required POS runtime files.')
     require((destination / 'node_modules').is_dir(), 'Release is missing installed runtime dependencies.')
     require((destination / 'test-dist' / 'index.html').is_file(), 'Release is missing its test POS web build.')
+    require((destination / 'dist' / 'index.html').is_file(), 'Release is missing its production POS web build.')
     require((destination / 'CUSTOMLI_V5_SOURCE_COMMIT').is_file(), 'Release is missing its source commit attestation.')
     require(SHA.fullmatch((destination / 'CUSTOMLI_V5_SOURCE_COMMIT').read_text(encoding='ascii').strip()) is not None, 'Release source commit attestation is malformed.')
-    html = (destination / 'test-dist' / 'index.html').read_text(encoding='utf-8')
-    require('/v5-test/' in html, 'Test POS web build has the wrong application base path.')
+    test_html = (destination / 'test-dist' / 'index.html').read_text(encoding='utf-8')
+    production_html = (destination / 'dist' / 'index.html').read_text(encoding='utf-8')
+    require('/v5-test/' in test_html, 'Test POS web build has the wrong application base path.')
+    require('/v5/' in production_html and '/v5-test/' not in production_html, 'Production POS web build has the wrong application base path.')
 
 
 def service_state():
@@ -314,12 +317,13 @@ def health():
     while time.monotonic() < deadline:
         try:
             with urlopen(HEALTH, timeout=2) as response:
-                if response.status == 200:
+                payload = json.loads(response.read(1024))
+                if response.status == 200 and payload == {'ready': True}:
                     return
         except Exception:
             pass
         time.sleep(0.5)
-    raise RuntimeError('POS test API health check did not pass.')
+    raise RuntimeError('POS test API readiness check did not pass.')
 
 
 def data_ownership():
@@ -348,22 +352,6 @@ def set_stage_permissions(root, group_id, public_read=False):
             path.chmod(0o755 if public_read else 0o750)
         else:
             path.chmod(0o644 if public_read else 0o640)
-
-
-def update_publisher_from_verified_release(release):
-    source = release / 'scripts/customli-v5-publish-pos-test.py'
-    require(source.is_file() and not source.is_symlink(), 'Authenticated release is missing the test publisher source.')
-    destination = Path('/usr/local/sbin/customli-v5-publish-pos-test')
-    temporary = destination.with_name(destination.name + '.next-' + str(os.getpid()))
-    shutil.copyfile(source, temporary)
-    os.chown(temporary, 0, 0)
-    os.chmod(temporary, 0o755)
-    os.replace(temporary, destination)
-    digest = hashlib.sha256()
-    with destination.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def main():
@@ -503,7 +491,7 @@ def main():
             after = financial_rows()
             verify_historical_financial_rows(before, after)
             db_integrity()
-            release_record['publisher_sha256'] = update_publisher_from_verified_release(runtime_release)
+            release_record['publisher_sha256'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
             (runtime_release / 'CUSTOMLI_V5_RELEASE.json').write_text(json.dumps(release_record, indent=2) + '\n')
             (runtime_release / 'CUSTOMLI_V5_RELEASE.json').chmod(0o644)
             os.chown(runtime_release / 'CUSTOMLI_V5_RELEASE.json', 0, app_gid)
