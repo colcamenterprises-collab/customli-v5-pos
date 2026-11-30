@@ -103,7 +103,11 @@ export function handleFoodModel(url,method,res,db,user,body){
  const name=label(record.name,'recipe name'),yieldQ=quantity(record.yieldQuantity,'recipe yield'),packaging=integer(record.packagingCostMinor||0,0,1000000000,'packaging cost'),waste=Number(record.wastePercent??0);
  if(!Number.isFinite(waste)||waste<0||waste>100)fail(400,'Waste must be between 0 and 100 percent.');
  const target=record.targetPriceMinor==null?null:integer(record.targetPriceMinor,0,1000000000,'selling price');
- const product=record.productId||null;
+ const existingRecipe=method==='PATCH'?lookup(db,p[1]):null;
+ const requestedProduct=record.productId||null;
+ if(method==='POST'&&requestedProduct)fail(409,'Recipes cannot create menu links. Select an approved recipe in the Menu Item Editor.');
+ if(method==='PATCH'&&record.productId!==undefined&&requestedProduct!==(existingRecipe?.product_id||null))fail(409,'Recipe links are managed in the Menu Item Editor.');
+ const product=existingRecipe?.product_id||null;
  if(product&&!db.prepare('SELECT id FROM products WHERE id=? AND active=1').get(product))fail(400,'Choose an existing menu item.');
  const lines=record.components;
  if(!Array.isArray(lines)||lines.length===0||lines.length>100)fail(400,'Add at least one ingredient to the recipe.');
@@ -125,7 +129,6 @@ export function handleFoodModel(url,method,res,db,user,body){
  const now=new Date().toISOString(),instructions=String(record.instructions||'').trim().slice(0,5000);
  if(method==='PATCH')db.prepare('UPDATE food_recipes SET name=?,yield_quantity=?,packaging_cost_minor=?,waste_percent=?,target_price_minor=?,product_id=?,instructions=?,updated_at=? WHERE id=?').run(name,yieldQ,packaging,waste,target,product,instructions,now,id);
  else db.prepare('INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,target_price_minor,product_id,instructions,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,name,yieldQ,packaging,waste,target,product,instructions,now);
- if(hasLinks){db.prepare('DELETE FROM recipe_menu_links WHERE recipe_id=?').run(id);if(product)db.prepare('INSERT INTO recipe_menu_links(recipe_id,product_id) VALUES(?,?)').run(id,product)}
  db.prepare('DELETE FROM food_recipe_components WHERE recipe_id=?').run(id);
  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_cost_lines'").get())db.prepare('DELETE FROM recipe_cost_lines WHERE recipe_id=?').run(id);
  const ins=db.prepare('INSERT INTO food_recipe_components VALUES(?,?,?)');
