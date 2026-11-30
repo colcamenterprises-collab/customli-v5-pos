@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 import zipfile
 from pathlib import Path
 import sys
@@ -117,6 +118,17 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
     assert redirected is not None and not any(key.lower() == 'authorization' for key in redirected.headers)
     expect_rejected(lambda: redirect.redirect_request(redirect_request, None, 302, 'Found', {}, 'https://attacker.example/release'))
     publisher.github_request = original_github_request
+
+    database = root / 'migration.sqlite'
+    with sqlite3.connect(database) as connection:
+        connection.execute('CREATE TABLE sales(id INTEGER PRIMARY KEY, total INTEGER NOT NULL)')
+        connection.execute('INSERT INTO sales(total) VALUES(100)')
+    before_shape = publisher.database_shape(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute('ALTER TABLE sales ADD COLUMN note TEXT')
+        connection.execute('CREATE TABLE additive_migration(id INTEGER PRIMARY KEY)')
+    publisher.verify_non_destructive_migration(before_shape, publisher.database_shape(database))
+    expect_rejected(lambda: publisher.verify_non_destructive_migration({'counts': {'sales': 1}, 'columns': {'sales': ['id','total']}}, {'counts': {'sales': 0}, 'columns': {'sales': ['id','total']}}))
 
     def wrong_main():
         responses[f"{publisher.API_ROOT}/git/ref/heads/main"] = json.dumps({'object': {'sha': 'b' * 40}}).encode()
