@@ -23,6 +23,30 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run release:gate
+      - name: Assemble runtime artifact from the exact tested commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-package
+          mkdir release-package
+          git archive "$GITHUB_SHA" | tar -x -C release-package
+          npm ci --omit=dev --prefix release-package
+          cp -a test-dist release-package/test-dist
+          printf '%s\n' "$GITHUB_SHA" > release-package/CUSTOMLI_V5_SOURCE_COMMIT
+          if find release-package/node_modules -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
+            echo 'Unexpected dependency symlink in runtime package' >&2
+            exit 1
+          fi
+          find release-package/node_modules -type d -name .bin -prune -exec rm -rf {} +
+          (cd release-package && find . -mindepth 1 -printf '%P\0' | tar --no-recursion -czf ../pos-test-release.tar.gz --null -T -)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: pos-test-release-${{ github.run_attempt }}
+          path: pos-test-release.tar.gz
+          if-no-files-found: error
+          retention-days: 3
       - run: python3 scripts/publish-release-check.py
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,122 @@
+name: POS test deployment
+
+on:
+  workflow_run:
+    workflows: [POS release gate]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: customli-v5-pos-test-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy-test:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, customli-v5]
+    timeout-minutes: 20
+    steps:
+      - name: Verify release event and runner identity
+        shell: bash
+        env:
+          EVENT_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          EVENT_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          test "$EVENT_REPO" = 'colcamenterprises-collab/customli-v5-pos'
+          test "$EVENT_BRANCH" = main
+          printf '%s' "$EVENT_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$(id -un)" = customli-v5-deploy
+          test "$(hostname)" = srv1377272
+      - name: Check test isolation without printing environment secrets
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, pwd, grp, shlex, stat, subprocess
+          service = 'customli-v5-test.service'
+          def systemd_value(key):
+              return subprocess.check_output(['systemctl','show',service,'--property='+key,'--value'], text=True).strip()
+          env = {}
+          for item in shlex.split(systemd_value('Environment')):
+              key, sep, value = item.partition('=')
+              if sep:
+                  env[key] = value
+          try:
+              pid = int(systemd_value('MainPID'))
+              for item in open('/proc/%d/environ' % pid, 'rb').read().split(bytes([0])):
+                  key, sep, value = item.partition(b'=')
+                  if sep:
+                      env[key.decode('utf-8','ignore')] = value.decode('utf-8','ignore')
+          except (OSError, ValueError):
+              pass
+          print('TEST_DATA_DIR_CONFIGURED=' + str(env.get('V5_DATA_DIR') == '/var/lib/customli-v5-test').lower())
+          print('TEST_API_PREFIX_CONFIGURED=' + str(env.get('V5_API_PREFIX') == '/v5-test/api').lower())
+          print('TEST_PORT_CONFIGURED=' + str(env.get('PORT') == '4396').lower())
+          print('KDS_PRINT_CONFIGURED=' + str(bool(env.get('V5_PRINT_KDS_DB') and env.get('V5_PRINT_KDS_TENANT'))).lower())
+          db = env.get('V5_PRINT_KDS_DB')
+          root = '/var/lib/customli-v5-kds-test'
+          if db:
+              try:
+                  path = os.path.realpath(db)
+                  isolated = os.path.commonpath([root, path]) == root
+                  info = os.stat(path)
+                  print('KDS_DATABASE_TEST_ISOLATED=' + str(isolated).lower())
+                  print('KDS_DATABASE_OWNER_GROUP_MODE=%s:%s:%04o' % (pwd.getpwuid(info.st_uid).pw_name, grp.getgrgid(info.st_gid).gr_name, stat.S_IMODE(info.st_mode)))
+                  modes = []
+                  for parent in reversed([pathlib.Path(path), *pathlib.Path(path).parents]):
+                      if parent == pathlib.Path('/'):
+                          continue
+                      item = os.stat(parent)
+                      modes.append('%s:%s:%04o' % (pwd.getpwuid(item.st_uid).pw_name, grp.getgrgid(item.st_gid).gr_name, stat.S_IMODE(item.st_mode)))
+                  print('KDS_PATH_OWNER_GROUP_MODES=' + ','.join(modes))
+              except (OSError, ValueError, KeyError):
+                  print('KDS_DATABASE_METADATA=unavailable')
+          else:
+              print('KDS_DATABASE_TEST_ISOLATED=not-configured')
+          PY
+      - name: Check out the exact verified main commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Stage the authenticated release request
+        shell: bash
+        env:
+          EVENT_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          EVENT_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          incoming=/opt/customli-v5-ci/incoming/pos-test-release
+          mkdir -p "$incoming"
+          test ! -L "$incoming"
+          find "$incoming" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          install -m 0640 scripts/customli-v5-publish-pos-test.py "$incoming/customli-v5-publish-pos-test.py"
+          install -m 0640 infra/customli-v5-pos-test-bootstrap.sh "$incoming/customli-v5-pos-test-bootstrap.sh"
+          python3 - "$incoming/manifest.json" "$EVENT_REPO" "$EVENT_BRANCH" "$EVENT_SHA" "$SOURCE_RUN_ID" "$SOURCE_RUN_ATTEMPT" <<'PY'
+          import json, os, sys
+          path, repository, branch, commit, run_id, attempt = sys.argv[1:]
+          with open(path, 'x', encoding='utf-8') as stream:
+              json.dump({
+                  'repository': repository,
+                  'environment': 'test',
+                  'ref': 'refs/heads/' + branch,
+                  'commit': commit,
+                  'run_id': run_id,
+                  'run_attempt': attempt,
+              }, stream, sort_keys=True)
+              stream.write('\n')
+          os.chmod(path, 0o640)
+          PY
+          printf '%s\n' "$GITHUB_TOKEN" | sudo -n /usr/local/sbin/customli-v5-publish-pos-test
