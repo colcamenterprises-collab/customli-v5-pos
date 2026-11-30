@@ -43,7 +43,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          name: pos-test-release
+          name: pos-test-release-${{ github.run_attempt }}
           path: pos-test-release.tar.gz
           if-no-files-found: error
           retention-days: 3
