@@ -44,7 +44,7 @@ MAX_MEMBERS = 120_000
 SHA = re.compile(r'^[0-9a-f]{40}$')
 EXPECTED_WORKFLOW_ID = 402497180
 API_ROOT = 'https://api.github.com/repos/colcamenterprises-collab/customli-v5-pos'
-ARTIFACT_NAME = 'pos-test-release'
+ARTIFACT_NAME_PREFIX = 'pos-test-release-'
 
 
 def run(*args, cwd=None):
@@ -136,7 +136,8 @@ def retrieve_attested_release(manifest, private_stage, token):
     ref = json.loads(github_request(f'{API_ROOT}/git/ref/heads/main', token, 64 * 1024))
     require(ref.get('object', {}).get('sha') == manifest['commit'], 'A newer POS commit is on main; refusing a stale release.')
     listing = json.loads(github_request(f'{run_url}/artifacts?per_page=100', token, 2 * 1024 * 1024))
-    matches = [item for item in listing.get('artifacts', []) if item.get('name') == ARTIFACT_NAME and item.get('expired') is False]
+    expected_artifact_name = ARTIFACT_NAME_PREFIX + str(manifest['run_attempt'])
+    matches = [item for item in listing.get('artifacts', []) if item.get('name') == expected_artifact_name and item.get('expired') is False]
     require(len(matches) == 1, 'The successful source run does not have exactly one unexpired POS runtime artifact.')
     artifact = matches[0]
     trusted_digest = str(artifact.get('digest', ''))
@@ -193,6 +194,8 @@ def safe_extract(archive_path, destination):
     require((destination / 'server.mjs').is_file() and (destination / 'package.json').is_file(), 'Release is missing required POS runtime files.')
     require((destination / 'node_modules').is_dir(), 'Release is missing installed runtime dependencies.')
     require((destination / 'test-dist' / 'index.html').is_file(), 'Release is missing its test POS web build.')
+    require((destination / 'CUSTOMLI_V5_SOURCE_COMMIT').is_file(), 'Release is missing its source commit attestation.')
+    require(SHA.fullmatch((destination / 'CUSTOMLI_V5_SOURCE_COMMIT').read_text(encoding='ascii').strip()) is not None, 'Release source commit attestation is malformed.')
     html = (destination / 'test-dist' / 'index.html').read_text(encoding='utf-8')
     require('/v5-test/' in html, 'Test POS web build has the wrong application base path.')
 
@@ -227,11 +230,16 @@ def verify_running_test_configuration():
     require(environment.get('V5_DATA_DIR') == str(DATA), 'POS test service is not configured with its isolated data directory.')
     require(environment.get('V5_API_PREFIX') == '/v5-test/api', 'POS test service is not configured with the test API prefix.')
     require(environment.get('PORT') == str(PORT), 'POS test service is not configured on the test API port.')
+    kds_database = environment.get('V5_PRINT_KDS_DB')
+    if kds_database:
+        resolved = Path(kds_database).resolve(strict=True)
+        test_kds_root = Path('/var/lib/customli-v5-kds-test').resolve(strict=True)
+        require(os.path.commonpath([str(test_kds_root), str(resolved)]) == str(test_kds_root), 'POS test printing is not connected to isolated KDS test data.')
 
 
-def financial_rows():
-    require(DB.is_file() and not DB.is_symlink(), 'POS test database is missing or unsafe.')
-    with sqlite3.connect('file:' + str(DB) + '?mode=ro', uri=True, timeout=10) as connection:
+def financial_rows(database=DB):
+    require(database.is_file() and not database.is_symlink(), 'POS test database is missing or unsafe.')
+    with sqlite3.connect('file:' + str(database) + '?mode=ro', uri=True, timeout=10) as connection:
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         result = {
             'orders': {row[0]: row for row in connection.execute('SELECT id,receipt_number,created_at,subtotal,tax,total,refund_total,status,payment_method FROM orders ORDER BY id')},
@@ -242,6 +250,25 @@ def financial_rows():
         else:
             result['cost_snapshots'] = {}
         return result
+
+
+def database_shape(database):
+    with sqlite3.connect('file:' + str(database) + '?mode=ro', uri=True, timeout=10) as connection:
+        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        counts = {}
+        columns = {}
+        for name in tables:
+            identifier = '"' + name.replace('"', '""') + '"'
+            counts[name] = connection.execute('SELECT count(*) FROM ' + identifier).fetchone()[0]
+            columns[name] = [row[1] for row in connection.execute('PRAGMA table_info(' + identifier + ')')]
+        return {'counts': counts, 'columns': columns}
+
+
+def verify_non_destructive_migration(before, after):
+    require(set(before['counts']).issubset(after['counts']), 'Migration removed an existing database table.')
+    for table, old_count in before['counts'].items():
+        require(after['counts'][table] >= old_count, f'Migration removed rows from {table}.')
+        require(set(before['columns'][table]).issubset(after['columns'].get(table, [])), f'Migration removed a column from {table}.')
 
 
 def financial_counts(rows):
@@ -261,8 +288,8 @@ def backup_database(destination):
         require(target.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', 'Database backup integrity check failed.')
 
 
-def db_integrity():
-    with sqlite3.connect('file:' + str(DB) + '?mode=ro', uri=True, timeout=10) as connection:
+def db_integrity(database=DB):
+    with sqlite3.connect('file:' + str(database) + '?mode=ro', uri=True, timeout=10) as connection:
         require(connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', 'POS test database integrity check failed.')
         require(not connection.execute('PRAGMA foreign_key_check').fetchall(), 'POS test database foreign-key check failed.')
 
@@ -400,11 +427,18 @@ def main():
             # Rehearse migrations against a consistent SQLite copy as the restricted POS-test identity.
             dry_db = stage / '.migration-dry-run.sqlite'
             backup_database(dry_db)
+            preflight_financial = financial_rows(dry_db)
+            preflight_shape = database_shape(dry_db)
             os.chown(dry_db, app_uid, app_gid)
             os.chmod(dry_db, 0o600)
             migration = "import{DatabaseSync}from'node:sqlite';import{migrateFoodModel}from'./food-model.mjs';import{migratePurchasing}from'./purchasing.mjs';import{migrateRecipeCosting}from'./recipe-costing.mjs';const db=new DatabaseSync(process.argv[1]);db.exec('PRAGMA foreign_keys=ON');migrateFoodModel(db);migratePurchasing(db);migrateRecipeCosting(db);if(db.prepare('PRAGMA foreign_key_check').all().length)throw Error('Foreign key failure');db.close()"
             run('runuser', '--user', APP_USER, '--', node, '--input-type=module', '-e', migration, str(dry_db), cwd=stage)
+            db_integrity(dry_db)
+            verify_non_destructive_migration(preflight_shape, database_shape(dry_db))
+            verify_historical_financial_rows(preflight_financial, financial_rows(dry_db))
             dry_db.unlink()
+            for suffix in ('-wal', '-shm'):
+                Path(str(dry_db) + suffix).unlink(missing_ok=True)
 
             # Quiesce the test writer before taking the rollback snapshot. Never restore an old DB
             # after restarting the service: accepted test sales must survive any later rollback.
