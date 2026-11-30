@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateFoodModel} from '../food-model.mjs';
+import {migrateMenuAdmin,handleMenuAdmin} from '../menu-admin.mjs';
 import {migratePurchasing} from '../purchasing.mjs';
 import {migrateRecipeCosting,handleRecipeCosting} from '../recipe-costing.mjs';
 import {migrateStockControl,handleStockControl,stockVariance} from '../stock-control.mjs';
@@ -10,13 +11,15 @@ import {toBase,purchasePackBase,variance,suggestPurchase,consumptionFromSnapshot
 import {migrateSaleCosts,snapshotSaleCost} from '../sales-costs.mjs';
 
 function fixture(){const db=new DatabaseSync(':memory:');db.exec(`PRAGMA foreign_keys=ON;
- CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1);
+ CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price INTEGER NOT NULL,image TEXT DEFAULT '',active INTEGER NOT NULL DEFAULT 1);
+ CREATE TABLE categories(id TEXT PRIMARY KEY,name TEXT UNIQUE,sort_order INTEGER DEFAULT 0,active INTEGER DEFAULT 1);
  CREATE TABLE shifts(id TEXT PRIMARY KEY,opened_at TEXT NOT NULL,closed_at TEXT,opening_cash INTEGER NOT NULL);
  CREATE TABLE orders(id TEXT PRIMARY KEY,created_at TEXT NOT NULL,status TEXT NOT NULL);
  CREATE TABLE order_items(id TEXT PRIMARY KEY,order_id TEXT NOT NULL REFERENCES orders(id));
  CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY,quantity INTEGER NOT NULL,complete INTEGER NOT NULL,reason TEXT NOT NULL,components_json TEXT NOT NULL);
  INSERT INTO shifts VALUES('shift','2026-11-20T00:00:00Z',NULL,0);`);
  migrateFoodModel(db);migratePurchasing(db);migrateRecipeCosting(db);migrateStockControl(db);migrateShiftReconciliation(db);
+ migrateMenuAdmin(db);db.exec("INSERT INTO categories(id,name) VALUES('burgers-category','Burgers')");
  db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('beef','Beef','g',1,'kg',30000,'2026-11-20',1,'each'),('roll','Roll','each',12,'each',12000,'2026-11-20',1,'each')");return db}
 function call(db,path,method='GET',body={},user={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'one'}}){let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body);return result}
 
@@ -238,6 +241,7 @@ test('disabled stock stages reject writes while preserving historical reads and 
 });
 
 test('end-to-end recipe sale, count variance, replenishment, partial receipt and next-shift continuity',()=>{
+ const productId='00000000-0000-4000-8000-000000000001';
  const db=fixture(),owner={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'one'}};
  db.exec("INSERT INTO shifts VALUES('prior','2026-11-19T00:00:00Z',NULL,0)");
  db.exec(`ALTER TABLE order_items ADD COLUMN product_id TEXT;
@@ -249,14 +253,17 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
   ALTER TABLE order_item_cost_snapshots ADD COLUMN recorded_at TEXT;
   CREATE TABLE modifier_options(id TEXT PRIMARY KEY);
   CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);
-  INSERT INTO products(id,name,category,price,active) VALUES('burger','Test Burger','Burgers',12000,1);`);
+  INSERT INTO products(id,name,category,price,active) VALUES('${productId}','Test Burger','Burgers',12000,1);`);
  migrateSaleCosts(db);
  const recipeRes={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};
  handleRecipeCosting(new URL('https://example.test/v5/api/recipe-costing'),'POST',recipeRes,db,owner,{
-  name:'Test Burger',status:'Approved',yieldQuantity:1,yieldUnit:'burger',productIds:['burger'],
+  name:'Test Burger',status:'Approved',yieldQuantity:1,yieldUnit:'burger',
   lines:[{itemId:'beef',lineType:'ingredient',quantity:90,unitUsed:'g',wastePercent:0}]
  });
  assert.equal(recipeRes.status,201,'Recipe configured with a purchasing-linked ingredient');
+ const menuRes={writeHead(status){this.status=status},end(payload){this.data=JSON.parse(payload)}};
+ handleMenuAdmin({db,p:'/products/'+productId,method:'PATCH',b:{name:'Test Burger',category:'Burgers',price:120,recipeId:recipeRes.data.recipe.id},user:owner,res:menuRes,seedProductPrices:()=>{}});
+ assert.equal(menuRes.status,200,`Approved recipe is linked through menu-item management: ${menuRes.data.message}`);
  call(db,'/settings','PUT',{model:'smart',salesEnabled:true,cleaningEnabled:true,countsEnabled:true,requisitionsEnabled:true,receivingRequired:true,timezone:'Asia/Bangkok'},owner);
  call(db,'/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'shift',countUnit:'kg',par:15,tolerance:.5},owner);
  const openingSchedule=call(db,'/schedules','POST',{name:'Acceptance opening',frequency:'shift',itemIds:['beef']},owner).body.id;
@@ -272,8 +279,8 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
  db.prepare("UPDATE stock_movements SET created_at='2026-11-20T02:00:00Z' WHERE kind='receipt'").run();
 
  db.prepare('INSERT INTO orders VALUES(?,?,?)').run('acceptance-sale','2026-11-20T03:00:00Z','paid');
- db.prepare('INSERT INTO order_items(id,order_id,product_id,quantity) VALUES(?,?,?,?)').run('acceptance-sale-line','acceptance-sale','burger',2);
- snapshotSaleCost(db,'acceptance-sale-line','burger',2);
+ db.prepare('INSERT INTO order_items(id,order_id,product_id,quantity) VALUES(?,?,?,?)').run('acceptance-sale-line','acceptance-sale',productId,2);
+ snapshotSaleCost(db,'acceptance-sale-line',productId,2);
  const historical=db.prepare('SELECT quantity,complete,components_json FROM order_item_cost_snapshots WHERE order_item_id=?').get('acceptance-sale-line');
  assert.equal(historical.complete,1,'POS sale has a complete immutable recipe snapshot');
  assert.equal(consumptionFromSnapshots([historical],'beef').quantity,180,'Two sold burgers consume two recipe portions');
