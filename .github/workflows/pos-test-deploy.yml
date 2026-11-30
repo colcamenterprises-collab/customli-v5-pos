@@ -1,0 +1,128 @@
+name: POS test deployment
+
+on:
+  workflow_run:
+    workflows: [POS release gate]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: customli-v5-pos-test-deployment
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out the exact tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Repeat the full release gate on the exact release commit
+        run: npm run release:gate
+      - name: Assemble runtime artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-package
+          mkdir release-package
+          git archive "${{ github.event.workflow_run.head_sha }}" | tar -x -C release-package
+          git fetch --no-tags origin main
+          test "$(git rev-parse origin/main)" = "${{ github.event.workflow_run.head_sha }}"
+          npm ci --omit=dev --prefix release-package
+          cp -a test-dist release-package/test-dist
+          if find release-package/node_modules -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
+            echo 'Unexpected dependency symlink in runtime package' >&2
+            exit 1
+          fi
+          find release-package/node_modules -type d -name .bin -prune -exec rm -rf {} +
+          (cd release-package && find . -mindepth 1 -printf '%P\0' | tar --no-recursion -czf ../pos-test-release.tar.gz --null -T -)
+          sha256sum pos-test-release.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pos-test-release
+          path: pos-test-release.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy-test:
+    needs: build-release
+    runs-on: [self-hosted, linux, x64, customli-v5]
+    timeout-minutes: 20
+    steps:
+      - name: Verify deployment event and runner identity
+        shell: bash
+        env:
+          EVENT_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          EVENT_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          test "$EVENT_REPO" = 'colcamenterprises-collab/customli-v5-pos'
+          test "$EVENT_BRANCH" = main
+          printf '%s' "$EVENT_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          test "$(id -un)" = customli-v5-deploy
+          test "$(hostname)" = srv1377272
+      - name: Download the verified release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pos-test-release
+          path: ${{ runner.temp }}/pos-test-release
+      - name: Stage release and publish POS test
+        shell: bash
+        env:
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          artifact="$RUNNER_TEMP/pos-test-release/pos-test-release.tar.gz"
+          test -f "$artifact" && test ! -L "$artifact"
+          incoming=/opt/customli-v5-ci/incoming/pos-test-release
+          mkdir -p "$incoming"
+          test ! -L "$incoming"
+          find "$incoming" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          install -m 0640 "$artifact" "$incoming/payload.tar.gz"
+          tar -xOf "$artifact" scripts/customli-v5-publish-pos-test.py > "$incoming/customli-v5-publish-pos-test.py"
+          tar -xOf "$artifact" infra/customli-v5-pos-test-bootstrap.sh > "$incoming/customli-v5-pos-test-bootstrap.sh"
+          chmod 0640 "$incoming/customli-v5-publish-pos-test.py" "$incoming/customli-v5-pos-test-bootstrap.sh"
+          digest="$(sha256sum "$incoming/payload.tar.gz" | cut -d' ' -f1)"
+          python3 - "$incoming/manifest.json" "$EVENT_SHA" "$RUN_ID" "$RUN_ATTEMPT" "$digest" <<'PY'
+          import json, os, sys
+          path, commit, run_id, attempt, digest = sys.argv[1:]
+          data = {
+              'repository': 'colcamenterprises-collab/customli-v5-pos',
+              'environment': 'test',
+              'ref': 'refs/heads/main',
+              'commit': commit,
+              'run_id': run_id,
+              'run_attempt': attempt,
+              'artifact_sha256': digest,
+          }
+          with open(path, 'x', encoding='utf-8') as stream:
+              json.dump(data, stream, sort_keys=True)
+              stream.write('\n')
+          os.chmod(path, 0o640)
+          PY
+          if [[ -x /usr/local/sbin/customli-v5-publish-pos-test ]] && sudo -n -l /usr/local/sbin/customli-v5-publish-pos-test "" >/dev/null 2>&1; then
+            sudo -n /usr/local/sbin/customli-v5-publish-pos-test
+          else
+            echo 'BLOCKED: one-time root setup is required; the verified release and checksum-locked setup script are staged.'
+            exit 78
+          fi
