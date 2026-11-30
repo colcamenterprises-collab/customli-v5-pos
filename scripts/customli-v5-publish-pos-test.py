@@ -425,7 +425,12 @@ def main():
             backup = BACKUPS / f'{stamp}-{commit}'
             backup.mkdir(mode=0o700)
             # Rehearse migrations against a consistent SQLite copy as the restricted POS-test identity.
-            dry_db = stage / '.migration-dry-run.sqlite'
+            # Keep SQLite sidecars in an app-writable data directory. The release
+            # tree is deliberately root-owned and read-only to the service identity.
+            rehearsal_dir = Path(tempfile.mkdtemp(prefix='.migration-rehearsal-', dir=stage))
+            os.chown(rehearsal_dir, app_uid, app_gid)
+            os.chmod(rehearsal_dir, 0o700)
+            dry_db = rehearsal_dir / 'migration.sqlite'
             backup_database(dry_db)
             preflight_financial = financial_rows(dry_db)
             preflight_shape = database_shape(dry_db)
@@ -436,9 +441,8 @@ def main():
             db_integrity(dry_db)
             verify_non_destructive_migration(preflight_shape, database_shape(dry_db))
             verify_historical_financial_rows(preflight_financial, financial_rows(dry_db))
-            dry_db.unlink()
-            for suffix in ('-wal', '-shm'):
-                Path(str(dry_db) + suffix).unlink(missing_ok=True)
+            shutil.rmtree(rehearsal_dir)
+            rehearsal_dir = None
 
             # Quiesce the test writer before taking the rollback snapshot. Never restore an old DB
             # after restarting the service: accepted test sales must survive any later rollback.
@@ -538,10 +542,10 @@ def main():
                         os.chmod(restore_dropin, 0o644)
                         os.replace(restore_dropin, DROPIN)
                     run('systemctl', 'daemon-reload')
-                run('systemctl', 'start', SERVICE)
-                health()
                 if owners:
                     restore_ownership(owners)
+                run('systemctl', 'start', SERVICE)
+                health()
             if backup and backup.is_dir():
                 (backup / 'failure.txt').write_text(type(error).__name__ + ': ' + str(error) + '\n')
             raise
@@ -554,6 +558,8 @@ def main():
                     shutil.rmtree(runtime_release)
             if private_stage.exists():
                 shutil.rmtree(private_stage)
+            if 'rehearsal_dir' in locals() and rehearsal_dir and rehearsal_dir.exists():
+                shutil.rmtree(rehearsal_dir)
 
 
 if __name__ == '__main__':
