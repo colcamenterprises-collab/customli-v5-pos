@@ -12,11 +12,14 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
+import zipfile
 from datetime import datetime, timezone
-from urllib.request import urlopen
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 INCOMING = Path('/opt/customli-v5-ci/incoming/pos-test-release')
 INCOMING_ROOT = Path('/opt/customli-v5-ci/incoming')
@@ -39,6 +42,9 @@ MAX_ARCHIVE = 700 * 1024 * 1024
 MAX_UNPACKED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 120_000
 SHA = re.compile(r'^[0-9a-f]{40}$')
+EXPECTED_WORKFLOW_ID = 402497180
+API_ROOT = 'https://api.github.com/repos/colcamenterprises-collab/customli-v5-pos'
+ARTIFACT_NAME = 'pos-test-release'
 
 
 def run(*args, cwd=None):
@@ -87,20 +93,70 @@ def read_manifest(owner_uid, private_stage):
     require(INCOMING_ROOT.is_dir() and not INCOMING_ROOT.is_symlink(), 'Incoming root is not a real directory.')
     require(INCOMING.is_dir() and not INCOMING.is_symlink(), 'Test release staging directory is missing or unsafe.')
     require(INCOMING.resolve() == INCOMING_ROOT / 'pos-test-release', 'Unexpected incoming path.')
-    manifest_path, archive_path = INCOMING / 'manifest.json', INCOMING / 'payload.tar.gz'
+    manifest_path = INCOMING / 'manifest.json'
     manifest_copy = private_stage / 'manifest.json'
-    archive_copy = private_stage / 'payload.tar.gz'
     _, manifest_size = copy_staged_file(manifest_path, manifest_copy, owner_uid, 16 * 1024)
     require(manifest_size > 0, 'Release manifest is empty.')
-    archive_digest, archive_size = copy_staged_file(archive_path, archive_copy, owner_uid, MAX_ARCHIVE)
-    require(archive_size > 0, 'Release archive is empty.')
     data = strict_json(manifest_copy.read_bytes())
     require(data.get('repository') == REPOSITORY, 'Release repository does not match.')
     require(data.get('environment') == 'test' and data.get('ref') == 'refs/heads/main', 'Only a main-branch test release is permitted.')
     require(SHA.fullmatch(str(data.get('commit', ''))) is not None, 'Invalid release commit identifier.')
     require(str(data.get('run_id', '')).isdigit() and str(data.get('run_attempt', '')).isdigit(), 'Invalid workflow provenance fields.')
-    require(re.fullmatch(r'[0-9a-f]{64}', str(data.get('artifact_sha256', ''))) and archive_digest == data['artifact_sha256'], 'Release archive integrity check failed.')
-    return data, archive_copy
+    return data
+
+
+class SafeArtifactRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        parsed = urlparse(new_url)
+        hostname = parsed.hostname or ''
+        allowed = hostname == 'api.github.com' or hostname.endswith(('.blob.core.windows.net', '.actions.githubusercontent.com'))
+        require(parsed.scheme == 'https' and allowed, 'GitHub artifact redirect host is not permitted.')
+        # Never forward the repository token to GitHub's temporary artifact host.
+        return Request(new_url, headers={'User-Agent': 'customli-v5-pos-deployer', 'Accept': 'application/octet-stream'})
+
+
+def github_request(url, token, limit):
+    require(url.startswith(API_ROOT + '/'), 'GitHub API request path is outside the authorised repository.')
+    request = Request(url, headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'customli-v5-pos-deployer'})
+    with build_opener(SafeArtifactRedirect()).open(request, timeout=30) as response:
+        payload = response.read(limit + 1)
+    require(len(payload) <= limit, 'GitHub response exceeded its permitted size.')
+    return payload
+
+
+def retrieve_attested_release(manifest, private_stage, token):
+    require(20 <= len(token) <= 512 and '\n' not in token and '\r' not in token, 'GitHub read token is malformed.')
+    run_url = f"{API_ROOT}/actions/runs/{manifest['run_id']}"
+    run_data = json.loads(github_request(run_url, token, 1024 * 1024))
+    require(run_data.get('repository', {}).get('full_name') == REPOSITORY, 'Release run belongs to a different repository.')
+    require(run_data.get('workflow_id') == EXPECTED_WORKFLOW_ID, 'Release was not produced by the approved POS release workflow.')
+    require(run_data.get('event') == 'push' and run_data.get('head_branch') == 'main' and run_data.get('conclusion') == 'success', 'Source release workflow has not passed on main.')
+    require(run_data.get('head_sha') == manifest['commit'] and run_data.get('run_attempt') == int(manifest['run_attempt']), 'Manifest does not match the successful source workflow run.')
+    require((run_data.get('head_repository') or {}).get('full_name') == REPOSITORY, 'Forked release provenance is not accepted.')
+    ref = json.loads(github_request(f'{API_ROOT}/git/ref/heads/main', token, 64 * 1024))
+    require(ref.get('object', {}).get('sha') == manifest['commit'], 'A newer POS commit is on main; refusing a stale release.')
+    listing = json.loads(github_request(f'{run_url}/artifacts?per_page=100', token, 2 * 1024 * 1024))
+    matches = [item for item in listing.get('artifacts', []) if item.get('name') == ARTIFACT_NAME and item.get('expired') is False]
+    require(len(matches) == 1, 'The successful source run does not have exactly one unexpired POS runtime artifact.')
+    artifact = matches[0]
+    trusted_digest = str(artifact.get('digest', ''))
+    require(re.fullmatch(r'sha256:[0-9a-f]{64}', trusted_digest) is not None, 'GitHub did not provide a trusted SHA-256 artifact digest.')
+    zipped = github_request(f"{API_ROOT}/actions/artifacts/{artifact['id']}/zip", token, MAX_ARCHIVE)
+    require('sha256:' + hashlib.sha256(zipped).hexdigest() == trusted_digest, 'Downloaded release artifact failed the GitHub digest check.')
+    zip_path = private_stage / 'github-artifact.zip'
+    zip_path.write_bytes(zipped)
+    payload = private_stage / 'payload.tar.gz'
+    with zipfile.ZipFile(zip_path) as archive:
+        members = archive.infolist()
+        require(len(members) == 1 and members[0].filename == 'pos-test-release.tar.gz', 'GitHub release artifact contains unexpected files.')
+        info = members[0]
+        mode = info.external_attr >> 16
+        require(not stat.S_ISLNK(mode) and info.file_size <= MAX_ARCHIVE, 'GitHub release artifact payload is unsafe or too large.')
+        with archive.open(info) as source, payload.open('xb') as target:
+            shutil.copyfileobj(source, target, 1024 * 1024)
+    payload.chmod(0o600)
+    proof = {'workflow_id': run_data['workflow_id'], 'source_run_id': run_data['id'], 'commit': run_data['head_sha'], 'artifact_id': artifact['id'], 'artifact_digest': trusted_digest}
+    return payload, proof
 
 
 def safe_extract(archive_path, destination):
@@ -173,18 +229,30 @@ def verify_running_test_configuration():
     require(environment.get('PORT') == str(PORT), 'POS test service is not configured on the test API port.')
 
 
-def db_snapshot():
+def financial_rows():
     require(DB.is_file() and not DB.is_symlink(), 'POS test database is missing or unsafe.')
     with sqlite3.connect('file:' + str(DB) + '?mode=ro', uri=True, timeout=10) as connection:
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         result = {
-            'orders': connection.execute('SELECT count(*),coalesce(sum(total),0),coalesce(sum(refund_total),0) FROM orders').fetchone(),
-            'lines': connection.execute('SELECT count(*),coalesce(sum(price*quantity),0) FROM order_items').fetchone(),
-            'shifts': connection.execute('SELECT count(*),coalesce(sum(closed_at IS NULL),0) FROM shifts').fetchone(),
+            'orders': {row[0]: row for row in connection.execute('SELECT id,receipt_number,created_at,subtotal,tax,total,refund_total,status,payment_method FROM orders ORDER BY id')},
+            'lines': {row[0]: row for row in connection.execute('SELECT id,order_id,product_id,name,price,quantity FROM order_items ORDER BY id')},
         }
         if 'order_item_cost_snapshots' in names:
-            result['cost_snapshots'] = connection.execute('SELECT count(*),coalesce(sum(total_cost_minor),0) FROM order_item_cost_snapshots').fetchone()
+            result['cost_snapshots'] = {row[0]: row for row in connection.execute('SELECT order_item_id,per_item_cost_minor,total_cost_minor,quantity,complete,reason,components_json,recorded_at FROM order_item_cost_snapshots ORDER BY order_item_id')}
+        else:
+            result['cost_snapshots'] = {}
         return result
+
+
+def financial_counts(rows):
+    return {name: len(values) for name, values in rows.items()}
+
+
+def verify_historical_financial_rows(before, after):
+    for table, previous_rows in before.items():
+        current_rows = after.get(table, {})
+        for row_id, previous in previous_rows.items():
+            require(current_rows.get(row_id) == previous, f'Existing historical {table} record changed during deployment.')
 
 
 def backup_database(destination):
@@ -245,76 +313,141 @@ def restore_ownership(records):
             os.chmod(path, metadata[2], follow_symlinks=False)
 
 
+def set_stage_permissions(root, group_id, public_read=False):
+    for path in [root, *root.rglob('*')]:
+        require(not path.is_symlink(), 'Unexpected symlink in release stage.')
+        os.chown(path, 0, group_id, follow_symlinks=False)
+        if path.is_dir():
+            path.chmod(0o755 if public_read else 0o750)
+        else:
+            path.chmod(0o644 if public_read else 0o640)
+
+
+def update_publisher_from_verified_release(release):
+    source = release / 'scripts/customli-v5-publish-pos-test.py'
+    require(source.is_file() and not source.is_symlink(), 'Authenticated release is missing the test publisher source.')
+    destination = Path('/usr/local/sbin/customli-v5-publish-pos-test')
+    temporary = destination.with_name(destination.name + '.next-' + str(os.getpid()))
+    shutil.copyfile(source, temporary)
+    os.chown(temporary, 0, 0)
+    os.chmod(temporary, 0o755)
+    os.replace(temporary, destination)
+    digest = hashlib.sha256()
+    with destination.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     require(os.geteuid() == 0, 'Publisher must run as root through its restricted sudo rule.')
     runner_uid = pwd.getpwnam(RUNNER).pw_uid
     app_uid, app_gid = pwd.getpwnam(APP_USER).pw_uid, grp.getgrnam(APP_USER).gr_gid
     require(RELEASES.is_dir() and not RELEASES.is_symlink(), 'Release root is missing or unsafe.')
+    token = sys.stdin.readline(513).strip()
+    require(token, 'GitHub read token is required on standard input; it is never logged.')
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         private_stage = Path(tempfile.mkdtemp(prefix='.v5-pos-test-input-', dir=RELEASES))
         os.chmod(private_stage, 0o700)
+        stage = None
+        runtime_release = None
+        backup = None
+        old_runtime = old_static = old_dropin = None
+        owners = None
+        stopped = False
+        start_attempted = False
+        links_changed = False
+        release_created = False
         try:
-            manifest, archive = read_manifest(runner_uid, private_stage)
-        except Exception:
-            shutil.rmtree(private_stage)
-            raise
-        commit = manifest['commit']
-        runtime_release = RELEASES / f'v5-pos-runtime-test-{commit}'
-        if runtime_release.exists():
+            manifest = read_manifest(runner_uid, private_stage)
+            archive, proof = retrieve_attested_release(manifest, private_stage, token)
+            commit = manifest['commit']
+            runtime_release = RELEASES / f'v5-pos-runtime-test-{commit}'
+            if runtime_release.exists():
+                verify_running_test_configuration()
+                active = link_target(RUNTIME_LINK)
+                require(active == runtime_release.resolve(), 'A release for this commit already exists but is not active; refusing to overwrite it.')
+                health()
+                print(json.dumps({'status': 'ALREADY_DEPLOYED_TO_TEST', 'commit': commit, 'runtime': str(runtime_release), 'provenance': proof, 'health': 'pass'}))
+                return
+
+            old_workdir = service_state()
             verify_running_test_configuration()
-            active = link_target(RUNTIME_LINK)
-            require(active == runtime_release.resolve(), 'A release for this commit already exists but is not active; refusing to overwrite it.')
-            health()
-            print(json.dumps({'status': 'ALREADY_DEPLOYED_TO_TEST', 'commit': commit, 'runtime': str(runtime_release), 'health': 'pass'}))
-            shutil.rmtree(private_stage)
-            return
-        old_workdir = service_state()
-        verify_running_test_configuration()
-        old_runtime = link_target(RUNTIME_LINK)
-        old_static = link_target(STATIC_LINK)
-        RELEASES.mkdir(parents=True, exist_ok=True)
-        BACKUPS.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(BACKUPS, 0o700)
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        backup = BACKUPS / f'{stamp}-{commit}'
-        backup.mkdir(mode=0o700)
-        before = db_snapshot()
-        owners = data_ownership()
-        old_dropin = DROPIN.read_bytes() if DROPIN.exists() else None
-        (backup / 'before.json').write_text(json.dumps({'commit': commit, 'old_workdir': str(old_workdir), 'old_runtime': str(old_runtime) if old_runtime else None, 'old_static': str(old_static) if old_static else None, 'financial': before, 'data_ownership': owners, 'had_managed_dropin': old_dropin is not None}, indent=2) + '\n')
-        backup_database(backup / 'pos.sqlite')
-        stage = Path(tempfile.mkdtemp(prefix='.v5-pos-test-stage-', dir=RELEASES))
-        runtime_release = RELEASES / f'v5-pos-runtime-test-{commit}'
-        changed = False
-        try:
+            old_runtime = link_target(RUNTIME_LINK)
+            old_static = link_target(STATIC_LINK)
+            if DROPIN.exists():
+                require(DROPIN.is_file() and not DROPIN.is_symlink(), 'Unexpected POS test service override.')
+                old_dropin = DROPIN.read_bytes()
+                require(old_dropin.startswith(b'# Managed by customli-v5-publish-pos-test\n'), 'POS test service override is not managed by this publisher.')
+
+            stage = Path(tempfile.mkdtemp(prefix='.v5-pos-test-stage-', dir=RELEASES))
             safe_extract(archive, stage)
+            embedded_commit = (stage / 'CUSTOMLI_V5_SOURCE_COMMIT').read_text(encoding='ascii').strip()
+            require(embedded_commit == commit, 'Artifact source commit does not match the authenticated release run.')
             node = shutil.which('node')
             require(node is not None and Path(node).is_absolute(), 'Node.js executable is not available to the POS test service.')
+            set_stage_permissions(stage, app_gid)
             for source in stage.glob('*.mjs'):
                 run(node, '--check', str(source))
-            shutil.copyfile(archive, backup / 'payload.tar.gz')
-            dry_db = backup / 'migration-dry-run.sqlite'
-            shutil.copy2(backup / 'pos.sqlite', dry_db)
+
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            BACKUPS.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(BACKUPS, 0o700)
+            backup = BACKUPS / f'{stamp}-{commit}'
+            backup.mkdir(mode=0o700)
+            # Rehearse migrations against a consistent SQLite copy as the restricted POS-test identity.
+            dry_db = stage / '.migration-dry-run.sqlite'
+            backup_database(dry_db)
+            os.chown(dry_db, app_uid, app_gid)
+            os.chmod(dry_db, 0o600)
             migration = "import{DatabaseSync}from'node:sqlite';import{migrateFoodModel}from'./food-model.mjs';import{migratePurchasing}from'./purchasing.mjs';import{migrateRecipeCosting}from'./recipe-costing.mjs';const db=new DatabaseSync(process.argv[1]);db.exec('PRAGMA foreign_keys=ON');migrateFoodModel(db);migratePurchasing(db);migrateRecipeCosting(db);if(db.prepare('PRAGMA foreign_key_check').all().length)throw Error('Foreign key failure');db.close()"
-            run(node, '--input-type=module', '-e', migration, str(dry_db), cwd=stage)
+            run('runuser', '--user', APP_USER, '--', node, '--input-type=module', '-e', migration, str(dry_db), cwd=stage)
+            dry_db.unlink()
+
+            # Quiesce the test writer before taking the rollback snapshot. Never restore an old DB
+            # after restarting the service: accepted test sales must survive any later rollback.
+            run('systemctl', 'stop', SERVICE)
+            stopped = True
+            before = financial_rows()
+            owners = data_ownership()
+            backup_database(backup / 'pos.sqlite')
+            shutil.copyfile(archive, backup / 'payload.tar.gz')
+            (backup / 'before.json').write_text(json.dumps({
+                'commit': commit,
+                'source_run_id': proof['source_run_id'],
+                'artifact_id': proof['artifact_id'],
+                'artifact_digest': proof['artifact_digest'],
+                'old_workdir': str(old_workdir),
+                'old_runtime': str(old_runtime) if old_runtime else None,
+                'old_static': str(old_static) if old_static else None,
+                'historical_financial_record_counts': financial_counts(before),
+                'data_ownership': owners,
+            }, indent=2) + '\n')
+
             os.rename(stage, runtime_release)
-            for path in [runtime_release, *runtime_release.rglob('*')]:
-                os.chown(path, 0, app_gid, follow_symlinks=False)
-                if path.is_dir():
-                    path.chmod(0o755)
-                elif path.is_file():
-                    path.chmod(0o644)
-            release_record = {'repository': REPOSITORY, 'environment': 'test', 'commit': commit, 'run_id': manifest['run_id'], 'run_attempt': manifest['run_attempt'], 'deployed_at': datetime.now(timezone.utc).isoformat(), 'backup': str(backup)}
+            stage = None
+            release_created = True
+            set_stage_permissions(runtime_release, app_gid, public_read=True)
+            release_record = {
+                'repository': REPOSITORY,
+                'environment': 'test',
+                'commit': commit,
+                'run_id': proof['source_run_id'],
+                'artifact_id': proof['artifact_id'],
+                'artifact_digest': proof['artifact_digest'],
+                'deployed_at': datetime.now(timezone.utc).isoformat(),
+                'backup': str(backup),
+            }
             (runtime_release / 'CUSTOMLI_V5_RELEASE.json').write_text(json.dumps(release_record, indent=2) + '\n')
             (runtime_release / 'CUSTOMLI_V5_RELEASE.json').chmod(0o644)
             os.chown(runtime_release / 'CUSTOMLI_V5_RELEASE.json', 0, app_gid)
             require(runtime_release.resolve() == RELEASES / f'v5-pos-runtime-test-{commit}', 'Release path resolution failed.')
-            run('systemctl', 'stop', SERVICE)
-            changed = True
+
             for path in [DATA, *DATA.rglob('*')]:
                 os.chown(path, app_uid, app_gid, follow_symlinks=False)
+            links_changed = True
             dropin_content = f'# Managed by customli-v5-publish-pos-test\n[Service]\nUser={APP_USER}\nGroup={APP_USER}\nWorkingDirectory={RUNTIME_LINK}\nExecStart=\nExecStart={node} {RUNTIME_LINK}/server.mjs\n'
             DROPIN.parent.mkdir(parents=True, exist_ok=True)
             temp_dropin = DROPIN.with_name(DROPIN.name + '.new')
@@ -324,48 +457,67 @@ def main():
             switch_link(RUNTIME_LINK, runtime_release)
             switch_link(STATIC_LINK, runtime_release / 'test-dist')
             run('systemctl', 'daemon-reload')
+            start_attempted = True
             run('systemctl', 'start', SERVICE)
+            stopped = False
             health()
             verify_running_test_configuration()
-            after = db_snapshot()
-            require(after == before, 'POS financial records changed during deployment.')
+            after = financial_rows()
+            verify_historical_financial_rows(before, after)
             db_integrity()
-            (backup / 'after.json').write_text(json.dumps({'financial': after, 'health': 'pass', 'release': release_record}, indent=2) + '\n')
-            print(json.dumps({'status': 'DEPLOYED_TO_TEST', 'commit': commit, 'runtime': str(runtime_release), 'static': str(runtime_release / 'test-dist'), 'backup': str(backup), 'health': 'pass', 'financial_records_unchanged': True}))
+            release_record['publisher_sha256'] = update_publisher_from_verified_release(runtime_release)
+            (runtime_release / 'CUSTOMLI_V5_RELEASE.json').write_text(json.dumps(release_record, indent=2) + '\n')
+            (runtime_release / 'CUSTOMLI_V5_RELEASE.json').chmod(0o644)
+            os.chown(runtime_release / 'CUSTOMLI_V5_RELEASE.json', 0, app_gid)
+            (backup / 'after.json').write_text(json.dumps({
+                'health': 'pass',
+                'historical_financial_record_counts': financial_counts(before),
+                'release': release_record,
+            }, indent=2) + '\n')
+            print(json.dumps({
+                'status': 'DEPLOYED_TO_TEST',
+                'commit': commit,
+                'runtime': str(runtime_release),
+                'static': str(runtime_release / 'test-dist'),
+                'backup': str(backup),
+                'provenance': proof,
+                'health': 'pass',
+                'historical_financial_records_unchanged': True,
+            }))
         except Exception as error:
-            if changed:
+            if stopped or start_attempted:
                 subprocess.run(['systemctl', 'stop', SERVICE], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if old_runtime:
-                    switch_link(RUNTIME_LINK, old_runtime)
-                else:
-                    RUNTIME_LINK.unlink(missing_ok=True)
-                if old_static:
-                    switch_link(STATIC_LINK, old_static)
-                elif STATIC_LINK.is_symlink():
-                    STATIC_LINK.unlink()
-                if old_dropin is None:
-                    DROPIN.unlink(missing_ok=True)
-                else:
-                    restore_dropin = DROPIN.with_name(DROPIN.name + '.rollback')
-                    restore_dropin.write_bytes(old_dropin)
-                    os.chmod(restore_dropin, 0o644)
-                    os.replace(restore_dropin, DROPIN)
-                run('systemctl', 'daemon-reload')
-                with sqlite3.connect(backup / 'pos.sqlite') as source, sqlite3.connect(DB) as target:
-                    source.backup(target)
-                    require(target.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', 'Database rollback integrity check failed.')
-                for suffix in ('-wal', '-shm'):
-                    Path(str(DB) + suffix).unlink(missing_ok=True)
-                restore_ownership(owners)
+                if links_changed:
+                    if old_runtime:
+                        switch_link(RUNTIME_LINK, old_runtime)
+                    else:
+                        RUNTIME_LINK.unlink(missing_ok=True)
+                    if old_static:
+                        switch_link(STATIC_LINK, old_static)
+                    elif STATIC_LINK.is_symlink():
+                        STATIC_LINK.unlink()
+                    if old_dropin is None:
+                        DROPIN.unlink(missing_ok=True)
+                    else:
+                        restore_dropin = DROPIN.with_name(DROPIN.name + '.rollback')
+                        restore_dropin.write_bytes(old_dropin)
+                        os.chmod(restore_dropin, 0o644)
+                        os.replace(restore_dropin, DROPIN)
+                    run('systemctl', 'daemon-reload')
                 run('systemctl', 'start', SERVICE)
                 health()
-            if runtime_release.exists() and runtime_release != old_workdir and runtime_release != old_runtime:
-                shutil.rmtree(runtime_release)
-            (backup / 'failure.txt').write_text(type(error).__name__ + ': ' + str(error) + '\n')
+                if owners:
+                    restore_ownership(owners)
+            if backup and backup.is_dir():
+                (backup / 'failure.txt').write_text(type(error).__name__ + ': ' + str(error) + '\n')
             raise
         finally:
-            if stage.exists():
+            if stage and stage.exists():
                 shutil.rmtree(stage)
+            if release_created and runtime_release and runtime_release.exists():
+                still_active = RUNTIME_LINK.is_symlink() and RUNTIME_LINK.resolve() == runtime_release.resolve()
+                if not still_active:
+                    shutil.rmtree(runtime_release)
             if private_stage.exists():
                 shutil.rmtree(private_stage)
 
