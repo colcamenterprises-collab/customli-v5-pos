@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import zipfile
 from pathlib import Path
 import sys
 import tarfile
@@ -72,19 +73,50 @@ with tempfile.TemporaryDirectory(prefix='customli-pos-publisher-test-') as temp:
         'commit': 'a' * 40,
         'run_id': '12345',
         'run_attempt': '1',
-        'artifact_sha256': hashlib.sha256(blob.read_bytes()).hexdigest(),
     }
     (release / 'manifest.json').write_text(json.dumps(manifest))
     original_root, original_incoming = publisher.INCOMING_ROOT, publisher.INCOMING
     publisher.INCOMING_ROOT, publisher.INCOMING = staged, release
     private = root / 'private'
     private.mkdir()
-    accepted, copied = publisher.read_manifest(os.getuid(), private)
-    assert accepted['commit'] == 'a' * 40 and copied.read_bytes() == blob.read_bytes()
+    accepted = publisher.read_manifest(os.getuid(), private)
+    assert accepted['commit'] == 'a' * 40
 
-    manifest['artifact_sha256'] = '0' * 64
-    (release / 'manifest.json').write_text(json.dumps(manifest))
-    expect_rejected(lambda: publisher.read_manifest(os.getuid(), root / 'bad-private'))
+    payload_zip = root / 'artifact.zip'
+    with zipfile.ZipFile(payload_zip, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('pos-test-release.tar.gz', blob.read_bytes())
+    zipped = payload_zip.read_bytes()
+    trusted_digest = 'sha256:' + hashlib.sha256(zipped).hexdigest()
+    run_record = {
+        'repository': {'full_name': publisher.REPOSITORY},
+        'workflow_id': publisher.EXPECTED_WORKFLOW_ID,
+        'event': 'push',
+        'conclusion': 'success',
+        'head_branch': 'main',
+        'head_sha': 'a' * 40,
+        'run_attempt': 1,
+        'head_repository': {'full_name': publisher.REPOSITORY},
+        'id': 12345,
+    }
+    responses = {
+        f"{publisher.API_ROOT}/actions/runs/12345": json.dumps(run_record).encode(),
+        f"{publisher.API_ROOT}/git/ref/heads/main": json.dumps({'object': {'sha': 'a' * 40}}).encode(),
+        f"{publisher.API_ROOT}/actions/runs/12345/artifacts?per_page=100": json.dumps({'artifacts': [{'name': publisher.ARTIFACT_NAME, 'expired': False, 'digest': trusted_digest, 'id': 77}]}).encode(),
+        f"{publisher.API_ROOT}/actions/artifacts/77/zip": zipped,
+    }
+    original_request = publisher.github_request
+    publisher.github_request = lambda url, token, limit: responses[url]
+    artifact_payload, proof = publisher.retrieve_attested_release(accepted, private, 'ghs_abcdefghijklmnopqrstuvwxyz1234567890')
+    assert artifact_payload.read_bytes() == blob.read_bytes()
+    assert proof['source_run_id'] == 12345 and proof['artifact_id'] == 77
+    publisher.github_request = original_request
+
+    def wrong_main():
+        responses[f"{publisher.API_ROOT}/git/ref/heads/main"] = json.dumps({'object': {'sha': 'b' * 40}}).encode()
+        publisher.github_request = lambda url, token, limit: responses[url]
+        publisher.retrieve_attested_release(accepted, root / 'bad-private', 'ghs_abcdefghijklmnopqrstuvwxyz1234567890')
+    expect_rejected(wrong_main)
+    publisher.github_request = original_request
     publisher.INCOMING_ROOT, publisher.INCOMING = original_root, original_incoming
 
 print('PASS: publisher accepts a valid release and rejects traversal, links and hash mismatches')
