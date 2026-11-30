@@ -9,7 +9,7 @@ readonly HELPER_DEST=/usr/local/sbin/customli-v5-publish-pos-test
 readonly SUDOERS_FILE=/etc/sudoers.d/customli-v5-pos-test-publisher
 readonly RUNNER=customli-v5-deploy
 readonly APP_USER=customli-v5-pos-test
-readonly HELPER_SHA256=633fc91cf165387c1e628aaded09efc674f49709bd9d9c7aa723b896cc26336d
+readonly HELPER_SHA256=aa37ea69858c8f781bca8be1a6900b2ba0c0473b1207c103d87c0415a78f8623
 readonly SUDOERS_LINE='customli-v5-deploy ALL=(root) NOPASSWD: /usr/local/sbin/customli-v5-publish-pos-test ""'
 
 fail() { printf 'Setup stopped safely: %s\n' "$1" >&2; exit 1; }
@@ -56,5 +56,5 @@ visudo -cf "$SUDOERS_FILE" >/dev/null
 sudo -l -U "$RUNNER" | grep -Fq '/usr/local/sbin/customli-v5-publish-pos-test ""' || fail 'Restricted publisher sudo rule did not verify.'
 
 printf 'Installed the test-only POS publisher with the exact helper checksum.\n'
-printf 'Deploying the already staged, CI-verified release to POS test now.\n'
-"$HELPER_DEST"
+printf 'No application service or database was changed by setup.\n'
+printf 'The failed POS test deployment workflow can now be rerun through GitHub Actions.\n'
