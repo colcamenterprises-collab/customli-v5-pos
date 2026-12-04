@@ -51,7 +51,8 @@ export function handleProductConfiguration({db,p,method,b,user,res}){
    }
   }
   const recipeId=b.recipeId;
-  if(recipeId&&(!idOk(recipeId)||!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1 AND status=\'Approved\'').get(recipeId)))fail(400,'Select an approved, active recipe.');
+  const linkedRecipeId=method==='PATCH'?db.prepare('SELECT recipe_id FROM recipe_menu_links WHERE product_id=? LIMIT 1').get(id)?.recipe_id:null;
+  if(recipeId&&(!idOk(recipeId)||(recipeId!==linkedRecipeId&&!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1').get(recipeId))))fail(400,'Select an active recipe.');
   db.exec('BEGIN IMMEDIATE');
   try{
    db.prepare('UPDATE products SET name=?,category=?,price=?,image=?,description=?,available=? WHERE id=?').run(name,category,price,image,description,available,id);
@@ -134,10 +135,9 @@ export function handleMenuAdmin({db,p,method,b,user,res,seedProductPrices}){
   if(!name||!db.prepare('SELECT id FROM categories WHERE name=? AND active=1').get(cat)||!Number.isSafeInteger(price)||price<0||!imageOk(image))fail(400,'Choose a valid name, category, price and uploaded image.');
   if(b?.recipeId!==undefined&&user.role!=='Owner')fail(403,'Only the Owner can assign costing recipes.');
   const recipeId=b?.recipeId;
+  const linkedRecipeId=method==='PATCH'?db.prepare('SELECT recipe_id FROM recipe_menu_links WHERE product_id=? LIMIT 1').get(id)?.recipe_id:null;
   if(recipeId && !idOk(recipeId))fail(400,'Select an existing recipe.');
-  if(recipeId){
-   if(!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1 AND status=\'Approved\'').get(recipeId))fail(404,'Approved, active recipe not found.');
-  }
+  if(recipeId&&recipeId!==linkedRecipeId&&!db.prepare('SELECT id FROM food_recipes WHERE id=? AND active=1').get(recipeId))fail(404,'Active recipe not found.');
   const productId=method==='POST'?randomUUID():id;
   db.exec('BEGIN IMMEDIATE');
   try{

@@ -81,7 +81,7 @@ function validate(db,input,existing=null,options={}){
  const requestedProductIds=input.productIds===undefined?null:[...new Set(input.productIds)];
  if(requestedProductIds&&JSON.stringify([...requestedProductIds].sort())!==JSON.stringify([...productIds].sort()))fail(409,'Recipe links are managed in the Menu Item Editor. Save without changing the existing menu links.');
  const status=string(input.status??existing?.status,30)||'Draft',active=(input.active??existing?.active)!==false&&(input.active??existing?.active)!==0?1:0;
- if(productIds.length&&(status!=='Approved'||!active))fail(409,'This recipe is linked to a menu item. Unlink it in the Menu Item Editor before changing its approval status or making it inactive.');
+
  return {name,yieldQuantity,yieldUnit:string(input.yieldUnit,60)||'portion',waste,packaging:minor(input.packagingCostMinor??0,'packaging allowance'),description:string(input.description,2000),category:string(input.category,120),imageUrl:string(input.imageUrl,500),status,active,instructions:string(input.instructions),notes:string(input.notes),target:minor(input.targetPriceMinor,'target price'),direct:minor(input.directPriceMinor,'direct price'),delivery:minor(input.deliveryPriceMinor,'delivery price'),suggested:minor(input.suggestedPriceMinor,'suggested price'),preparationInstructions:string(input.preparationInstructions,5000),cookingInstructions:string(input.cookingInstructions??input.instructions,5000),specialNotes:string(input.specialNotes??input.notes,3000),historical:input.historical||{},lines,productIds};
 }
 function rememberIngredient(db,user,line){
@@ -128,7 +128,14 @@ export function handleRecipeCosting(url,method,res,db,user,body){
   if(method==='POST'&&p.length===0){db.exec('BEGIN IMMEDIATE');try{const recipe=save(db,user,b,null);db.exec('COMMIT');send(res,201,{recipe});return true}catch(e){db.exec('ROLLBACK');throw e}}
   if(p.length===1){const existing=db.prepare('SELECT * FROM food_recipes WHERE id=?').get(p[0]);if(!existing)fail(404,'Recipe not found.');
    if(method==='GET'){send(res,200,{recipe:costRecipe(db,existing)});return true}
-   if(method==='PATCH'){db.exec('BEGIN IMMEDIATE');try{const recipe=save(db,user,b,existing);db.exec('COMMIT');send(res,200,{recipe});return true}catch(e){db.exec('ROLLBACK');throw e}}
+   if(method==='PATCH'){
+    if(Object.keys(b).length===1&&Object.prototype.hasOwnProperty.call(b,'active')){
+     if(typeof b.active!=='boolean')fail(400,'Choose whether this recipe is active.');
+     const now=new Date().toISOString();db.prepare('UPDATE food_recipes SET active=?,status=?,updated_at=? WHERE id=?').run(b.active?1:0,b.active?'Approved':'Archived',now,existing.id);
+     const updated=db.prepare('SELECT * FROM food_recipes WHERE id=?').get(existing.id);send(res,200,{recipe:costRecipe(db,updated)});return true;
+    }
+    db.exec('BEGIN IMMEDIATE');try{const recipe=save(db,user,b,existing);db.exec('COMMIT');send(res,200,{recipe});return true}catch(e){db.exec('ROLLBACK');throw e}
+   }
   }
   fail(405,'This action is unavailable.');
  }catch(e){send(res,e.status||500,{message:e.status?e.message:'Recipe costing could not be saved.'});return true}
