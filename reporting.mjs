@@ -63,6 +63,7 @@ function bounds(params) {
 const whereOrders = r => r.shiftId ? {sql:'o.shift_id=?',args:[r.shiftId]} : r.shiftBasis ? {sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[r.from,r.to]} : {sql:'o.created_at>=? AND o.created_at<?',args:[r.from,r.to]};
 const rows = (db, sql, args) => db.prepare(sql).all(...args);
 const cents = n => Number(n || 0);
+const reportBaseUnit = u => ({mg:'g',g:'g',kg:'g',ml:'ml',L:'ml',each:'each'}[String(u||'')]||String(u||''));
 const headers = (res, status, data) => { res.writeHead(status, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}); res.end(JSON.stringify(data)); };
 function csv(res, filename, data) {
   const esc = x => '"' + String(x ?? '').replaceAll('"','""') + '"';
@@ -70,8 +71,8 @@ function csv(res, filename, data) {
   res.writeHead(200, {'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${filename}"`,'Cache-Control':'no-store'});
   res.end('\uFEFF'+body);
 }
-const reports = new Set(['overview','items','transactions','discounts','refunds','payments','shifts','channels']);
-const reportPermission = new Map([['overview','reporting.sales'],['channels','reporting.sales'],['items','reporting.items'],['transactions','reporting.transactions'],['discounts','reporting.discounts'],['refunds','reporting.refunds'],['payments','reporting.payments'],['shifts','reporting.shifts']]);
+const reports = new Set(['overview','items','ingredients','transactions','discounts','refunds','payments','shifts','channels']);
+const reportPermission = new Map([['overview','reporting.sales'],['channels','reporting.sales'],['items','reporting.items'],['ingredients','reporting.items'],['transactions','reporting.transactions'],['discounts','reporting.discounts'],['refunds','reporting.refunds'],['payments','reporting.payments'],['shifts','reporting.shifts']]);
 
 export function handleReporting(url, method, res, db, user) {
   const p = url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
@@ -91,6 +92,32 @@ export function handleReporting(url, method, res, db, user) {
     const discounts = rows(db,`SELECT d.*,o.receipt_number,st.username AS staff,ap.username AS approver,GROUP_CONCAT(DISTINCT oi.name) AS related_products FROM discounts d JOIN orders o ON o.id=d.order_id LEFT JOIN order_items oi ON oi.order_id=o.id LEFT JOIN users st ON st.id=d.staff_id LEFT JOIN users ap ON ap.id=d.approved_by WHERE ${discountWhere.sql} GROUP BY d.id ORDER BY d.created_at DESC`,discountWhere.args);
     const gross=orders.reduce((s,o)=>s+cents(o.subtotal),0), discount=orders.reduce((s,o)=>s+cents(o.discount_total),0), refund=refunds.reduce((s,r)=>s+cents(r.amount),0), net=gross-discount-refund;
     const itemRows=rows(db,`SELECT oi.product_id,oi.name,COALESCE(oi.category,'Category unavailable') AS category, SUM(oi.quantity) AS gross_quantity, SUM(oi.price*oi.quantity) AS gross_revenue, COALESCE(SUM(oi.discount_amount),0) AS discount_allocated, COALESCE(SUM((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id)),0) AS refunded_quantity, COALESCE(SUM((SELECT SUM(r.amount) FROM refunds r WHERE r.item_id=oi.id)),0) AS refunded_value FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE ${completed} GROUP BY oi.product_id,oi.name,category ORDER BY gross_revenue DESC`,args).map(i=>({...i,net_quantity:i.gross_quantity-i.refunded_quantity,discount_allocated:Number(i.discount_allocated||0),net_revenue:i.gross_revenue-Number(i.discount_allocated||0)-i.refunded_value}));
+    // Older databases can still run sales reports before the cost snapshot migration is present.
+    const hasCostSnapshots=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_item_cost_snapshots'").get();
+    const costColumns=hasCostSnapshots?'c.per_item_cost_minor,c.complete,c.components_json':"NULL AS per_item_cost_minor,0 AS complete,'[]' AS components_json";
+    const costJoin=hasCostSnapshots?'LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=oi.id':'';
+    const saleLines=rows(db,`SELECT oi.id,oi.product_id,oi.name,COALESCE(oi.category,'Category unavailable') AS category,oi.quantity,COALESCE((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id),0) AS refunded_quantity,${costColumns} FROM order_items oi JOIN orders o ON o.id=oi.order_id ${costJoin} WHERE ${completed}`,args);
+    const costByItem=new Map(),ingredientMap=new Map();let uncostedLines=0;
+    for(const line of saleLines){
+      const key=[line.product_id||'',line.name,line.category].join('|'),item=costByItem.get(key)||{known_cogs_minor:0,cogs_complete:true};
+      const netQty=Math.max(0,Number(line.quantity||0)-Number(line.refunded_quantity||0));
+      if(!line.complete||line.per_item_cost_minor===null){item.cogs_complete=false;uncostedLines++;}
+      else item.known_cogs_minor+=Number(line.per_item_cost_minor)*netQty;
+      costByItem.set(key,item);
+      let components=[];try{components=JSON.parse(line.components_json||'[]');if(!Array.isArray(components))components=[];}catch{}
+      for(const c of components){
+        if(c.line_type==='packaging')continue;
+        const name=String(c.name||'').trim();if(!name)continue;
+        const unit=reportBaseUnit(c.stock_unit||c.unit),ingredientKey=[c.ingredient_id||'',name,unit].join('|');
+        if(c.stock_base_per_item===null||c.stock_base_per_item===undefined)continue;
+        const used=Number(c.stock_base_per_item)*netQty;
+        const entry=ingredientMap.get(ingredientKey)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,items_count:0};
+        entry.quantity_used+=used;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
+      }
+    }
+    for(const item of itemRows){const c=costByItem.get([item.product_id||'',item.name,item.category].join('|'))||{known_cogs_minor:0,cogs_complete:false};item.known_cogs_minor=c.known_cogs_minor;item.cogs_complete=c.cogs_complete;item.cogs_minor=c.cogs_complete?c.known_cogs_minor:null;}
+    const ingredientRows=[...ingredientMap.values()].sort((a,b)=>a.name.localeCompare(b.name));
+    const costSummary={costed_lines:saleLines.length-uncostedLines,uncosted_lines:uncostedLines,cogs_complete:uncostedLines===0,known_cogs_minor:itemRows.reduce((n,i)=>n+i.known_cogs_minor,0),cogs_minor:uncostedLines===0?itemRows.reduce((n,i)=>n+i.known_cogs_minor,0):null};
     const channelSummary=Object.values(orders.reduce((map,o)=>{const id=o.channel_id||'in-store';const row=map[id]||(map[id]={channel_id:id,orders:0,gross_sales:0,discounts:0,refunds:0,net_sales:0});row.orders++;row.gross_sales+=cents(o.subtotal);row.discounts+=cents(o.discount_total);row.net_sales+=cents(o.subtotal)-cents(o.discount_total);return map},{}));
     for(const r of refunds){const id=db.prepare('SELECT channel_id FROM orders WHERE id=?').get(r.order_id)?.channel_id||'in-store';const row=channelSummary.find(x=>x.channel_id===id);if(row){row.refunds+=cents(r.amount);row.net_sales-=cents(r.amount)}}
     for(const row of channelSummary)row.name=db.prepare('SELECT name FROM sales_channels WHERE id=?').get(row.channel_id)?.name||row.channel_id;
@@ -102,7 +129,8 @@ export function handleReporting(url, method, res, db, user) {
     const shiftRows=rows(db,`SELECT s.*, (SELECT COALESCE(SUM(o.total-o.discount_total),0) FROM orders o WHERE o.shift_id=s.id AND o.status IN ('paid','refunded') AND o.payment_method='Cash') AS cash_sales,(SELECT COALESCE(SUM(o.total-o.discount_total),0) FROM orders o WHERE o.shift_id=s.id AND o.status IN ('paid','refunded') AND o.payment_method='QR') AS qr_sales,(SELECT COALESCE(SUM(r.amount),0) FROM refunds r WHERE r.payment_method='Cash' AND r.order_id IN (SELECT id FROM orders WHERE shift_id=s.id)) AS cash_refunds,(SELECT COALESCE(SUM(r.amount),0) FROM refunds r WHERE r.payment_method='QR' AND r.order_id IN (SELECT id FROM orders WHERE shift_id=s.id)) AS qr_refunds,(SELECT COALESCE(SUM(amount),0) FROM shift_cash_movements m WHERE m.shift_id=s.id AND direction='in') AS money_in,(SELECT COALESCE(SUM(amount),0) FROM shift_cash_movements m WHERE m.shift_id=s.id AND direction='out') AS money_out,(SELECT COALESCE(SUM(CASE direction WHEN 'in' THEN amount ELSE -amount END),0) FROM shift_cash_movements m WHERE m.shift_id=s.id) AS net_movements FROM shifts s WHERE ${filter.shiftId?'s.id=?':'s.opened_at>=? AND s.opened_at<?'} ORDER BY s.opened_at DESC`,filter.shiftId?[filter.shiftId]:args).map(s=>({...s,expected_cash:Number(s.opening_cash)+Number(s.cash_sales)-Number(s.cash_refunds)+Number(s.net_movements),variance:s.closing_cash===null?null:Number(s.closing_cash)-(Number(s.opening_cash)+Number(s.cash_sales)-Number(s.cash_refunds)+Number(s.net_movements))}));
     if(p.endsWith('/export')) {
       const map={channels:{columns:['name','orders','gross_sales','discounts','refunds','net_sales'],rows:channelSummary.map(c=>({...c,gross_sales:c.gross_sales/100,discounts:c.discounts/100,refunds:c.refunds/100,net_sales:c.net_sales/100}))},transactions:{columns:['receipt_number','created_at','shift_id','channel_id','partner_reference','partner_item_discount','partner_order_discount','status','payment_method','subtotal','discount_total','refund_total','total'],rows:orders.map(o=>({...o,subtotal:o.subtotal/100,discount_total:o.discount_total/100,partner_item_discount:(o.partner_item_discount||0)/100,partner_order_discount:(o.partner_order_discount||0)/100,refund_total:o.refund_total/100,total:(o.total-o.discount_total-o.refund_total)/100}))},
-      items:{columns:['product_id','name','category','gross_quantity','refunded_quantity','net_quantity','gross_revenue','discount_allocated','refunded_value','net_revenue'],rows:itemRows.map(i=>({...i,gross_revenue:i.gross_revenue/100,discount_allocated:i.discount_allocated/100,refunded_value:i.refunded_value/100,net_revenue:i.net_revenue/100}))},
+      items:{columns:['product_id','name','category','gross_quantity','refunded_quantity','net_quantity','cogs_minor','known_cogs_minor','cogs_complete','gross_revenue','discount_allocated','refunded_value','net_revenue'],rows:itemRows.map(i=>({...i,cogs_minor:i.cogs_minor===null?'':i.cogs_minor/100,known_cogs_minor:i.known_cogs_minor/100,gross_revenue:i.gross_revenue/100,discount_allocated:i.discount_allocated/100,refunded_value:i.refunded_value/100,net_revenue:i.net_revenue/100}))},
+      ingredients:{columns:['ingredient_id','name','quantity_used','unit','items_count'],rows:ingredientRows},
       discounts:{columns:['receipt_number','created_at','amount','reason','related_products','staff','approver'],rows:discounts.map(d=>({...d,amount:d.amount/100}))},
       refunds:{columns:['receipt_number','created_at','product_name','quantity','amount','reason','approver','payment_method'],rows:refunds.map(r=>({...r,amount:r.amount/100}))},
       payments:{columns:['method','count','payment_total','refund_adjustments'],rows:Object.entries(paymentTotals).map(([method,v])=>({method,count:v.count,payment_total:(v.total||0)/100,refund_adjustments:(v.refunds||0)/100}))},
@@ -113,6 +141,7 @@ export function handleReporting(url, method, res, db, user) {
     if(type==='overview') data={timezone:'Asia/Bangkok',gross_sales:gross,discounts:discount,refunds:refund,net_sales:net,total_orders:orders.length,average_order_value:orders.length?Math.round(net/orders.length):0,cash_sales:paymentTotals.Cash.total,qr_sales:paymentTotals.QR.total,partner_sales:partnerTotal,channel_summary:channelSummary};
     else if(type==='channels')data=channelSummary;else if(type==='transactions') data=orders;
     else if(type==='items') data=itemRows;
+    else if(type==='ingredients') data=ingredientRows;
     else if(type==='discounts') data=discounts;
     else if(type==='refunds') data=refunds;
     else if(type==='payments') data={methods:paymentTotals,corrections:rows(db,`SELECT pc.*,o.receipt_number FROM payment_corrections pc JOIN orders o ON o.id=pc.order_id WHERE ${filter.shiftId?'o.shift_id=?':filter.shiftBasis?'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)':'pc.created_at>=? AND pc.created_at<?'} ORDER BY pc.created_at DESC`,args)};
