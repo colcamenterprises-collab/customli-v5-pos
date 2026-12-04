@@ -31,7 +31,7 @@ test('recipe preparation, cooking and special instructions survive save and relo
  const changed=call(d,'/'+id,'PATCH',{...body,preparationInstructions:'Updated prep.'});
  assert.equal(changed.status,200);assert.equal(changed.data.recipe.preparation_instructions,'Updated prep.');
 });
-test('recipe edits preserve menu links and require unlinking through menu management before inactivation',()=>{
+test('recipe edits preserve menu links and active-only toggles work',()=>{
  const d=db();d.exec("INSERT INTO products VALUES('linked','Linked menu item',1,10000)");
  const body={name:'Linked recipe',status:'Approved',yieldQuantity:1,lines:[{manual:true,manualName:'Trial cheese',lineType:'ingredient',quantity:1,unitUsed:'each',manualPackQuantity:1,manualPackUnit:'each',manualPackCostMinor:1000}]};
  const created=call(d,'','POST',body);assert.equal(created.status,201);const id=created.data.recipe.id;d.prepare('INSERT INTO recipe_menu_links(recipe_id,product_id) VALUES(?,?)').run(id,'linked');
@@ -39,8 +39,9 @@ test('recipe edits preserve menu links and require unlinking through menu manage
  assert.deepEqual(links(),['linked']);
  const omitted=call(d,'/'+id,'PATCH',{...body,productIds:undefined,name:'Edited linked recipe'});assert.equal(omitted.status,200);assert.deepEqual(links(),['linked']);
  const changed=call(d,'/'+id,'PATCH',{...body,productIds:[]});assert.equal(changed.status,409);assert.deepEqual(links(),['linked']);
- const downgraded=call(d,'/'+id,'PATCH',{...body,status:'Draft'});assert.equal(downgraded.status,409);assert.deepEqual(links(),['linked']);
- const inactive=call(d,'/'+id,'PATCH',{...body,active:false});assert.equal(inactive.status,409);assert.deepEqual(links(),['linked']);
+ const legacyStatus=call(d,'/'+id,'PATCH',{...body,status:'Draft'});assert.equal(legacyStatus.status,200,'Legacy status does not block linked recipe edits');
+ const inactive=call(d,'/'+id,'PATCH',{active:false});assert.equal(inactive.status,200,'Active-only toggle saves without full recipe fields');assert.equal(inactive.data.recipe.active,0);assert.deepEqual(links(),['linked']);
+ const active=call(d,'/'+id,'PATCH',{active:true});assert.equal(active.status,200);assert.equal(active.data.recipe.active,1);assert.deepEqual(links(),['linked']);
  d.close();
 });
 test('nested import is atomic and retains historical values separately',()=>{
