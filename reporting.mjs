@@ -63,6 +63,7 @@ function bounds(params) {
 const whereOrders = r => r.shiftId ? {sql:'o.shift_id=?',args:[r.shiftId]} : r.shiftBasis ? {sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[r.from,r.to]} : {sql:'o.created_at>=? AND o.created_at<?',args:[r.from,r.to]};
 const rows = (db, sql, args) => db.prepare(sql).all(...args);
 const cents = n => Number(n || 0);
+const reportBaseUnit = u => ({mg:'g',g:'g',kg:'g',ml:'ml',L:'ml',each:'each'}[String(u||'')]||String(u||''));
 const headers = (res, status, data) => { res.writeHead(status, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}); res.end(JSON.stringify(data)); };
 function csv(res, filename, data) {
   const esc = x => '"' + String(x ?? '').replaceAll('"','""') + '"';
@@ -107,10 +108,11 @@ export function handleReporting(url, method, res, db, user) {
       for(const c of components){
         if(c.line_type==='packaging')continue;
         const name=String(c.name||'').trim();if(!name)continue;
-        const unit=String(c.unit||'').trim(),ingredientKey=[c.ingredient_id||'',name,unit].join('|');
-        const used=Number(c.stock_base_per_item??c.quantity??0)*netQty;
-        const entry=ingredientMap.get(ingredientKey)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,cost_minor:0,items_count:0};
-        entry.quantity_used+=used;entry.cost_minor+=Number(c.cost_minor||0)*netQty;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
+        const unit=reportBaseUnit(c.stock_unit||c.unit),ingredientKey=[c.ingredient_id||'',name,unit].join('|');
+        if(c.stock_base_per_item===null||c.stock_base_per_item===undefined)continue;
+        const used=Number(c.stock_base_per_item)*netQty;
+        const entry=ingredientMap.get(ingredientKey)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,items_count:0};
+        entry.quantity_used+=used;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
       }
     }
     for(const item of itemRows){const c=costByItem.get([item.product_id||'',item.name,item.category].join('|'))||{known_cogs_minor:0,cogs_complete:false};item.known_cogs_minor=c.known_cogs_minor;item.cogs_complete=c.cogs_complete;item.cogs_minor=c.cogs_complete?c.known_cogs_minor:null;}
@@ -128,12 +130,11 @@ export function handleReporting(url, method, res, db, user) {
     if(p.endsWith('/export')) {
       const map={channels:{columns:['name','orders','gross_sales','discounts','refunds','net_sales'],rows:channelSummary.map(c=>({...c,gross_sales:c.gross_sales/100,discounts:c.discounts/100,refunds:c.refunds/100,net_sales:c.net_sales/100}))},transactions:{columns:['receipt_number','created_at','shift_id','channel_id','partner_reference','partner_item_discount','partner_order_discount','status','payment_method','subtotal','discount_total','refund_total','total'],rows:orders.map(o=>({...o,subtotal:o.subtotal/100,discount_total:o.discount_total/100,partner_item_discount:(o.partner_item_discount||0)/100,partner_order_discount:(o.partner_order_discount||0)/100,refund_total:o.refund_total/100,total:(o.total-o.discount_total-o.refund_total)/100}))},
       items:{columns:['product_id','name','category','gross_quantity','refunded_quantity','net_quantity','cogs_minor','known_cogs_minor','cogs_complete','gross_revenue','discount_allocated','refunded_value','net_revenue'],rows:itemRows.map(i=>({...i,cogs_minor:i.cogs_minor===null?'':i.cogs_minor/100,known_cogs_minor:i.known_cogs_minor/100,gross_revenue:i.gross_revenue/100,discount_allocated:i.discount_allocated/100,refunded_value:i.refunded_value/100,net_revenue:i.net_revenue/100}))},
-      ingredients:{columns:['ingredient_id','name','quantity_used','unit','items_count','cost_minor'],rows:ingredientRows.map(i=>({...i,cost_minor:i.cost_minor/100}))},
+      ingredients:{columns:['ingredient_id','name','quantity_used','unit','items_count'],rows:ingredientRows},
       discounts:{columns:['receipt_number','created_at','amount','reason','related_products','staff','approver'],rows:discounts.map(d=>({...d,amount:d.amount/100}))},
       refunds:{columns:['receipt_number','created_at','product_name','quantity','amount','reason','approver','payment_method'],rows:refunds.map(r=>({...r,amount:r.amount/100}))},
       payments:{columns:['method','count','payment_total','refund_adjustments'],rows:Object.entries(paymentTotals).map(([method,v])=>({method,count:v.count,payment_total:(v.total||0)/100,refund_adjustments:(v.refunds||0)/100}))},
       shifts:{columns:['id','opened_at','closed_at','opening_cash','cash_sales','qr_sales','cash_refunds','qr_refunds','money_in','money_out','net_movements','expected_cash','closing_cash','variance'],rows:shiftRows.map(s=>Object.fromEntries(Object.entries(s).map(([k,v])=>[k,typeof v==='number'&&/cash|sales|refunds|movements|variance/.test(k)?v/100:v])))}}[type];
-      if(type==='items')map.items.rows=itemRows.map(i=>({...i,cogs_minor:i.cogs_minor===null?'':i.cogs_minor/100,known_cogs_minor:i.known_cogs_minor/100,gross_revenue:i.gross_revenue/100,discount_allocated:i.discount_allocated/100,refunded_value:i.refunded_value/100,net_revenue:i.net_revenue/100}));
       csv(res,`v5-${type}.csv`,map); return true;
     }
     let data;
