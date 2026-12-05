@@ -8,10 +8,12 @@ test('POS Dashboard action uses parent native bridge, never navigates embedded i
  assert.match(shell,/e\.source!==document\.querySelector\('iframe'\)\?\.contentWindow/);
  assert.match(shell,/e\.origin!==window\.location\.origin/);
  assert.match(shell,/e\.data\?\.type!=='customli:open-dashboard'/);
- assert.match(shell,/openDashboard\(\)/);
+ assert.match(shell,/openDashboard\(e\.data\.closeShift\)/);
  const native=read('android-v5/app/src/main/java/io/customli/pos/ExternalNavigationPlugin.java');
  assert.match(native,/Intent\.ACTION_VIEW/);
- assert.match(native,/https:\/\/customli\.io\/v5-dashboard\//);
+ assert.match(native,/R\.string\.customli_dashboard_url/);
+ assert.match(pos,/type:'customli:open-dashboard',closeShift:dailyCloseShiftId/);
+ assert.match(native,/appendQueryParameter\("closeShift", closeShift\)/);
 });
 test('approved icon is regenerated for every Android density with black background',()=>{
  const generator=read('scripts/generate-android-icon.py');
