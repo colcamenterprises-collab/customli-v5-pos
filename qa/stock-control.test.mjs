@@ -324,3 +324,28 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
  assert.equal(nextVariance.difference,0);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM stock_audit').get().n>0,true,'Configuration, count and movement changes are auditable');
 });
+
+test('staff can resume their selected closed-shift count without broad history access',()=>{
+ const db=fixture();
+ const staff={id:'counter',role:'Staff',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const result=call(db,'/counts','POST',{shiftId:'shift'},staff);assert.equal(result.status,201);
+ const id=result.body.id;
+ db.prepare('UPDATE shifts SET closed_at=? WHERE id=?').run('2026-11-20T03:00:00Z','shift');
+ assert.equal(call(db,'/counts','GET',{},staff).body.counts.length,0);
+ assert.equal(call(db,'/counts?shiftId=shift','GET',{},staff).body.counts[0].id,id);
+ assert.equal(call(db,'/counts/'+id,'GET',{},staff).status,403);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=shift','GET',{},staff).status,200);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=other','GET',{},staff).status,403);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=shift','GET',{}, {...staff,tenantId:'b'}).status,404);
+});
+
+test('closed-shift handoff needs Dashboard and a Daily Sales & Stock grant, not POS or reporting',async()=>{
+ const {permitsStaffRequest}=await import('../staff-app-access.mjs');
+ const allows=(permissions,mode,method='GET')=>permitsStaffRequest({permissions:new Set(permissions),mode,method,path:'/daily-close/shift/shift'});
+ assert.equal(allows(['applications.dashboard','operations.stock.count']),true);
+ assert.equal(allows(['applications.dashboard','operations.closing.reconcile']),true);
+ assert.equal(allows(['applications.dashboard','reporting.shifts']),false);
+ assert.equal(allows(['applications.pos','operations.stock.count']),false);
+ assert.equal(allows(['applications.dashboard','applications.pos','operations.stock.count'],'POS'),false);
+ assert.equal(allows(['applications.dashboard','operations.stock.count'],undefined,'POST'),false);
+});
