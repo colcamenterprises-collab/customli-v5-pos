@@ -61,6 +61,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
     return dashboard && has('operations.expenses');
   }
   if (path.startsWith('/recipe-costing')) return dashboard && has('operations.recipes') && has('operations.costing');
+  if (path==='/shift-tasks'||path.startsWith('/shift-tasks/')) return dashboard && has('operations.closing.review');
   if (path.startsWith('/shift-reconciliation')) return (pos || dashboard) && (has('operations.closing.reconcile') || read && has('operations.closing.financial')) &&
     (!path.endsWith('/report') || has('operations.closing.financial'));
   if (path.startsWith('/stock-control')) {
