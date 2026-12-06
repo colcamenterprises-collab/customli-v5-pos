@@ -8,7 +8,6 @@ const round=value=>Math.round((value+Number.EPSILON)*1e6)/1e6;
 
 export function toBase(item,quantity,unit){
  const n=decimal(quantity),base=item.base_unit;
- if(unit==='purchase')return round(n*purchasePackBase(item));
  if(unit==='each'&&item.pack_unit==='each'&&item.each_unit!=='each'){
   const each=simple[item.each_unit];if(!each||each[0]!==base)fail('This measurement is incompatible with the item.');
   return round(n*decimal(item.each_quantity)*each[1]);

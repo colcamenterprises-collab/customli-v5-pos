@@ -46,7 +46,6 @@ const summary=(db,shift)=>{
 export function handleShiftAnalytics(url,method,res,db,user,b={}){
  const p=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
  if(!p.startsWith('/shift-analytics'))return false;
- if(!['Owner','Manager'].includes(user.role)){json(res,403,{message:'Shift reports require management access.'});return true;}
  ensureSignoffTables(db);
  if(p==='/shift-analytics/signoff'){
   if(user.role!=='Owner'){json(res,403,{message:'Owner access is required to finalise shifts.'});return true;}
