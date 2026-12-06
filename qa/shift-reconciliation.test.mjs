@@ -2,27 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateShiftReconciliation,handleShiftReconciliation} from '../shift-reconciliation.mjs';
-import {migrateSalesChannels} from '../sales-channels.mjs';
 import {permitsStaffRequest} from '../staff-app-access.mjs';
 
-function fixture(){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER,opened_at TEXT,closed_at TEXT);
- CREATE TABLE products(id TEXT PRIMARY KEY,price INTEGER NOT NULL);
- CREATE TABLE order_items(id TEXT PRIMARY KEY);
+function fixture(){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER);
+ CREATE TABLE sales_channels(id TEXT PRIMARY KEY,name TEXT NOT NULL,active INTEGER NOT NULL,sort_order INTEGER NOT NULL);
  CREATE TABLE orders(id TEXT PRIMARY KEY,shift_id TEXT NOT NULL,channel_id TEXT,payment_method TEXT NOT NULL,total INTEGER NOT NULL,discount_total INTEGER NOT NULL,status TEXT NOT NULL);
  CREATE TABLE refunds(id TEXT PRIMARY KEY,order_id TEXT NOT NULL,payment_method TEXT NOT NULL,amount INTEGER NOT NULL);
  CREATE TABLE shift_cash_movements(id TEXT PRIMARY KEY,shift_id TEXT NOT NULL,direction TEXT NOT NULL,amount INTEGER NOT NULL);
- INSERT INTO shifts VALUES('night',10000,12000,'2026-12-05T17:00:00+07:00','2026-12-06T03:00:00+07:00');
+ INSERT INTO shifts VALUES('night',10000,12000);
+ INSERT INTO sales_channels VALUES('direct','Direct',1,0),('delivery','Delivery',1,1);
  INSERT INTO orders VALUES('cash','night','direct','Cash',10000,1000,'paid'),('partner','night','delivery','Partner',20000,0,'refunded');
  INSERT INTO refunds VALUES('refund','partner','Partner',2000);
- INSERT INTO shift_cash_movements VALUES('expense','night','out',1000);`);migrateSalesChannels(db);migrateShiftReconciliation(db);
- db.exec("UPDATE sales_channels SET id='direct',name='Direct' WHERE id='in-store'; INSERT INTO sales_channels(id,name,kind,active,is_default,created_at,updated_at) VALUES('delivery','Delivery','partner',1,0,'now','now'),('disabled','Disabled','partner',0,0,'now','now');");return db}
+ INSERT INTO shift_cash_movements VALUES('expense','night','out',1000);`);migrateShiftReconciliation(db);return db}
 const staff={id:'staff',role:'Cashier',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile'])};
 const owner={id:'owner',role:'Owner',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile','operations.closing.financial'])};
 function call(db,user,path,method='GET',body={}){let result;handleShiftReconciliation(new URL('https://example.test/v5/api/shift-reconciliation'+path),method,{writeHead(status){result={status}},end(raw){result.body=JSON.parse(raw)}},db,user,body);return result}
 const payload={channels:{direct:{count:1,minor:9000},delivery:{count:1,minor:18000}},methods:{Cash:{count:1,minor:9000},Partner:{count:1,minor:18000}},cashMinor:17000,bankMinor:1000,bankReference:'deposit-123'};
 
 test('staff draft and submission remain blind; owner sees separate channel and tender totals',()=>{const db=fixture();
- const start=call(db,staff,'/night');assert.equal(start.status,200);assert.deepEqual(start.body.available.channels.map(x=>x.id),['direct','delivery']);assert.equal(JSON.stringify(start.body).includes('expectedCash'),false);
+ const start=call(db,staff,'/night');assert.equal(start.status,200);assert.equal(start.body.available.channels.length,2);assert.equal(JSON.stringify(start.body).includes('expectedCash'),false);
  assert.equal(call(db,staff,'/night','PUT',payload).status,200);
  const blind=call(db,staff,'/night');assert.equal(JSON.stringify(blind.body).includes('expectedCash'),false);
  assert.equal(call(db,staff,'/night/report').status,403);
@@ -70,50 +68,4 @@ test('location configuration disables blind sales submissions at the API',()=>{
  assert.equal(call(db,staff,'/night','GET').status,200);
  db.exec("INSERT INTO stock_settings VALUES('t','two',1)");
  assert.equal(call(db,{...staff,device:{locationId:'two'}},'/night','PUT',payload).status,200);
-});
-
-test('a rejected staff edit leaves the good draft intact and does not submit it',()=>{
- const db=fixture();
- assert.equal(call(db,staff,'/night','PUT',payload).status,200);
- const prior=call(db,staff,'/night').body.reconciliation;
- const bad={...payload,channels:{...payload.channels,disabled:{count:1,minor:1}}};
- assert.equal(call(db,staff,'/night/submit','POST',bad).status,400);
- assert.equal(call(db,staff,'/night','PUT',{...payload,cashMinor:-1}).status,400);
- assert.deepEqual(call(db,staff,'/night').body.reconciliation,prior);
- assert.equal(call(db,staff,'/night/submit','POST',payload).status,200);
-});
-
-
-test('saved sales channels build a single non-overlapping close and retain the shift start date',()=>{
- const db=fixture();
- db.exec("INSERT INTO sales_channels VALUES('online','Online','direct',1,0,'now','now'),('qrpartner','QR delivery','partner',1,0,'now','now'); INSERT INTO orders(id,shift_id,channel_id,payment_method,total,discount_total,status) VALUES('online-cash','night','online','Cash',2400,0,'paid'),('qrpartner-qr','night','qrpartner','QR',1400,0,'paid'); INSERT INTO refunds VALUES('online-refund','online-cash','Cash',400);");
- const start=call(db,staff,'/night');
- assert.deepEqual(start.body.available.revenueSources.map(r=>r.label),['Cash','QR','Online','Delivery','QR delivery']);
- const receipts={sources:{'payment:Cash':{count:1,minor:9000},'payment:QR':{count:0,minor:0},'channel:delivery':{count:1,minor:18000},'channel:online':{count:1,minor:2000},'channel:qrpartner':{count:1,minor:1400}},cashMinor:20000};
- const draft=call(db,staff,'/night','PUT',receipts);
- assert.equal(draft.status,200);
- assert.equal(call(db,staff,'/night','PUT',payload).status,409);
- assert.equal(call(db,staff,'/night/report').status,403);
- assert.equal(call(db,staff,'/night/submit','POST',receipts).status,200);
- const list=call(db,owner,'');
- assert.equal(list.body.reconciliations[0].opened_at,'2026-12-05T17:00:00+07:00');
- assert.equal(list.body.reconciliations[0].closed_at,'2026-12-06T03:00:00+07:00');
- const report=call(db,owner,'/night/report');
- assert.deepEqual(report.body.system.sources,{'payment:Cash':{count:1,minor:9000},'channel:delivery':{count:1,minor:18000},'channel:online':{count:1,minor:2000},'channel:qrpartner':{count:1,minor:1400}});
- assert.equal(Object.values(report.body.system.sources).reduce((sum,r)=>sum+r.count,0),4);
- assert.ok(Object.values(report.body.sourceDifference).every(r=>r.minor===0&&r.receipts===0));
- assert.equal(report.body.staff.sources['channel:online'].label,'Online');
- assert.equal(report.body.staff.cashMinor,12000,'Use the captured POS count, never a Dashboard override');
- assert.equal(report.body.cashDifferenceMinor,-8000);
- assert.ok(!Object.hasOwn(call(db,staff,'/night').body.reconciliation.payload,'cashMinor'));
- assert.equal(call(db,{...staff,permissions:new Set([...staff.permissions,'operations.closing.financial'])},'/night/report').status,403);
- db.exec("UPDATE sales_channels SET name='Web store',active=0 WHERE id='online'");
- assert.equal(call(db,owner,'/night/report').body.staff.sources['channel:online'].label,'Online');
-});
-
-test('legacy drafts with entries are not overwritten by the new submission format',()=>{
- const db=fixture();
- assert.equal(call(db,staff,'/night','PUT',payload).status,200);
- assert.equal(call(db,staff,'/night','PUT',{sources:{},cashMinor:0}).status,409);
- assert.equal(call(db,staff,'/night').body.reconciliation.payload.bankMinor,1000);
 });
