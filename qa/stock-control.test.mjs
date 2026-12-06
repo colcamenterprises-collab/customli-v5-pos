@@ -44,6 +44,8 @@ test('modifier snapshots add and remove stock consumption without making the sal
  assert.equal(consumptionFromSnapshots([invalid],'pickle').quantity,null,'A modifier cannot create negative physical consumption');
  assert.match(consumptionFromSnapshots([invalid],'pickle').missing[0].reason,/reductions exceed/);
 });
+test('manual requisition quantity and supplier details come from the Purchasing List',()=>{const db=fixture();db.prepare('INSERT INTO purchasing_suppliers(id,name,contact_name,email,phone,website,active) VALUES(?,?,?,?,?,?,?)').run('supplier','Test Supplier','','','','',1);db.prepare("UPDATE food_ingredients SET brand='Test Brand',supplier_id='supplier',supplier_sku='SKU-FRIES-7',supplier_product_name='Seven mil fries',supplier_url='https://supplier.example/fries',pack_quantity=2,pack_unit='kg',pack_cost_minor=12500,currency='THB' WHERE id='beef'").run();const created=call(db,'/requisitions','POST',{shiftId:'shift',idempotencyKey:'purchasing-flow'});assert.equal(created.status,201);const saved=call(db,'/requisitions/'+created.body.id+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'}]});assert.equal(saved.status,200);const detail=call(db,'/requisitions/'+created.body.id).body;assert.equal(detail.items[0].requested_base,2000,'one purchase unit must convert to the configured 2 kg');assert.equal(detail.items[0].supplier_sku,'SKU-FRIES-7');assert.equal(detail.items[0].supplier_product_name,'Seven mil fries');assert.equal(detail.items[0].pack_cost_minor,12500);assert.equal(detail.items[0].supplier,'Test Supplier');assert.equal(detail.items[0].supplier_url,'https://supplier.example/fries');});
+
 test('manual requisition retries use a scoped request key without duplicate rows',()=>{const db=fixture(),body={shiftId:'shift',idempotencyKey:'offline-request-1'};
  const first=call(db,'/requisitions','POST',body);assert.equal(first.status,201);
  assert.equal(call(db,'/requisitions','POST',body).body.id,first.body.id);
@@ -321,4 +323,29 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
  assert.equal(nextVariance.expected,15120);
  assert.equal(nextVariance.difference,0);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM stock_audit').get().n>0,true,'Configuration, count and movement changes are auditable');
+});
+
+test('staff can resume their selected closed-shift count without broad history access',()=>{
+ const db=fixture();
+ const staff={id:'counter',role:'Staff',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const result=call(db,'/counts','POST',{shiftId:'shift'},staff);assert.equal(result.status,201);
+ const id=result.body.id;
+ db.prepare('UPDATE shifts SET closed_at=? WHERE id=?').run('2026-11-20T03:00:00Z','shift');
+ assert.equal(call(db,'/counts','GET',{},staff).body.counts.length,0);
+ assert.equal(call(db,'/counts?shiftId=shift','GET',{},staff).body.counts[0].id,id);
+ assert.equal(call(db,'/counts/'+id,'GET',{},staff).status,403);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=shift','GET',{},staff).status,200);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=other','GET',{},staff).status,403);
+ assert.equal(call(db,'/counts/'+id+'?shiftId=shift','GET',{}, {...staff,tenantId:'b'}).status,404);
+});
+
+test('closed-shift handoff needs Dashboard and a Daily Sales & Stock grant, not POS or reporting',async()=>{
+ const {permitsStaffRequest}=await import('../staff-app-access.mjs');
+ const allows=(permissions,mode,method='GET')=>permitsStaffRequest({permissions:new Set(permissions),mode,method,path:'/daily-close/shift/shift'});
+ assert.equal(allows(['applications.dashboard','operations.stock.count']),true);
+ assert.equal(allows(['applications.dashboard','operations.closing.reconcile']),true);
+ assert.equal(allows(['applications.dashboard','reporting.shifts']),false);
+ assert.equal(allows(['applications.pos','operations.stock.count']),false);
+ assert.equal(allows(['applications.dashboard','applications.pos','operations.stock.count'],'POS'),false);
+ assert.equal(allows(['applications.dashboard','operations.stock.count'],undefined,'POST'),false);
 });
