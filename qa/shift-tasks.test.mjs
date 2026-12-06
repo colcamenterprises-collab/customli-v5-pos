@@ -1,0 +1,35 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {handleShiftTasks,migrateShiftTasks,shiftTasksFor} from '../shift-tasks.mjs';
+
+test('assign once to the open shift, review after close, keep uncompleted items in the record',async()=>{
+ process.env.PLATFORM_TENANT_ID='test';
+ process.env.PLATFORM_LOCATION_ID='site';
+ const owner={id:'owner',role:'Owner',tenantId:'test'}, reviewer={id:'reviewer',role:'Staff',tenantId:'test',permissions:new Set(['operations.closing.review'])};
+ const db=new DatabaseSync(':memory:');
+ db.exec("PRAGMA foreign_keys=ON; CREATE TABLE shifts(id TEXT PRIMARY KEY,opened_at TEXT,closed_at TEXT); CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT,timezone TEXT); INSERT INTO shifts VALUES('shift-a','2026-12-05T21:00:00+07:00',NULL);");
+ migrateShiftTasks(db);
+ const call=(user,path='',method='GET',body={})=>handleShiftTasks(new URL('https://test.local/v5-test/api/shift-tasks'+path),method,null,db,user,body,(_res,status,body)=>({status,body}),async()=>[{id:'staff-a',username:'A',active:true},{id:'staff-b',username:'B',active:true}]);
+ const items=[{task:'Fans',assigneeId:'staff-a',assigneeName:'A'},{task:'Wipe wall behind fryer',assigneeId:'staff-b',assigneeName:'B'}];
+ assert.equal((await call({...owner,tenantId:'other'},'/shift-a')).status,403);
+ assert.equal((await call({...reviewer,permissions:new Set()},'/shift-a')).status,403);
+ assert.equal((await call(reviewer,'/shift-a','POST',{items})).status,403);
+ assert.equal((await call(owner,'/shift-a','POST',{items})).status,201);
+ assert.equal((await call(owner,'/shift-a','POST',{items})).status,409);
+ const result=(await call(reviewer,'/shift-a')).body;
+ assert.equal(result.shift.opened_at,'2026-12-05T21:00:00+07:00');
+ assert.equal(result.checklist.items[1].task,'Wipe wall behind fryer');
+ assert.equal((await call(reviewer,'/shift-a/review','POST',{})).status,409);
+ db.exec("UPDATE shifts SET closed_at='2026-12-06T03:00:00+07:00'");
+ const review=result.checklist.items.map((it,i)=>({id:it.id,outcome:i?'not_done':'done',note:''}));
+ assert.equal((await call(reviewer,'/shift-a/review','POST',{items:review})).status,400);
+ review[1].note='Could not move fryer during service.';
+ assert.equal((await call(reviewer,'/shift-a/review','POST',{items:review})).status,200);
+ assert.equal((await call(reviewer,'/shift-a/review','POST',{items:review})).status,409);
+ const attached=shiftTasksFor(db,owner,'shift-a');
+ assert.equal(attached.reviewedBy,'reviewer');
+ assert.equal(attached.items[1].assignee_name,'B');
+ assert.equal(attached.items[1].outcome,'not_done');
+ assert.ok(attached.items[1].note);
+});
