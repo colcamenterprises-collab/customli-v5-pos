@@ -38,7 +38,8 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path === '/orders' || path.startsWith('/orders/')) {
     return read && ((pos && has('pos.order.create')) || (dashboard && has('reporting.transactions')));
   }
-  if (path === '/shift') return (pos && has('pos.order.create')) || (dashboard && has('reporting.shifts'));
+  if (path === '/shift') return (pos && has('pos.order.create')) || (dashboard && (has('reporting.shifts') || ['operations.closing.reconcile', 'operations.closing.checklist', 'operations.stock.count', 'operations.stock.requisition'].some(has)));
+  if (path.startsWith('/daily-close/shift/')) return read && dashboard && ['operations.closing.reconcile','operations.stock.count','operations.stock.requisition'].some(has);
   if (path === '/shift/open') return pos && has('pos.shift.open');
   if (path === '/shift/close') {
     return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage'));
