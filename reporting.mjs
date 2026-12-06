@@ -80,6 +80,7 @@ export function handleReporting(url, method, res, db, user) {
   if (method !== 'GET') { headers(res,405,{message:'This report is read-only.'}); return true; }
   const type=url.searchParams.get('type')||'overview';
   if (!reports.has(type)) { headers(res,400,{message:'Choose a report type.'}); return true; }
+  if (type==='shifts'&&!['Owner','Manager'].includes(user.role)) { headers(res,403,{message:'Shift reports require management access.'}); return true; }
   if (user.role !== 'Owner' && !(user.permissions instanceof Set && user.permissions.has(reportPermission.get(type)))) { headers(res,403,{message:'You do not have permission to view this report.'}); return true; }
   if (p.endsWith('/export') && user.role !== 'Owner' && !user.permissions.has('reporting.export')) { headers(res,403,{message:'You do not have permission to export reports.'}); return true; }
   try {
