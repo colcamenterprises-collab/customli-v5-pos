@@ -142,3 +142,25 @@ test('an explicit zero cash banked is accepted',()=>{
  const saved=call(db,staff,'/night').body.reconciliation.payload;
  assert.equal(saved.bankMinor,0);assert.ok(!Object.hasOwn(saved,'cashMinor'));
 });
+
+test('starting float and staff-reported refunds are saved independently and stay blind',()=>{
+ const db=fixture();
+ db.exec("UPDATE shifts SET opened_at='2026-12-02T17:00:00+07:00',closed_at='2026-12-03T03:00:00+07:00' WHERE id='night'");
+ const worker={...staff,displayName:'Closing staff'};
+ const available=call(db,worker,'/night').body.available;
+ assert.equal(available.openingCashMinor,10000);
+ assert.ok(!Object.hasOwn(available,'closingCashMinor'));
+ const sources=Object.fromEntries(available.revenueSources.map(r=>[r.id,{count:1,minor:1000}]));
+ const draft={formVersion:2,sources,bankMinor:0,reportedRefunds:[{amountMinor:2500,receiptNumber:'QA-010',reason:''}]};
+ assert.equal(call(db,worker,'/night','PUT',draft).status,200);
+ assert.equal(call(db,worker,'/night/submit','POST',draft).status,400);
+ const submitted={...draft,reportedRefunds:[{amountMinor:2500,receiptNumber:'QA-010',reason:'Wrong item'},{amountMinor:100,receiptNumber:'QA-011',reason:'Correction'}]};
+ assert.equal(call(db,worker,'/night/submit','POST',submitted).status,200);
+ const saved=call(db,worker,'/night').body.reconciliation.payload;
+ assert.deepEqual(saved.reportedRefunds,submitted.reportedRefunds);
+ assert.equal(saved.completedBy,'Closing staff');
+ assert.equal(saved.bankMinor,0);
+ assert.ok(!Object.hasOwn(saved,'cashMinor'));
+ assert.deepEqual(call(db,owner,'/night/report').body.staff.reportedRefunds,submitted.reportedRefunds);
+ assert.equal(db.prepare('SELECT count(*) AS n FROM refunds').get().n,1);
+});

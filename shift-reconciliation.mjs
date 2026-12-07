@@ -36,9 +36,9 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    try{return new Intl.DateTimeFormat('en',{timeZone:value||'Asia/Bangkok'}).resolvedOptions().timeZone}catch{return 'Asia/Bangkok'}
   })();
   if(method==='GET'&&!shiftId){if(!permitted(user,'operations.closing.financial'))fail(403,'Financial reconciliation access is required.');return send(res,200,{reconciliations:db.prepare('SELECT r.id,r.shift_id,r.status,r.actor_id,r.created_at,r.updated_at,r.submitted_at,s.opened_at,s.closed_at FROM shift_reconciliations r JOIN shifts s ON s.id=r.shift_id WHERE r.tenant_id=? AND r.location_id=? ORDER BY s.opened_at DESC,r.created_at DESC LIMIT 200').all(s.tenant,s.location).map(row=>({...row,timezone}))})}
-  const shift=db.prepare('SELECT id,opened_at,closed_at,closing_cash FROM shifts WHERE id=?').get(shiftId);if(!shift)fail(404,'Shift not found.');
+  const shift=db.prepare('SELECT id,opened_at,closed_at,opening_cash,closing_cash FROM shifts WHERE id=?').get(shiftId);if(!shift)fail(404,'Shift not found.');
   const existing=()=>db.prepare('SELECT * FROM shift_reconciliations WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId);
-  const available=()=>({timezone,shiftClosed:Boolean(shift.closed_at),channels:db.prepare('SELECT id,name FROM sales_channels WHERE active=1 ORDER BY is_default DESC,name').all(),methods:db.prepare('SELECT DISTINCT name FROM (SELECT payment_method AS name FROM orders WHERE shift_id=? UNION SELECT r.payment_method AS name FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?) ORDER BY name').all(shiftId,shiftId),revenueSources:definedRevenueSources(db,shiftId)});
+  const available=()=>({timezone,openingCashMinor:shift.opening_cash,shiftClosed:Boolean(shift.closed_at),channels:db.prepare('SELECT id,name FROM sales_channels WHERE active=1 ORDER BY is_default DESC,name').all(),methods:db.prepare('SELECT DISTINCT name FROM (SELECT payment_method AS name FROM orders WHERE shift_id=? UNION SELECT r.payment_method AS name FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?) ORDER BY name').all(shiftId,shiftId),revenueSources:definedRevenueSources(db,shiftId)});
   const differences=(actual,input)=>Object.fromEntries([...new Set([...Object.keys(actual),...Object.keys(input)])].map(id=>[id,{receipts:(input[id]?.count??0)-(actual[id]?.count??0),minor:(input[id]?.minor??0)-(actual[id]?.minor??0)}]));
   if(method==='GET'&&!parts[1]){
    const row=existing(),payload=row?JSON.parse(row.payload_json):null;
@@ -76,7 +76,17 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
     if(posting&&configured.revenueSources.some(({id})=>!Object.hasOwn(amounts,id)))fail(409,'Fill in every sales source.');
     const banked=b.bankMinor??prior?.bankMinor;
     if(posting&&b.formVersion===2&&banked==null)fail(409,'Enter the actual cash banked, including 0 if none.');
-    sales={sources:Object.fromEntries(Object.entries(amounts).map(([id,entry])=>[id,{...entry,label:sourceLabels.get(id)}])),...(banked==null?{}:{bankMinor:integer(banked,'banked cash')})};
+    const refunds=b.reportedRefunds??prior?.reportedRefunds??[];
+   if(!Array.isArray(refunds)||refunds.length>50)fail(400,'Enter up to 50 refunds.');
+   const reportedRefunds=refunds.map(row=>{
+    if(!row||Array.isArray(row)||typeof row!=='object')fail(400,'Enter valid refund details.');
+    const {amountMinor,receiptNumber='',reason=''}=row;
+    if(typeof receiptNumber!=='string'||receiptNumber.length>80||typeof reason!=='string'||reason.length>240)fail(400,'Keep refund receipt numbers and reasons short.');
+    return {amountMinor:amountMinor==null?null:integer(amountMinor,'refund amount'),receiptNumber:receiptNumber.trim(),reason:reason.trim()};
+   }).filter(row=>row.amountMinor!=null||row.receiptNumber||row.reason);
+   if(posting&&reportedRefunds.some(row=>!row.amountMinor||!row.receiptNumber||!row.reason))fail(400,'Enter the amount, receipt number and reason for every refund.');
+   const completedBy=String(user.displayName||user.username||'').trim().slice(0,120);
+   sales={completedBy,reportedRefunds,sources:Object.fromEntries(Object.entries(amounts).map(([id,entry])=>[id,{...entry,label:sourceLabels.get(id)}])),...(banked==null?{}:{bankMinor:integer(banked,'banked cash')})};
    }else{
     if(prior?.sources)fail(409,'Refresh to use the current Daily Sales form.');
     const channels=entries(b.channels||{},new Set(configured.channels.map(c=>c.id)));
