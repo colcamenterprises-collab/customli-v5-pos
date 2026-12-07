@@ -239,7 +239,8 @@ test('disabled stock stages reject writes while preserving historical reads and 
  assert.equal(call(db,'/movements','POST',{kind:'waste',itemId:'beef',quantity:1,unit:'g',reason:'Expired',idempotencyKey:'disabled-1'}).status,409);
  assert.equal(call(db,'/counts').status,200);
  assert.equal(call(db,'/requisitions').status,200);
- assert.equal(call(db,'/counts','POST',{shiftId:'shift'},{id:'other',role:'Owner',tenantId:'a',device:{locationId:'two'}}).status,201);
+ const other={id:'other',role:'Owner',tenantId:'a',device:{locationId:'two'}};assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'g'},other).status,200);
+ assert.equal(call(db,'/counts','POST',{shiftId:'shift'},other).status,201);
 });
 
 test('end-to-end recipe sale, count variance, replenishment, partial receipt and next-shift continuity',()=>{
@@ -328,6 +329,7 @@ test('end-to-end recipe sale, count variance, replenishment, partial receipt and
 test('staff can resume their selected closed-shift count without broad history access',()=>{
  const db=fixture();
  const staff={id:'counter',role:'Staff',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'g'}).status,200);
  const result=call(db,'/counts','POST',{shiftId:'shift'},staff);assert.equal(result.status,201);
  const id=result.body.id;
  db.prepare('UPDATE shifts SET closed_at=? WHERE id=?').run('2026-11-20T03:00:00Z','shift');
@@ -382,4 +384,112 @@ test('nightly picker and writes do not expose another tenant catalogue',()=>{
   assert.equal(call(db,'/requisitions/'+req+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'}]}).status,404);
   assert.equal(call(db,'/items','GET',{}, {id:'other',role:'Owner',tenantId:'b',device:{locationId:'one'}}).status,403);
  }finally{if(original===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=original}
+});
+
+test('nightly snapshot requires every original item and displays original bag and can unit after catalogue edits',()=>{
+ const db=fixture();
+ db.exec("UPDATE food_ingredients SET name='Frozen fries',pack_quantity=2,pack_type='Bag' WHERE id='beef'; INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('drink','Soda can','ml',24,'each',18000,'now',325,'ml');");
+ assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'purchase'}).status,200);
+ assert.equal(call(db,'/items/drink/nightly','PATCH',{countEnabled:true,countUnit:'each'}).status,200);
+ const started=call(db,'/counts','POST',{shiftId:'shift'}).body;
+ assert.deepEqual(Object.fromEntries(started.requiredItems.map(row=>[row.id,row.factor])),{beef:2000,drink:325});
+ const path='/counts/'+started.id;
+ assert.equal(call(db,path+'/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:1}]}).status,200);
+ assert.equal(call(db,path+'/submit','POST').status,409,'An omitted required item must not pass');
+ assert.equal(call(db,path+'/entries','PUT',{expectedRevision:1,entries:[{itemId:'roll',quantity:1}]}).status,400);
+ assert.equal(call(db,'/items/drink/nightly','PATCH',{countEnabled:false,countUnit:'ml'}).status,200);
+ assert.equal(call(db,'/items/roll/nightly','PATCH',{countEnabled:true,countUnit:'each'}).status,200);
+ db.exec("UPDATE food_ingredients SET pack_quantity=3,name='New fries' WHERE id='beef'; UPDATE food_ingredients SET each_quantity=355,active=0 WHERE id='drink';");
+ assert.equal(call(db,path+'/entries','PUT',{expectedRevision:1,entries:[{itemId:'drink',quantity:0}]}).status,200);
+ assert.equal(call(db,path+'/entries','PUT',{expectedRevision:2,entries:[{itemId:'drink',quantity:2}]}).status,200);
+ assert.equal(call(db,path+'/submit','POST').status,200);
+ const entries=call(db,path).body.entries;
+ assert.deepEqual(entries.map(r=>[r.item_name,r.quantity_base,r.display_quantity,r.display_unit]),[['Frozen fries',2000,1,'Bag (2 kg)'],['Soda can',650,2,'each (325 ml)']]);
+ assert.equal(call(db,path+'/entries','PUT',{expectedRevision:4,entries:[{itemId:'drink',quantity:1}]}).status,409);
+});
+
+test('a submitted legacy count stays as an unconverted base amount, and older drafts require re-entry',()=>{
+ const db=fixture();
+ assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'g'}).status,200);
+ db.exec("INSERT INTO shifts VALUES('next','2026-11-21T00:00:00Z',NULL,0); INSERT INTO stock_counts(id,tenant_id,location_id,shift_id,status,actor_id,created_at,submitted_at) VALUES('old','a','one','shift','submitted','owner','then','then'),('old-draft','a','one','next','draft','owner','then',NULL); INSERT INTO stock_count_entries VALUES('old','beef',2000,'purchase','','then','owner'),('old-draft','beef',1500,'purchase','','then','owner');");
+ const sample=call(db,'/counts/old').body.entries[0];
+ assert.deepEqual([sample.display_quantity,sample.display_unit,sample.historical_unit],[2000,'base units (legacy)','legacy']);
+ assert.equal(call(db,'/counts/old-draft/submit','POST').status,409);
+ assert.equal(call(db,'/counts/old-draft/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:null}]}).status,422);
+ assert.equal(call(db,'/counts/old-draft').body.entries[0].quantity_base,1500);
+ assert.equal(call(db,'/counts/old-draft/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:0}]}).status,200);
+ assert.equal(call(db,'/counts/old-draft/submit','POST').status,200);
+ assert.equal(call(db,'/counts/old-draft').body.entries[0].display_quantity,0);
+});
+
+test('requisition snapshots, supplier copy and linked purchase ignore later catalogue price and conversion edits',()=>{
+ const db=fixture();
+ db.exec("INSERT INTO purchasing_suppliers(id,name) VALUES('old','Supplier at ordering'),('new','New Supplier'); UPDATE food_ingredients SET supplier_id='old',supplier_sku='SKU-AT-ORDER',pack_quantity=2,pack_type='Bag',pack_cost_minor=12345,currency='THB',supplier_product_name='Fries original' WHERE id='beef';");
+ const path='/requisitions/'+call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual'}).body.id;
+ const set=quantity=>call(db,path+'/items','PUT',{items:[{itemId:'beef',quantity,unit:'purchase'}]});
+ assert.equal(set(1).status,200);
+ db.exec("UPDATE purchasing_suppliers SET name='Renamed supplier' WHERE id='old'; UPDATE food_ingredients SET name='Fries renamed',supplier_id='new',supplier_sku='NEW-SKU',pack_quantity=3,pack_cost_minor=99999,currency='USD' WHERE id='beef';");
+ assert.equal(set(2).status,200);assert.equal(call(db,path+'/submit','POST').status,200);
+ const historical=call(db,path).body.items[0];
+ assert.deepEqual([historical.name,historical.requested_packs,historical.requested_base,historical.pack_factor,historical.supplier,historical.supplier_sku,historical.pack_cost_minor,historical.currency],
+  ['Beef',2,4000,2000,'Supplier at ordering','SKU-AT-ORDER',12345,'THB']);
+ const newPurchase=call(db,'/purchases','POST',{requisitionId:path.split('/').pop(),idempotencyKey:'snapshot-order',lines:[{itemId:'beef',quantity:1,unit:'purchase',totalPriceMinor:12345}]});
+ assert.equal(newPurchase.status,201);
+ const linked=call(db,'/purchases/'+newPurchase.body.purchase.id).body.lines[0];
+ assert.equal(linked.purchased_base,2000);assert.equal(linked.supplier_id,'old');
+
+ const legacy=call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual'}).body.id;
+ db.prepare('INSERT INTO stock_requisition_items(requisition_id,item_id,requested_base) VALUES(?,?,?)').run(legacy,'beef',2000);
+ assert.equal(call(db,'/requisitions/'+legacy+'/submit','POST').status,200);
+ const entry=call(db,'/requisitions/'+legacy).body.items[0];
+ assert.equal(entry.historical_pack,'legacy');assert.equal(entry.requested_base,2000);
+ assert.equal(entry.requested_packs,null);assert.ok(!Object.hasOwn(entry,'pack_cost_minor'));assert.ok(!Object.hasOwn(entry,'supplier_sku'));
+});
+
+test('rejected delivery frees only the rejected quantity and replacement contributes usable stock once',()=>{
+ const db=fixture();
+ assert.equal(call(db,'/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,approvalRequired:true,timezone:'Asia/Bangkok'}).status,200);
+ const requisitionId=call(db,'/requisitions','POST',{shiftId:'shift'}).body.id;
+ const request='/requisitions/'+requisitionId;
+ assert.equal(call(db,request+'/items','PUT',{items:[{itemId:'roll',quantity:1,unit:'purchase'}]}).status,200);
+ assert.equal(call(db,request+'/submit','POST').status,200);
+ assert.equal(call(db,request+'/approve','POST').status,200);
+ const buy=(qty,tag)=>call(db,'/purchases','POST',{requisitionId,idempotencyKey:tag,lines:[{itemId:'roll',quantity:qty,unit:'each',totalPriceMinor:qty*100}]});
+ const receive=(id,usable,rejected,key)=>{
+  const line=call(db,'/purchases/'+id).body.lines[0];
+  return call(db,'/purchases/'+id+'/receive','POST',{lineId:line.id,usableQuantity:usable,rejectedQuantity:rejected,unit:'each',idempotencyKey:key});
+ };
+ const first=buy(12,'ordered-12');assert.equal(first.status,201);
+ assert.equal(receive(first.body.purchase.id,8,4,'inspection').status,201);
+ assert.equal(call(db,request).body.requisition.status,'partially_received');
+ assert.equal(call(db,request).body.items[0].remaining_packs,0.333333);
+ assert.equal(buy(5,'too-many-replacements').status,409);
+ const replacement=buy(4,'replacement');assert.equal(replacement.status,201);
+ assert.equal(receive(replacement.body.purchase.id,4,0,'replacement-inspection').status,201);
+ assert.equal(receive(replacement.body.purchase.id,4,0,'replacement-inspection').status,200);
+ assert.equal(call(db,request).body.requisition.status,'completed');
+ assert.equal(db.prepare("SELECT SUM(quantity_base) n FROM stock_movements WHERE kind='receipt'").get().n,12);
+});
+
+test('an entirely rejected shipment can be replaced without repeating approval',()=>{
+ const db=fixture();
+ assert.equal(call(db,'/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,approvalRequired:true,timezone:'Asia/Bangkok'}).status,200);
+ const requisitionId=call(db,'/requisitions','POST',{shiftId:'shift'}).body.id, request='/requisitions/'+requisitionId;
+ assert.equal(call(db,request+'/items','PUT',{items:[{itemId:'roll',quantity:1,unit:'purchase'}]}).status,200);
+ assert.equal(call(db,request+'/submit','POST').status,200);assert.equal(call(db,request+'/approve','POST').status,200);
+ const purchase=idempotencyKey=>call(db,'/purchases','POST',{requisitionId,idempotencyKey,lines:[{itemId:'roll',quantity:1,unit:'purchase',totalPriceMinor:12000}]});
+ const first=purchase('fully-rejected');assert.equal(first.status,201);const id=first.body.purchase.id,lineId=call(db,'/purchases/'+id).body.lines[0].id;
+ assert.equal(call(db,'/purchases/'+id+'/receive','POST',{lineId,usableQuantity:0,rejectedQuantity:12,unit:'each',idempotencyKey:'reject-all'}).status,201);
+ assert.equal(call(db,request).body.requisition.status,'approved');
+ assert.equal(purchase('fully-replaced').status,201);
+});
+
+test('a case of 24 each at 325 ml stays one historical case rather than being re-priced at 355 ml',()=>{
+ const db=fixture();db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit,pack_type,currency) VALUES('cola','Canned cola','ml',24,'each',14000,'then',325,'ml','Case','THB');");
+ const id=call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual'}).body.id,path='/requisitions/'+id;
+ assert.equal(call(db,path+'/items','PUT',{items:[{itemId:'cola',quantity:1,unit:'purchase'}]}).status,200);
+ assert.equal(call(db,path+'/submit','POST').status,200);
+ db.exec("UPDATE food_ingredients SET each_quantity=355,pack_quantity=30,pack_cost_minor=22222 WHERE id='cola'");
+ const row=call(db,path).body.items[0];
+ assert.deepEqual([row.requested_packs,row.requested_base,row.each_quantity,row.each_unit,row.pack_quantity,row.pack_cost_minor],[1,7800,325,'ml',24,14000]);
 });
