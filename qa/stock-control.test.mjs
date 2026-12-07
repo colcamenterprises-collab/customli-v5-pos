@@ -23,6 +23,15 @@ function fixture(){const db=new DatabaseSync(':memory:');db.exec(`PRAGMA foreign
  db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('beef','Beef','g',1,'kg',30000,'2026-11-20',1,'each'),('roll','Roll','each',12,'each',12000,'2026-11-20',1,'each')");return db}
 function call(db,path,method='GET',body={},user={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'one'}}){let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body);return result}
 
+test('closing catalogue shows active Purchasing category labels without changing item eligibility',()=>{
+ const db=fixture();
+ db.exec("INSERT INTO purchasing_categories(id,name,active) VALUES('qa-fresh','QA Fresh Food',1),('qa-retired','QA Retired',0); UPDATE food_ingredients SET category_id='qa-fresh' WHERE id='beef'; UPDATE food_ingredients SET category_id='qa-retired' WHERE id='roll';");
+ const staff={id:'staff',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const list=call(db,'/items','GET',{},staff);
+ assert.equal(list.status,200);
+ assert.deepEqual(Object.fromEntries(list.body.items.map(row=>[row.id,row.category])),{beef:'QA Fresh Food',roll:null});
+ db.close();
+});
 test('item conversions and PAR rounding preserve dimensions',()=>{const beef={base_unit:'g',pack_quantity:1,pack_unit:'kg',each_quantity:1,each_unit:'each'},roll={base_unit:'each',pack_quantity:12,pack_unit:'each',each_quantity:1,each_unit:'each'};
  assert.equal(toBase(beef,0.5,'kg'),500);assert.throws(()=>toBase(beef,4,'ml'));assert.equal(purchasePackBase(beef),1000);assert.equal(purchasePackBase(roll),12);
  assert.deepEqual(suggestPurchase({onHand:42,target:150,packBase:12}),{requiredBase:108,packs:9,quantityBase:108});
