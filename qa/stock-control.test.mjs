@@ -368,3 +368,18 @@ test('manual close counts configured items, does not seed PAR orders, and keeps 
  assert.deepEqual(call(db,'/requisitions/'+req,'GET',{},cashier).body.items.map(row=>[row.item_id,row.requested_base]),[['beef',1000],['roll',24]]);
  assert.equal(call(db,'/requisitions?shiftId=not-a-shift','GET',{},cashier).status,404);
 });
+
+test('nightly picker and writes do not expose another tenant catalogue',()=>{
+ const db=fixture();
+ db.exec("ALTER TABLE food_ingredients ADD COLUMN tenant_id TEXT; UPDATE food_ingredients SET tenant_id='b',supplier_sku='other-secret-sku' WHERE id='beef';");
+ const original=process.env.PLATFORM_TENANT_ID;process.env.PLATFORM_TENANT_ID='a';
+ try{
+  const current=call(db,'/items');
+  assert.deepEqual(current.body.items.map(item=>item.id),['roll'],'Legacy rows belong to only this dedicated tenant');
+  assert.ok(!JSON.stringify(current).includes('other-secret-sku'));
+  assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'g'}).status,404);
+  const req=call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual',idempotencyKey:'tenant-a-request'}).body.id;
+  assert.equal(call(db,'/requisitions/'+req+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'}]}).status,404);
+  assert.equal(call(db,'/items','GET',{}, {id:'other',role:'Owner',tenantId:'b',device:{locationId:'one'}}).status,403);
+ }finally{if(original===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=original}
+});
