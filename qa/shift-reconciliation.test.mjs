@@ -134,3 +134,11 @@ test('cash banked is independent from POS closing cash and remains blind',()=>{
  assert.equal(report.staff.cashMinor,12000);assert.equal(report.staff.bankMinor,11500);
  assert.equal(report.cashDifferenceMinor,12000-report.system.expectedCashBeforeBankingMinor,'Do not double-count the money banked');
 });
+
+test('an explicit zero cash banked is accepted',()=>{
+ const db=fixture();db.exec("UPDATE shifts SET closed_at='2026-11-21T01:00:00Z' WHERE id='night'");
+ const sources=Object.fromEntries(call(db,staff,'/night').body.available.revenueSources.map(row=>[row.id,{count:0,minor:0}]));
+ assert.equal(call(db,staff,'/night/submit','POST',{formVersion:2,sources,bankMinor:0}).status,200);
+ const saved=call(db,staff,'/night').body.reconciliation.payload;
+ assert.equal(saved.bankMinor,0);assert.ok(!Object.hasOwn(saved,'cashMinor'));
+});
