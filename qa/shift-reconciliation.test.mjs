@@ -117,3 +117,20 @@ test('legacy drafts with entries are not overwritten by the new submission forma
  assert.equal(call(db,staff,'/night','PUT',{sources:{},cashMinor:0}).status,409);
  assert.equal(call(db,staff,'/night').body.reconciliation.payload.bankMinor,1000);
 });
+
+test('cash banked is independent from POS closing cash and remains blind',()=>{
+ const db=fixture();
+ db.exec("UPDATE shifts SET closed_at='2026-11-21T01:00:00Z' WHERE id='night'");
+ const available=call(db,staff,'/night').body.available;
+ const sources=Object.fromEntries(available.revenueSources.map(row=>[row.id,{count:0,minor:0}]));
+ const entry={formVersion:2,sources};
+ assert.equal(call(db,staff,'/night/submit','POST',entry).status,409);
+ assert.equal(call(db,staff,'/night/submit','POST',{...entry,bankMinor:-1}).status,400);
+ assert.equal(call(db,staff,'/night/submit','POST',{...entry,bankMinor:11500,cashMinor:99999}).status,200);
+ const blind=call(db,staff,'/night').body.reconciliation.payload;
+ assert.equal(blind.bankMinor,11500);assert.ok(!Object.hasOwn(blind,'cashMinor'));
+ assert.equal(call(db,staff,'/night/report').status,403);
+ const report=call(db,owner,'/night/report').body;
+ assert.equal(report.staff.cashMinor,12000);assert.equal(report.staff.bankMinor,11500);
+ assert.equal(report.cashDifferenceMinor,12000-report.system.expectedCashBeforeBankingMinor,'Do not double-count the money banked');
+});

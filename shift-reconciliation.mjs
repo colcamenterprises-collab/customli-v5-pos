@@ -53,7 +53,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    if(sourceDefinitions){const current=new Set(sourceDefinitions.map(x=>x.id));for(const [id,entry] of Object.entries(staff.sources))if(!current.has(id))sourceDefinitions.push({id,label:entry.label})}
    const system=summary(db,shiftId,sourceDefinitions);
    const comparison=staff.sources?{sourceDifference:differences(system.sources,staff.sources)}:{channelDifference:differences(system.channels,staff.channels),paymentDifference:differences(system.methods,staff.methods)};
-   return send(res,200,{staff,system,...comparison,shift:{id:shift.id,opened_at:shift.opened_at,closed_at:shift.closed_at,timezone},cashDifferenceMinor:staff.cashMinor+(staff.bankMinor||0)-system.expectedCashBeforeBankingMinor,actorId:row.actor_id,submittedAt:row.submitted_at});
+   return send(res,200,{staff,system,...comparison,shift:{id:shift.id,opened_at:shift.opened_at,closed_at:shift.closed_at,timezone},cashDifferenceMinor:(staff.cashMinor??0)+(staff.sources?0:(staff.bankMinor||0))-system.expectedCashBeforeBankingMinor,actorId:row.actor_id,submittedAt:row.submitted_at});
   }
   if(method==='PUT'||method==='POST'&&parts[1]==='submit'){
    const b=body||{},old=existing(),posting=method==='POST';
@@ -69,11 +69,14 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    let sales;
    if(Object.hasOwn(b,'sources')){
     if(posting&&(!shift.closed_at||shift.closing_cash==null))fail(409,'Close the shift in POS first.');
+
     if(prior&&!prior.sources&&(prior.bankMinor||prior.bankReference||prior.notes||Object.keys(prior.channels||{}).length||Object.keys(prior.methods||{}).length))fail(409,'Finish the existing draft before using the new form.');
     const sourceLabels=new Map(configured.revenueSources.map(({id,label})=>[id,label]));
     const amounts=entries(b.sources,sourceLabels);
     if(posting&&configured.revenueSources.some(({id})=>!Object.hasOwn(amounts,id)))fail(409,'Fill in every sales source.');
-    sales={sources:Object.fromEntries(Object.entries(amounts).map(([id,entry])=>[id,{...entry,label:sourceLabels.get(id)}]))};
+    const banked=b.bankMinor??prior?.bankMinor;
+    if(posting&&b.formVersion===2&&banked==null)fail(409,'Enter the actual cash banked, including 0 if none.');
+    sales={sources:Object.fromEntries(Object.entries(amounts).map(([id,entry])=>[id,{...entry,label:sourceLabels.get(id)}])),...(banked==null?{}:{bankMinor:integer(banked,'banked cash')})};
    }else{
     if(prior?.sources)fail(409,'Refresh to use the current Daily Sales form.');
     const channels=entries(b.channels||{},new Set(configured.channels.map(c=>c.id)));
