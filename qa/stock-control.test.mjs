@@ -395,6 +395,30 @@ test('nightly picker and writes do not expose another tenant catalogue',()=>{
  }finally{if(original===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=original}
 });
 
+test('nightly count hints are scoped, optional and frozen with an existing count',()=>{
+ const db=fixture(), coke={countEnabled:true,countUnit:'each',countPlaceholder:' Cans '};
+ const other={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'two'}};
+ const cashier={id:'staff',role:'Staff',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const rule='/items/roll/nightly';
+ const item=(user)=>call(db,'/items','GET',{},user).body.items.find(row=>row.id==='roll');
+ assert.equal(call(db,rule,'PATCH',coke,cashier).status,403);
+ assert.equal(call(db,rule,'PATCH',{...coke,countPlaceholder:'x'.repeat(49)}).status,400);
+ assert.equal(call(db,rule,'PATCH',coke).status,200);
+ assert.equal(item().count_placeholder,'Cans');
+ assert.equal(item(other).count_placeholder,null);
+ const started=call(db,'/counts','POST',{shiftId:'shift'}).body;
+ assert.equal(started.requiredItems.find(row=>row.id==='roll').count_placeholder,'Cans');
+ assert.equal(call(db,rule,'PATCH',{...coke,countPlaceholder:'Pieces'}).status,200);
+ assert.equal(call(db,rule,'PATCH',{countEnabled:false}).status,200);
+ assert.equal(item().count_enabled,0);
+ assert.equal(item().requisition_enabled,1);
+ assert.equal(call(db,'/counts/'+started.id).body.requiredItems.find(row=>row.id==='roll').count_placeholder,'Cans');
+ assert.equal(call(db,rule,'PATCH',{...coke,countPlaceholder:''}).status,200);
+ assert.equal(item().count_enabled,1);
+ assert.equal(item().count_placeholder,'');
+ db.close();
+});
+
 test('nightly snapshot requires every original item and displays original bag and can unit after catalogue edits',()=>{
  const db=fixture();
  db.exec("UPDATE food_ingredients SET name='Frozen fries',pack_quantity=2,pack_type='Bag' WHERE id='beef'; INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('drink','Soda can','ml',24,'each',18000,'now',325,'ml');");
