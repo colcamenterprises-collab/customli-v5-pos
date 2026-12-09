@@ -12,7 +12,7 @@ test('POS Dashboard action uses parent native bridge, never navigates embedded i
  const native=read('android-v5/app/src/main/java/io/customli/pos/ExternalNavigationPlugin.java');
  assert.match(native,/Intent\.ACTION_VIEW/);
  assert.match(native,/R\.string\.customli_dashboard_url/);
- assert.match(pos,/type:'customli:open-dashboard',closeShift:dailyCloseShiftId/);
+ assert.match(pos,/openDailyClose\(window,API,nativeApp,result\.dailyCloseShiftId\)/);
  assert.match(native,/appendQueryParameter\("closeShift", closeShift\)/);
 });
 test('approved icon is regenerated for every Android density with black background',()=>{
