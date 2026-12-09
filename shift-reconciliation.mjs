@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {manageDailyClose,migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {definedRevenueSources,revenueActuals} from './close-revenue.mjs';
 
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
@@ -20,7 +21,7 @@ const summary=(db,shiftId,sources)=>{
  return {channels,methods,...(sources?{sources:revenueActuals(sources,orders,refunds)}:{}),openingCashMinor:shift.opening_cash,cashSalesMinor:cashSales,cashRefundsMinor:cashRefunds,movementsMinor:movement,expectedCashBeforeBankingMinor:shift.opening_cash+cashSales-cashRefunds+movement,closingCashMinor:shift.closing_cash};
 };
 
-export function migrateShiftReconciliation(db){db.exec(`CREATE TABLE IF NOT EXISTS shift_reconciliations(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),status TEXT NOT NULL CHECK(status IN ('draft','submitted')),actor_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,submitted_at TEXT,UNIQUE(tenant_id,location_id,shift_id));
+export function migrateShiftReconciliation(db){migrateDailyCloseArchives(db);db.exec(`CREATE TABLE IF NOT EXISTS shift_reconciliations(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),status TEXT NOT NULL CHECK(status IN ('draft','submitted')),actor_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,submitted_at TEXT,UNIQUE(tenant_id,location_id,shift_id));
  CREATE TABLE IF NOT EXISTS shift_reconciliation_audit(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,reconciliation_id TEXT NOT NULL REFERENCES shift_reconciliations(id),actor_id TEXT NOT NULL,action TEXT NOT NULL,previous_json TEXT NOT NULL,next_json TEXT NOT NULL,created_at TEXT NOT NULL);`)}
 const audit=(db,s,user,r,action,previous,next)=>db.prepare('INSERT INTO shift_reconciliation_audit VALUES(?,?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,r,user.id,action,JSON.stringify(previous??null),JSON.stringify(next??null),new Date().toISOString());
 
@@ -29,15 +30,21 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
  try{
   const s=scope(user),parts=path.slice('/shift-reconciliation'.length).split('/').filter(Boolean),shiftId=parts[0];
   if(['PUT','POST'].includes(method)&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_settings'").get()){const settings=db.prepare('SELECT sales_enabled FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location);if(settings&&!settings.sales_enabled)fail(409,'Sales reconciliation is disabled for this location.')}
-  if(!permitted(user,'operations.closing.reconcile')&&!(method==='GET'&&permitted(user,'operations.closing.financial')))fail(403,'Closing reconciliation is not assigned to your account.');
+  if(parts[1]!=='manage'&&!permitted(user,'operations.closing.reconcile')&&!(method==='GET'&&permitted(user,'operations.closing.financial')))fail(403,'Closing reconciliation is not assigned to your account.');
   const timezone=(()=>{
    if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_settings'").get()||!db.prepare('PRAGMA table_info(stock_settings)').all().some(c=>c.name==='timezone'))return 'Asia/Bangkok';
    const value=db.prepare('SELECT timezone FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)?.timezone;
    try{return new Intl.DateTimeFormat('en',{timeZone:value||'Asia/Bangkok'}).resolvedOptions().timeZone}catch{return 'Asia/Bangkok'}
   })();
-  if(method==='GET'&&!shiftId){if(!permitted(user,'operations.closing.financial'))fail(403,'Financial reconciliation access is required.');return send(res,200,{reconciliations:db.prepare(`SELECT r.id,r.shift_id,r.status,r.actor_id,CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json,'$.completedBy') END AS completed_by,r.created_at,r.updated_at,r.submitted_at,s.opened_at,s.closed_at FROM shift_reconciliations r JOIN shifts s ON s.id=r.shift_id WHERE r.tenant_id=? AND r.location_id=? ORDER BY s.opened_at DESC,r.created_at DESC LIMIT 200`).all(s.tenant,s.location).map(row=>({...row,timezone}))})}
+  if(method==='GET'&&!shiftId){if(!permitted(user,'operations.closing.financial'))fail(403,'Financial reconciliation access is required.');return send(res,200,{reconciliations:db.prepare(`SELECT r.id,r.shift_id,CASE WHEN a.shift_id IS NULL THEN r.status ELSE 'archived' END AS status,r.actor_id,CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json,'$.completedBy') END AS completed_by,r.created_at,r.updated_at,r.submitted_at,s.opened_at,s.closed_at FROM shift_reconciliations r JOIN shifts s ON s.id=r.shift_id LEFT JOIN daily_close_archives a ON a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id WHERE r.tenant_id=? AND r.location_id=? ORDER BY s.opened_at DESC,r.created_at DESC LIMIT 200`).all(s.tenant,s.location).map(row=>({...row,timezone}))})}
   const shift=db.prepare('SELECT id,opened_at,closed_at,opening_cash,closing_cash FROM shifts WHERE id=?').get(shiftId);if(!shift)fail(404,'Shift not found.');
   const existing=()=>db.prepare('SELECT * FROM shift_reconciliations WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId);
+  const archived=db.prepare('SELECT 1 FROM daily_close_archives WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId);
+  if(archived)fail(404,'This Daily Sales & Stock form has been archived.');
+  if(parts[1]==='manage'&&(parts.length===2||parts.length===3&&parts[2]==='archive'&&method==='POST')){
+   const record=existing();
+   return send(res,200,manageDailyClose(db,s,user,shift,record,parts.length===3?'DELETE':method==='PATCH'?'PATCH':'',body,(action,previous,next)=>audit(db,s,user,record.id,action,previous,next)));
+  }
   const available=()=>({timezone,openingCashMinor:shift.opening_cash,shiftClosed:Boolean(shift.closed_at),channels:db.prepare('SELECT id,name FROM sales_channels WHERE active=1 ORDER BY is_default DESC,name').all(),methods:db.prepare('SELECT DISTINCT name FROM (SELECT payment_method AS name FROM orders WHERE shift_id=? UNION SELECT r.payment_method AS name FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?) ORDER BY name').all(shiftId,shiftId),revenueSources:definedRevenueSources(db,shiftId)});
   const differences=(actual,input)=>Object.fromEntries([...new Set([...Object.keys(actual),...Object.keys(input)])].map(id=>[id,{receipts:(input[id]?.count??0)-(actual[id]?.count??0),minor:(input[id]?.minor??0)-(actual[id]?.minor??0)}]));
   if(method==='GET'&&!parts[1]){
@@ -53,7 +60,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    if(sourceDefinitions){const current=new Set(sourceDefinitions.map(x=>x.id));for(const [id,entry] of Object.entries(staff.sources))if(!current.has(id))sourceDefinitions.push({id,label:entry.label})}
    const system=summary(db,shiftId,sourceDefinitions);
    const comparison=staff.sources?{sourceDifference:differences(system.sources,staff.sources)}:{channelDifference:differences(system.channels,staff.channels),paymentDifference:differences(system.methods,staff.methods)};
-   return send(res,200,{staff,system,...comparison,shift:{id:shift.id,opened_at:shift.opened_at,closed_at:shift.closed_at,timezone},cashDifferenceMinor:(staff.cashMinor??0)+(staff.sources?0:(staff.bankMinor||0))-system.expectedCashBeforeBankingMinor,actorId:row.actor_id,submittedAt:row.submitted_at});
+   return send(res,200,{staff,system,...comparison,shift:{id:shift.id,opened_at:shift.opened_at,closed_at:shift.closed_at,timezone},cashDifferenceMinor:(staff.cashMinor??0)+(staff.sources?0:(staff.bankMinor||0))-system.expectedCashBeforeBankingMinor,actorId:row.actor_id,submittedAt:row.submitted_at,updatedAt:row.updated_at});
   }
   if(method==='PUT'||method==='POST'&&parts[1]==='submit'){
    const b=body||{},old=existing(),posting=method==='POST';
