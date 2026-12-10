@@ -164,3 +164,42 @@ test('starting float and staff-reported refunds are saved independently and stay
  assert.deepEqual(call(db,owner,'/night/report').body.staff.reportedRefunds,submitted.reportedRefunds);
  assert.equal(db.prepare('SELECT count(*) AS n FROM refunds').get().n,1);
 });
+
+test('two shifts on one restaurant date each retain their own form and same-shift retries do not duplicate',()=>{
+ const db=fixture();
+ db.prepare('INSERT INTO shifts VALUES(?,?,?,?,?)').run('early',0,700,'2026-12-05T11:00:00+07:00','2026-12-05T14:00:00+07:00');
+ db.exec("INSERT INTO orders(id,shift_id,channel_id,payment_method,total,discount_total,status) VALUES('early-cash','early','direct','Cash',9000,0,'paid'),('early-partner','early','delivery','Partner',18000,0,'paid')");
+ const first=call(db,staff,'/night/submit','POST',payload);
+ const earlyInput={...payload,bankMinor:700};
+ const second=call(db,staff,'/early/submit','POST',earlyInput);
+ assert.equal(first.status,200);assert.equal(second.status,200);
+ assert.notEqual(first.body.reconciliation.id,second.body.reconciliation.id);
+ const duplicate=call(db,staff,'/early/submit','POST',{...earlyInput,bankMinor:1});
+ assert.equal(duplicate.body.reconciliation.id,second.body.reconciliation.id);
+ assert.deepEqual(call(db,owner,'').body.reconciliations.map(r=>r.shift_id),['night','early']);
+ assert.equal(call(db,owner,'/early/report').body.staff.bankMinor,700);
+ assert.equal(call(db,owner,'/night/report').body.staff.bankMinor,1000);
+});
+
+test('owner correction and audited archive affect only the selected form, not the original POS or sibling shift',()=>{
+ const db=fixture();
+ db.prepare('INSERT INTO shifts VALUES(?,?,?,?,?)').run('early',0,700,'2026-12-05T11:00:00+07:00','2026-12-05T14:00:00+07:00');
+ db.exec("INSERT INTO orders(id,shift_id,channel_id,payment_method,total,discount_total,status) VALUES('early-cash','early','direct','Cash',9000,0,'paid'),('early-partner','early','delivery','Partner',18000,0,'paid')");
+ call(db,staff,'/night/submit','POST',payload);call(db,staff,'/early/submit','POST',payload);
+ const old=call(db,owner,'/night/report').body;
+ const path='/night/manage', body={expectedUpdatedAt:old.updatedAt,reason:'Verified against deposit receipt',bankMinor:800};
+ for(const who of [staff,{...owner,role:'Manager'}])assert.equal(call(db,who,path,'PATCH',body).status,403);
+ assert.equal(call(db,{...owner,tenantId:'wrong'},path,'PATCH',body).status,404);
+ assert.equal(call(db,owner,path,'PATCH',{...body,expectedUpdatedAt:'old'}).status,409);
+ assert.equal(call(db,owner,path,'PATCH',body).status,200);
+ const edited=call(db,owner,'/night/report').body;
+ assert.equal(edited.staff.bankMinor,800);assert.deepEqual(edited.system,old.system);
+ assert.equal(call(db,owner,'/early/report').body.staff.bankMinor,1000);
+ assert.equal(call(db,owner,path+'/archive','POST',body).status,409);
+ assert.equal(call(db,owner,path+'/archive','POST',{...body,expectedUpdatedAt:edited.updatedAt}).status,200);
+ assert.equal(call(db,owner,'/night/report').status,404);
+ assert.equal(call(db,staff,'/night/submit','POST',payload).status,404);
+ assert.deepEqual(call(db,owner,'').body.reconciliations.map(r=>[r.shift_id,r.status]),[['night','archived'],['early','submitted']]);
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shifts').get().n,2);
+ assert.deepEqual(db.prepare("SELECT action FROM shift_reconciliation_audit WHERE action LIKE 'owner_%' ORDER BY rowid").all().map(r=>r.action),['owner_corrected','owner_archived']);
+});
