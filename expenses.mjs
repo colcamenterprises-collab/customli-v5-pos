@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS shift_expense_reviews(
  classification TEXT NOT NULL CHECK(classification IN('business','personal','transfer')),
  category TEXT NOT NULL,reviewed_by TEXT NOT NULL,reviewed_at TEXT NOT NULL
 );
+-- A detached archive: rows never enter the cash movement or confirmed expense ledgers.
+CREATE TABLE IF NOT EXISTS historic_shift_expenses(
+ tenant_id TEXT NOT NULL, source_key TEXT NOT NULL, receipt_date TEXT NOT NULL,
+ source_form TEXT NOT NULL, form_archived INTEGER NOT NULL CHECK(form_archived IN(0,1)),
+ category TEXT NOT NULL, supplier TEXT NOT NULL, description TEXT NOT NULL,
+ amount_minor INTEGER NOT NULL, possible_pos_match INTEGER NOT NULL CHECK(possible_pos_match IN(0,1)),
+ PRIMARY KEY(tenant_id,source_key)
+);
+CREATE INDEX IF NOT EXISTS historic_shift_expenses_range ON historic_shift_expenses(tenant_id,receipt_date,form_archived);
 CREATE TABLE IF NOT EXISTS expense_audit(
  id TEXT PRIMARY KEY,actor_id TEXT NOT NULL,action TEXT NOT NULL,
  entity TEXT NOT NULL,entity_id TEXT NOT NULL,details TEXT NOT NULL,at TEXT NOT NULL
@@ -123,9 +132,18 @@ export function handleExpenses({db,p,url,method,b,user,res,send}) {
    LEFT JOIN shift_expense_reviews r ON r.movement_id=m.id
    WHERE m.direction='out' AND substr(datetime(s.opened_at,'+7 hours'),1,10) BETWEEN ? AND ?
    ORDER BY s.opened_at DESC,m.created_at DESC`).all(from,to);
+  // Older imported shift records belong only to the owning tenant and are read-only.
+  // Leave existing reporting totals intact because some history overlaps with V5.
+  const archive=user.role==='Owner'&&user.tenantId&&db.prepare(
+   'SELECT MIN(receipt_date) AS first_date, MAX(receipt_date) AS last_date, COUNT(*) AS count FROM historic_shift_expenses WHERE tenant_id=?'
+  ).get(user.tenantId);
+  const legacyShiftHistory=archive?.count?{first_date:archive.first_date,last_date:archive.last_date,rows:db.prepare(
+   'SELECT source_key,receipt_date,form_archived,category,supplier,description,amount_minor,possible_pos_match FROM historic_shift_expenses WHERE tenant_id=? AND receipt_date BETWEEN ? AND ? ORDER BY receipt_date DESC,source_form,source_key'
+  ).all(user.tenantId,from,to)}:null;
   const approvedBank=db.prepare("SELECT COUNT(*) n FROM expense_bank_transactions WHERE classification='business'").get().n;
   return output(res,send,200,{
    range:{from,to},shift,external:business,
+   ...(legacyShiftHistory?{legacy_shift_history:legacyShiftHistory}:{}),
    totals:{shift_cash_outflows:sum(shift),shift_confirmed_business:sum(shift.filter(x=>x.classification==='business')),
     external_business:sum(business.filter(x=>x.classification==='business')),
     external_excluded_personal:sum(business.filter(x=>x.classification==='personal')),
