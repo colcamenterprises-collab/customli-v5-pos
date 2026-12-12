@@ -3,6 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { handleReporting, migrateReporting } from '../reporting.mjs';
 import {migrateSalesChannels} from '../sales-channels.mjs';
 import { randomUUID } from 'node:crypto';
+import { migrateSaleCosts } from '../sales-costs.mjs';
+import { handleShiftAnalytics } from '../shift-analytics.mjs';
+import { reportCogsSchema } from '../report-cogs.mjs';
+
 
 const db=new DatabaseSync(':memory:');
 db.exec(`
@@ -50,4 +54,42 @@ assert.equal(wholeShifts.total_orders,0,'Whole-shift range includes only shifts 
 assert.equal(call('Owner','overview','','period=custom&fromTime=2026-10-27T22%3A00&toTime=2026-10-27T19%3A00').status,400);
 console.log('PASS exact time boundaries and shift-opening versus transaction-time filtering');
 console.log('reporting calculations, date filters, granular Manager grants, and CSV export: PASS');
+
+migrateSaleCosts(db);
+db.exec(reportCogsSchema);
+const snapshot=db.prepare("INSERT INTO order_item_cost_snapshots(order_item_id,per_item_cost_minor,total_cost_minor,quantity,complete,reason,recorded_at) VALUES(?,?,?,?,?,?,?)");
+snapshot.run(i1,null,null,2,0,'No linked recipe','2026-10-27T12:30:00.000Z');
+snapshot.run(i2,200,200,1,1,'','2026-10-27T12:45:00.000Z');
+const addEstimate=db.prepare("INSERT INTO report_reconstructed_cogs VALUES(?,?,?,?,?,?,'linked-recipe-retrospective',?,?)");
+addEstimate.run('tenant-a',shift,i1,2,'reconstructed-recipe',1000,'2026-10-28T12:00:00Z','fixture');
+addEstimate.run('tenant-a',shift,i2,1,'must-not-override',90000,'2026-10-28T12:00:00Z','fixture');
+function api(fn,path,tenantId='tenant-a',raw=false){
+ let code,body; const res={writeHead(n){code=n},end(s){body=s}};
+ fn(new URL('http://local/v5-test/api'+path),'GET',res,db,{role:'Owner',tenantId});
+ assert.equal(code,200,body);return raw?body:JSON.parse(body);
+}
+const sourceTables=['orders','order_items','refunds','products','shift_cash_movements','order_item_cost_snapshots'];
+const sourceState=()=>sourceTables.map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all());
+const before=sourceState();
+const itemsPath='/reports?type=items&shiftId='+shift;
+const items=api(handleReporting,itemsPath).data;
+assert.deepEqual(items.map(x=>[x.cogs_minor,x.reconstructed_cost_lines]),[[1000,1],[200,0]],'Items Sold excludes the partial refund quantity and keeps frozen costs');
+assert.equal(api(handleReporting,itemsPath,'another-tenant').data[0].cogs_minor,null);
+assert.match(api(handleReporting,itemsPath.replace('/reports?','/reports/export?'),'tenant-a',true),/reconstructed_cost_lines/);
+assert.deepEqual(api(handleReporting,'/reports?type=ingredients&shiftId='+shift).data,[]);
+const detailPath='/shift-analytics/detail?shiftId='+shift;
+const detail=api(handleShiftAnalytics,detailPath);
+assert.equal(detail.cogs_minor,2200,'Shift consumes refunded food unless separately returned');
+assert.equal(detail.shift.reconstructed_cost_lines,1);
+assert.equal(detail.shift.gross_margin_minor,detail.shift.net_sales-2200);
+assert.equal(api(handleShiftAnalytics,detailPath,'another-tenant').cogs_minor,null);
+const margin=api(handleShiftAnalytics,'/shift-analytics/margins?from=2026-10-27&to=2026-10-27').items.find(x=>x.name==='Product A');
+assert.equal(margin.cogs_minor,2000);
+assert.equal(margin.reconstructed_cost_lines,1);
+assert.deepEqual(sourceState(),before,'Reports do not change POS or costing records');
+db.prepare('UPDATE shifts SET closed_at=NULL WHERE id=?').run(shift);
+assert.equal(api(handleReporting,itemsPath).data[0].cogs_minor,null,'Never reads an overlay for an open shift');
+assert.equal(api(handleShiftAnalytics,detailPath).cogs_minor,null);
+console.log('PASS retrospective COGS provenance, partial refund math, exact closed-shift/tenant isolation, frozen snapshot precedence, and reporting-only behavior');
+
 db.close();
