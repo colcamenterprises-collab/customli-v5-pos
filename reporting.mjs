@@ -38,9 +38,14 @@ export function migrateReporting(db) {
   }
 }
 
-function bounds(params) {
+function bounds(params, db) {
   if (params.get('shiftId')) return { shiftId: params.get('shiftId') };
   const period = params.get('period') || 'today';
+  if (period === 'latest-shift') {
+    const shift = db.prepare('SELECT id FROM shifts ORDER BY (closed_at IS NULL) DESC,opened_at DESC,id DESC LIMIT 1').get();
+    return shift ? { shiftId:shift.id } : { from:'1970-01-01T00:00:00.000Z',to:'1970-01-01T00:00:00.000Z',shiftBasis:true };
+  }
+
   const today = ymd(new Date());
   let from, to;
   if (period === 'custom') {
@@ -88,7 +93,7 @@ function overviewActivity(filter, shifts, orders, refunds) {
     start = Number.isFinite(start) ? Math.min(start,time) : time;
     end = Number.isFinite(end) ? Math.max(end,time+1) : time+1;
   }
-  const hourly = end-start <= 48*hour;
+  const hourly = Boolean(filter.shiftId) || end-start <= 48*hour;
   const interval = hourly ? hour : day;
   const bucket = time => Math.floor((time+TZ_OFFSET)/interval)*interval-TZ_OFFSET;
   const values = new Map();
@@ -132,7 +137,7 @@ export function handleReporting(url, method, res, db, user) {
   if (user.role !== 'Owner' && !(user.permissions instanceof Set && user.permissions.has(reportPermission.get(type)))) { headers(res,403,{message:'You do not have permission to view this report.'}); return true; }
   if (p.endsWith('/export') && user.role !== 'Owner' && !user.permissions.has('reporting.export')) { headers(res,403,{message:'You do not have permission to export reports.'}); return true; }
   try {
-    const filter=bounds(url.searchParams), w=whereOrders(filter), args=w.args;
+    const filter=bounds(url.searchParams, db), w=whereOrders(filter), args=w.args;
     const completed = `(${w.sql}) AND o.status IN ('paid','refunded')`;
     const orders = rows(db,`SELECT o.*,s.opened_at AS shift_opened_at FROM orders o LEFT JOIN shifts s ON s.id=o.shift_id WHERE ${completed} ORDER BY o.created_at DESC`,args);
     const adjustmentWhere=filter.shiftId?{sql:'o.shift_id=?',args:[filter.shiftId]}:filter.shiftBasis?{sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[filter.from,filter.to]}:{sql:'r.created_at>=? AND r.created_at<?',args:[filter.from,filter.to]};

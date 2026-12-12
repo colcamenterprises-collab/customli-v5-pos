@@ -74,6 +74,16 @@ assert.equal(report.activity.buckets.reduce((a,b)=>a+b.value,0),report.net_sales
 const shiftReport=read('period=custom&from=2026-12-10&to=2026-12-10&basis=shift');
 assert.deepEqual(shiftReport.activity,report.activity,'opening date includes hours after midnight, with no hours outside closed shift');
 const byId=read('shiftId='+overnight);assert.deepEqual(byId.activity,report.activity);
+assert.deepEqual(read('period=latest-shift').activity,report.activity,'After close use the most recent shift');
+const now=Date.now;
+try{
+ db.prepare('UPDATE shifts SET closed_at=NULL WHERE id=?').run(overnight);
+ Date.now=()=>Date.parse('2026-12-10T20:00:00.000Z');
+ assert.deepEqual(read('period=latest-shift').activity,report.activity,'After midnight the open shift still starts on yesterday’s date');
+}finally{
+ Date.now=now;db.prepare('UPDATE shifts SET closed_at=? WHERE id=?').run('2026-12-10T20:00:00.000Z',overnight);
+}
+
 const refundOnly=read('period=custom&fromTime=2026-12-11T01%3A00&toTime=2026-12-11T02%3A00');
 assert.equal(refundOnly.tenders.grab.net,-4000,'Grab refund keeps its channel even when original sale precedes selected hours');
 assert.equal(read('period=custom&from=2026-12-08&to=2026-12-11').activity.granularity,'day');
