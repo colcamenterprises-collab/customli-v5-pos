@@ -1,3 +1,4 @@
+import {reportingCostOverlay} from './report-cogs.mjs';
 // V5 shift analytics — Manager/Owner reconciliation, no transaction mutations.
 import {randomUUID} from 'node:crypto';
 import {shiftCostSummary} from './sales-costs.mjs';
@@ -29,7 +30,7 @@ function ensureSignoffTables(db){
  CREATE TRIGGER IF NOT EXISTS shift_signoff_audit_no_delete BEFORE DELETE ON shift_signoff_audit
   BEGIN SELECT RAISE(ABORT,'Shift sign-off audit is immutable'); END;`);
 }
-const summary=(db,shift)=>{
+const summary=(db,shift,user)=>{
  const o=db.prepare("SELECT o.payment_method, count(*) receipts, coalesce(sum(o.subtotal),0) gross, coalesce(sum(o.discount_total),0) discounts, coalesce(sum(o.total-o.discount_total),0) tender FROM orders o WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY o.payment_method").all(shift.id);
  const r=db.prepare("SELECT r.payment_method, coalesce(sum(r.amount),0) refund_amount FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=? GROUP BY r.payment_method").all(shift.id);
  const movements=db.prepare("SELECT direction, coalesce(sum(amount),0) amount FROM shift_cash_movements WHERE shift_id=? GROUP BY direction").all(shift.id);
@@ -39,7 +40,17 @@ const summary=(db,shift)=>{
  const moneyIn=movements.find(x=>x.direction==='in')?.amount||0,moneyOut=movements.find(x=>x.direction==='out')?.amount||0;
  const expectedCash=num(shift.opening_cash)+(tenders.Cash?.net||0)+num(moneyIn)-num(moneyOut);
  const variance=shift.closing_cash==null?null:num(shift.closing_cash)-expectedCash;
- const costs=shiftCostSummary(db,shift.id),signoff=db.prepare('SELECT * FROM shift_signoffs WHERE shift_id=?').get(shift.id);
+ const costs=shiftCostSummary(db,shift.id),ov=reportingCostOverlay(db,user);
+ if(ov.join&&shift.closed_at){
+  const ext=db.prepare(`SELECT coalesce(sum(${ov.estimated}),0) estimated,coalesce(sum(CASE WHEN ${ov.estimated}=1 THEN ${ov.total} ELSE 0 END),0) added
+   FROM order_items oi JOIN orders o ON o.id=oi.order_id LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=oi.id ${ov.join} WHERE o.shift_id=? AND o.status IN ('paid','refunded')`).get(...ov.args,shift.id);
+  costs.reconstructed_cost_lines=ext.estimated;
+  costs.costed_lines+=ext.estimated;
+  costs.known_cogs_minor+=ext.added;
+  costs.costs_available=costs.items_to_cost>0&&costs.items_to_cost===costs.costed_lines;
+  costs.cogs_minor=costs.costs_available?costs.known_cogs_minor:null;
+ }
+ const signoff=db.prepare('SELECT * FROM shift_signoffs WHERE shift_id=?').get(shift.id);
  if(o.length===0&&costs.items_to_cost===0){costs.costs_available=true;costs.cogs_minor=0;}
  return {...shift,gross_sales:gross,discounts,refunds,net_sales:net,order_count:o.reduce((a,x)=>a+x.receipts,0),tenders,money_in:num(moneyIn),money_out:num(moneyOut),expected_cash:expectedCash,variance,status:shift.closed_at==null?'open':variance===0?'balanced':'difference',...costs,signoff:signoff||null,labor_cost_pct:signoff&&net>0?signoff.labor_cost_minor/net*100:null,sales_per_labor_hour:signoff&&signoff.staff_hours>0?net/signoff.staff_hours:null,prime_cost_minor:signoff&&costs.costs_available?signoff.labor_cost_minor+costs.cogs_minor:null,prime_cost_pct:signoff&&costs.costs_available&&net>0?(signoff.labor_cost_minor+costs.cogs_minor)/net*100:null,profitability_available:false};
 };
@@ -82,12 +93,14 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
    const from=url.searchParams.get('from'),to=url.searchParams.get('to');
    if(!dateOk(from)||!dateOk(to)||from>to){json(res,400,{message:'Choose a valid date range for margin reporting.'});return true;}
    const start=timestamp(from),end=new Date(Date.parse(timestamp(to))+86400000).toISOString();
-   const lines=db.prepare(`SELECT oi.id AS item_id,oi.name,oi.price,oi.quantity,oi.discount_amount,oi.partner_discount,o.id AS order_id,o.channel_id,o.discount_total,o.created_at,COALESCE(r.refund_amount,0) AS refund_amount,c.total_cost_minor,c.complete AS cost_complete
+   const ov=reportingCostOverlay(db,user);
+   const lines=db.prepare(`SELECT oi.id AS item_id,oi.name,oi.price,oi.quantity,oi.discount_amount,oi.partner_discount,o.id AS order_id,o.channel_id,o.discount_total,o.created_at,COALESCE(r.refund_amount,0) AS refund_amount,${ov.total} AS total_cost_minor,${ov.complete} AS cost_complete,${ov.estimated} AS estimated_cost
     FROM order_items oi JOIN orders o ON o.id=oi.order_id
     LEFT JOIN (SELECT item_id,SUM(amount) refund_amount FROM refunds GROUP BY item_id) r ON r.item_id=oi.id
     LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=oi.id
+    ${ov.join}
     WHERE o.created_at>=? AND o.created_at<? AND o.status IN ('paid','refunded')
-    ORDER BY o.id,oi.id`).all(start,end);
+    ORDER BY o.id,oi.id`).all(...ov.args,start,end);
    const channels=new Map(db.prepare('SELECT id,name FROM sales_channels').all().map(x=>[x.id,x.name]));
    const byOrder=new Map();
    for(const line of lines){let o=byOrder.get(line.order_id);if(!o){o={discount:Number(line.discount_total||0),gross:0,lines:[]};byOrder.set(line.order_id,o);}const gross=Number(line.price||0)*Number(line.quantity||0);o.gross+=gross;o.lines.push({...line,gross});}
@@ -98,12 +111,12 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
     const cogs=line.cost_complete===1?Number(line.total_cost_minor||0):null;
     const channel=channels.get(line.channel_id)||'Direct';
     for(const [map,key] of [[grouped.items,line.name||'Unnamed item'],[grouped.channels,channel]]){
-     let g=map.get(key);if(!g){g={name:key,orders:new Set(),quantity:0,gross_sales_minor:0,net_sales_minor:0,cogs_minor:0,all_costed:true};map.set(key,g);}
+     let g=map.get(key);if(!g){g={name:key,orders:new Set(),quantity:0,gross_sales_minor:0,net_sales_minor:0,cogs_minor:0,all_costed:true,reconstructed_cost_lines:0};map.set(key,g);}
      g.orders.add(line.order_id);g.quantity+=Number(line.quantity||0);g.gross_sales_minor+=line.gross;g.net_sales_minor+=revenue;
-     if(cogs===null)g.all_costed=false;else g.cogs_minor+=cogs;
+     if(cogs===null)g.all_costed=false;else {g.cogs_minor+=cogs;g.reconstructed_cost_lines+=line.estimated_cost;}
     }
    }
-   const pack=map=>[...map.values()].map(x=>({name:x.name,orders:x.orders.size,quantity:x.quantity,gross_sales_minor:x.gross_sales_minor,net_sales_minor:x.net_sales_minor,costs_available:x.all_costed,cogs_minor:x.all_costed?x.cogs_minor:null,gross_margin_minor:x.all_costed?x.net_sales_minor-x.cogs_minor:null,gross_margin_pct:x.all_costed&&x.net_sales_minor>0?(x.net_sales_minor-x.cogs_minor)/x.net_sales_minor*100:null})).sort((a,b)=>b.gross_margin_minor-a.gross_margin_minor);
+   const pack=map=>[...map.values()].map(x=>({name:x.name,orders:x.orders.size,quantity:x.quantity,gross_sales_minor:x.gross_sales_minor,net_sales_minor:x.net_sales_minor,costs_available:x.all_costed,reconstructed_cost_lines:x.reconstructed_cost_lines,cogs_minor:x.all_costed?x.cogs_minor:null,gross_margin_minor:x.all_costed?x.net_sales_minor-x.cogs_minor:null,gross_margin_pct:x.all_costed&&x.net_sales_minor>0?(x.net_sales_minor-x.cogs_minor)/x.net_sales_minor*100:null})).sort((a,b)=>b.gross_margin_minor-a.gross_margin_minor);
    const items=pack(grouped.items),channelRows=pack(grouped.channels);
    json(res,200,{from,to,timezone:'Asia/Bangkok',items,channels:channelRows,fee_note:'Gross margin subtracts recipe COGS only; channel commissions, payment fees and operating expenses are not included.'});return true;
   }catch(e){json(res,500,{message:'Gross margin data could not be loaded.'});return true;}
@@ -115,19 +128,20 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
    if((from||to)&&(!dateOk(from)||!dateOk(to)||from>to))return json(res,400,{message:'Choose a valid range of shift dates.'}),true;
    const column=basis==='closed'?'closed_at':'opened_at';
    const entries=from&&to?db.prepare('SELECT * FROM shifts WHERE '+column+'>=? AND '+column+'<? ORDER BY '+column+' DESC LIMIT 500').all(timestamp(from),new Date(Date.parse(timestamp(to))+86400000).toISOString()):db.prepare("SELECT * FROM shifts ORDER BY coalesce(closed_at,opened_at) DESC LIMIT 100").all();
-   json(res,200,{timezone:'Asia/Bangkok',basis:from?basis+'_date':'recent_activity',shifts:entries.map(s=>summary(db,s))});return true;
+   json(res,200,{timezone:'Asia/Bangkok',basis:from?basis+'_date':'recent_activity',shifts:entries.map(s=>summary(db,s,user))});return true;
   }
   if(p==='/shift-analytics/detail'){
    const id=url.searchParams.get('shiftId');
    if(!/^[0-9a-f-]{36}$/i.test(id||''))return json(res,400,{message:'Choose a shift.'}),true;
    const s=db.prepare('SELECT * FROM shifts WHERE id=?').get(id);
    if(!s)return json(res,404,{message:'Shift not found.'}),true;
-   const shift=summary(db,s);
+   const shift=summary(db,s,user);
+   const grossMargin=shift.costs_available?shift.net_sales-shift.cogs_minor:null;
    const receipts=db.prepare("SELECT id,receipt_number,created_at,payment_method,mode,subtotal,discount_total,refund_total,total,status FROM orders WHERE shift_id=? AND status IN ('paid','refunded') ORDER BY created_at,receipt_number").all(id);
    const movements=db.prepare("SELECT direction,amount,description,place,recorded_by,created_at FROM shift_cash_movements WHERE shift_id=? ORDER BY created_at").all(id);
    const adjustments=db.prepare("SELECT r.created_at,r.amount,r.quantity,r.reason,r.payment_method,o.receipt_number,oi.name AS item_name FROM refunds r JOIN orders o ON r.order_id=o.id JOIN order_items oi ON oi.id=r.item_id WHERE o.shift_id=? ORDER BY r.created_at").all(id);
    const items=db.prepare("SELECT oi.name, sum(oi.quantity) quantity, sum(oi.quantity*oi.price) gross_sales FROM order_items oi JOIN orders o ON oi.order_id=o.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY oi.name ORDER BY quantity DESC,oi.name").all(id);
-   json(res,200,{timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
+   json(res,200,{timezone:'Asia/Bangkok',shift:{...shift,gross_margin_minor:grossMargin},receipts,movements,refunds:adjustments,items,costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:grossMargin,reconstructed_cost_lines:shift.reconstructed_cost_lines||0,note:shift.reconstructed_cost_lines?'Some costs were reconstructed from current linked recipes. They do not change stock or till records.':shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
   }
   json(res,404,{message:'Shift report not found.'});return true;
  }catch(e){json(res,500,{message:'Shift report could not be loaded.'});return true;}
