@@ -50,4 +50,49 @@ assert.equal(wholeShifts.total_orders,0,'Whole-shift range includes only shifts 
 assert.equal(call('Owner','overview','','period=custom&fromTime=2026-10-27T22%3A00&toTime=2026-10-27T19%3A00').status,400);
 console.log('PASS exact time boundaries and shift-opening versus transaction-time filtering');
 console.log('reporting calculations, date filters, granular Manager grants, and CSV export: PASS');
+const overnight=randomUUID();
+db.prepare('INSERT INTO shifts(id,opened_at,closed_at,opening_cash,closing_cash) VALUES(?,?,?,?,?)').run(overnight,'2026-12-10T10:00:00.000Z','2026-12-10T20:00:00.000Z',0,0);
+const addChannel=db.prepare("INSERT INTO sales_channels(id,name,kind,created_at,updated_at) VALUES(?,?,'partner','2026-12-01','2026-12-01')");
+addChannel.run('grab-brand','Grab Food');addChannel.run('other-partner','Other Delivery');
+const addSale=(id,receipt,at,subtotal,discount,method,channel)=>{
+ db.prepare(`INSERT INTO orders(id,receipt_number,shift_id,created_at,mode,subtotal,total,discount_total,payment_method,status,channel_id)
+ VALUES(?,?,?,?,'Takeaway',?,?,?,?,'paid',?)`).run(id,receipt,overnight,at,subtotal,subtotal,discount,method,channel);
+};
+addSale('grab-order',21,'2026-12-10T10:15:00.000Z',15000,500,'Partner','grab-brand');
+addSale('other-order',22,'2026-12-10T12:59:59.000Z',2000,0,'Partner','other-partner');
+addSale('qr-order',23,'2026-12-10T17:10:00.000Z',8000,0,'QR','in-store');
+addSale('cash-order',24,'2026-12-10T19:59:59.000Z',4000,0,'Cash','in-store');
+db.prepare('INSERT INTO order_items(id,order_id,name,price,quantity) VALUES(?,?,?,?,?)').run('grab-item','grab-order','Test',4000,1);
+db.prepare('INSERT INTO refunds(id,order_id,item_id,quantity,amount,created_at,approved_by,payment_method) VALUES(?,?,?,?,?,?,?,?)').run('grab-refund','grab-order','grab-item',1,4000,'2026-12-10T18:15:00.000Z','manager','Partner');
+const range='period=custom&fromTime=2026-12-10T17%3A00&toTime=2026-12-11T03%3A00';
+const read=range=>JSON.parse(call('Owner','overview','',range).body).data;
+const report=read(range);
+assert.equal(report.activity.granularity,'hour');
+assert.deepEqual(report.activity.buckets.map(b=>b.value),[14500,0,2000,0,0,0,0,8000,-4000,4000]);
+assert.deepEqual(report.tenders,{grab:{net:10500},cash:{net:4000},qr:{net:8000}});
+assert.equal(report.activity.buckets.reduce((a,b)=>a+b.value,0),report.net_sales);
+const shiftReport=read('period=custom&from=2026-12-10&to=2026-12-10&basis=shift');
+assert.deepEqual(shiftReport.activity,report.activity,'opening date includes hours after midnight, with no hours outside closed shift');
+const byId=read('shiftId='+overnight);assert.deepEqual(byId.activity,report.activity);
+assert.deepEqual(read('period=latest-shift').activity,report.activity,'After close use the most recent shift');
+const now=Date.now;
+try{
+ db.prepare('UPDATE shifts SET closed_at=NULL WHERE id=?').run(overnight);
+ Date.now=()=>Date.parse('2026-12-10T20:00:00.000Z');
+ assert.deepEqual(read('period=latest-shift').activity,report.activity,'After midnight the open shift still starts on yesterday’s date');
+}finally{
+ Date.now=now;db.prepare('UPDATE shifts SET closed_at=? WHERE id=?').run('2026-12-10T20:00:00.000Z',overnight);
+}
+
+const refundOnly=read('period=custom&fromTime=2026-12-11T01%3A00&toTime=2026-12-11T02%3A00');
+assert.equal(refundOnly.tenders.grab.net,-4000,'Grab refund keeps its channel even when original sale precedes selected hours');
+assert.equal(read('period=custom&from=2026-12-08&to=2026-12-11').activity.granularity,'day');
+const limited=JSON.parse(call('Manager','overview','',range,new Set(['reporting.sales'])).body).data;
+assert.deepEqual(limited.activity,report.activity);
+assert.deepEqual(limited.tenders,report.tenders);
+if(process.env.OVERVIEW_FIXTURE) {
+ const {writeFileSync}=await import('node:fs');
+ writeFileSync(process.env.OVERVIEW_FIXTURE,JSON.stringify(read(range.replace('03%3A00','03%3A01'))));
+}
+console.log('PASS overnight hourly net, Grab refunds, separate partner, daily fallback, and aggregate-only permissions');
 db.close();
