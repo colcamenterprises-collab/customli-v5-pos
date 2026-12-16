@@ -38,9 +38,14 @@ export function migrateReporting(db) {
   }
 }
 
-function bounds(params) {
+function bounds(params, db) {
   if (params.get('shiftId')) return { shiftId: params.get('shiftId') };
   const period = params.get('period') || 'today';
+  if (period === 'latest-shift') {
+    const shift = db.prepare('SELECT id FROM shifts ORDER BY (closed_at IS NULL) DESC,opened_at DESC,id DESC LIMIT 1').get();
+    return shift ? { shiftId:shift.id } : { from:'1970-01-01T00:00:00.000Z',to:'1970-01-01T00:00:00.000Z',shiftBasis:true };
+  }
+
   const today = ymd(new Date());
   let from, to;
   if (period === 'custom') {
@@ -71,6 +76,54 @@ function csv(res, filename, data) {
   res.writeHead(200, {'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${filename}"`,'Cache-Control':'no-store'});
   res.end('\uFEFF'+body);
 }
+// Build the aggregate here so users with the sales grant do not need receipt/refund detail.
+function overviewActivity(filter, shifts, orders, refunds) {
+  const hour = 3600000, day = 24 * hour;
+  let start = Date.parse(filter.from), end = Date.parse(filter.to);
+  if (filter.shiftId || filter.shiftBasis) {
+    if (shifts.length) {
+      start = Math.min(...shifts.map(s => Date.parse(s.opened_at)));
+      end = Math.max(...shifts.map(s => s.closed_at ? Date.parse(s.closed_at) : Date.now()));
+    }
+  }
+  const events = [...orders.map(o => [Date.parse(o.created_at), cents(o.subtotal)-cents(o.discount_total)]),
+    ...refunds.map(r => [Date.parse(r.created_at), -cents(r.amount)])];
+  for (const [time] of events) {
+    if (!Number.isFinite(time)) continue;
+    start = Number.isFinite(start) ? Math.min(start,time) : time;
+    end = Number.isFinite(end) ? Math.max(end,time+1) : time+1;
+  }
+  const hourly = Boolean(filter.shiftId) || end-start <= 48*hour;
+  const interval = hourly ? hour : day;
+  const bucket = time => Math.floor((time+TZ_OFFSET)/interval)*interval-TZ_OFFSET;
+  const values = new Map();
+  if (Number.isFinite(start) && Number.isFinite(end)) {
+    const first=bucket(start);
+    if ((end-first)/interval <= 400) for(let t=first;t<end;t+=interval) values.set(t,0);
+  }
+  for(const [time,value] of events) if(Number.isFinite(time)) {
+    const key=bucket(time);
+    values.set(key,(values.get(key)||0)+value);
+  }
+  return {granularity:hourly?'hour':'day',has_activity:events.length>0,
+    buckets:[...values].sort(([a],[b])=>a-b).map(([time,value])=>({start_at:new Date(time).toISOString(),value}))};
+}
+
+function overviewTenders(db, orders, refunds) {
+  const grabIds = new Set(db.prepare("SELECT id,name FROM sales_channels WHERE kind='partner'").all()
+    .filter(c=>/\bgrab(?:[\s-]*food)?\b/i.test(c.name)).map(c=>c.id));
+  const grab = grabIds.size ? {net:0} : null;
+  const totals = {grab, cash:{net:0}, qr:{net:0}};
+  const apply = (method,channel,amount) => {
+    if (method==='Cash') totals.cash.net+=amount;
+    if (method==='QR') totals.qr.net+=amount;
+    if (grab && grabIds.has(channel)) grab.net+=amount;
+  };
+  for(const o of orders) apply(o.payment_method,o.channel_id,cents(o.subtotal)-cents(o.discount_total));
+  for(const r of refunds) apply(r.payment_method,r.sale_channel_id,-cents(r.amount));
+  return totals;
+}
+
 const reports = new Set(['overview','items','ingredients','transactions','discounts','refunds','payments','shifts','channels']);
 const reportPermission = new Map([['overview','reporting.sales'],['channels','reporting.sales'],['items','reporting.items'],['ingredients','reporting.items'],['transactions','reporting.transactions'],['discounts','reporting.discounts'],['refunds','reporting.refunds'],['payments','reporting.payments'],['shifts','reporting.shifts']]);
 
@@ -84,11 +137,11 @@ export function handleReporting(url, method, res, db, user) {
   if (user.role !== 'Owner' && !(user.permissions instanceof Set && user.permissions.has(reportPermission.get(type)))) { headers(res,403,{message:'You do not have permission to view this report.'}); return true; }
   if (p.endsWith('/export') && user.role !== 'Owner' && !user.permissions.has('reporting.export')) { headers(res,403,{message:'You do not have permission to export reports.'}); return true; }
   try {
-    const filter=bounds(url.searchParams), w=whereOrders(filter), args=w.args;
+    const filter=bounds(url.searchParams, db), w=whereOrders(filter), args=w.args;
     const completed = `(${w.sql}) AND o.status IN ('paid','refunded')`;
     const orders = rows(db,`SELECT o.*,s.opened_at AS shift_opened_at FROM orders o LEFT JOIN shifts s ON s.id=o.shift_id WHERE ${completed} ORDER BY o.created_at DESC`,args);
     const adjustmentWhere=filter.shiftId?{sql:'o.shift_id=?',args:[filter.shiftId]}:filter.shiftBasis?{sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[filter.from,filter.to]}:{sql:'r.created_at>=? AND r.created_at<?',args:[filter.from,filter.to]};
-    const refunds = rows(db,`SELECT r.*,o.receipt_number,o.created_at AS sale_at,o.payment_method AS sale_method,oi.name AS product_name,u.username AS approver FROM refunds r JOIN orders o ON o.id=r.order_id JOIN order_items oi ON oi.id=r.item_id LEFT JOIN users u ON u.username=r.approved_by WHERE ${adjustmentWhere.sql} ORDER BY r.created_at DESC`,adjustmentWhere.args);
+    const refunds = rows(db,`SELECT r.*,o.receipt_number,o.created_at AS sale_at,o.payment_method AS sale_method,o.channel_id AS sale_channel_id,oi.name AS product_name,u.username AS approver FROM refunds r JOIN orders o ON o.id=r.order_id JOIN order_items oi ON oi.id=r.item_id LEFT JOIN users u ON u.username=r.approved_by WHERE ${adjustmentWhere.sql} ORDER BY r.created_at DESC`,adjustmentWhere.args);
     const discountWhere=filter.shiftId?{sql:'o.shift_id=?',args:[filter.shiftId]}:filter.shiftBasis?{sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[filter.from,filter.to]}:{sql:'d.created_at>=? AND d.created_at<?',args:[filter.from,filter.to]};
     const discounts = rows(db,`SELECT d.*,o.receipt_number,st.username AS staff,ap.username AS approver,GROUP_CONCAT(DISTINCT oi.name) AS related_products FROM discounts d JOIN orders o ON o.id=d.order_id LEFT JOIN order_items oi ON oi.order_id=o.id LEFT JOIN users st ON st.id=d.staff_id LEFT JOIN users ap ON ap.id=d.approved_by WHERE ${discountWhere.sql} GROUP BY d.id ORDER BY d.created_at DESC`,discountWhere.args);
     const gross=orders.reduce((s,o)=>s+cents(o.subtotal),0), discount=orders.reduce((s,o)=>s+cents(o.discount_total),0), refund=refunds.reduce((s,r)=>s+cents(r.amount),0), net=gross-discount-refund;
@@ -139,12 +192,12 @@ export function handleReporting(url, method, res, db, user) {
       csv(res,`v5-${type}.csv`,map); return true;
     }
     let data;
-    if(type==='overview') data={timezone:'Asia/Bangkok',gross_sales:gross,discounts:discount,refunds:refund,net_sales:net,total_orders:orders.length,average_order_value:orders.length?Math.round(net/orders.length):0,cash_sales:paymentTotals.Cash.total,qr_sales:paymentTotals.QR.total,partner_sales:partnerTotal,channel_summary:channelSummary};
+    if(type==='overview') data={timezone:'Asia/Bangkok',gross_sales:gross,discounts:discount,refunds:refund,net_sales:net,total_orders:orders.length,average_order_value:orders.length?Math.round(net/orders.length):0,cash_sales:paymentTotals.Cash.total,qr_sales:paymentTotals.QR.total,partner_sales:partnerTotal,channel_summary:channelSummary,tenders:overviewTenders(db,orders,refunds),activity:overviewActivity(filter,shiftRows,orders,refunds)};
     else if(type==='channels')data=channelSummary;else if(type==='transactions') data=orders;
     else if(type==='items') data=itemRows;
     else if(type==='ingredients') data=ingredientRows;
     else if(type==='discounts') data=discounts;
-    else if(type==='refunds') data=refunds;
+    else if(type==='refunds') data=refunds.map(({sale_channel_id,...r})=>r);
     else if(type==='payments') data={methods:paymentTotals,corrections:rows(db,`SELECT pc.*,o.receipt_number FROM payment_corrections pc JOIN orders o ON o.id=pc.order_id WHERE ${filter.shiftId?'o.shift_id=?':filter.shiftBasis?'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)':'pc.created_at>=? AND pc.created_at<?'} ORDER BY pc.created_at DESC`,args)};
     else data=shiftRows;
     headers(res,200,{filter,data});
