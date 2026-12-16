@@ -124,8 +124,8 @@ function overviewTenders(db, orders, refunds) {
   return totals;
 }
 
-const reports = new Set(['overview','items','ingredients','transactions','discounts','refunds','payments','shifts','channels']);
-const reportPermission = new Map([['overview','reporting.sales'],['channels','reporting.sales'],['items','reporting.items'],['ingredients','reporting.items'],['transactions','reporting.transactions'],['discounts','reporting.discounts'],['refunds','reporting.refunds'],['payments','reporting.payments'],['shifts','reporting.shifts']]);
+const reports = new Set(['overview','items','modifiers','ingredients','transactions','discounts','refunds','payments','shifts','channels']);
+const reportPermission = new Map([['overview','reporting.sales'],['channels','reporting.sales'],['items','reporting.items'],['modifiers','reporting.items'],['ingredients','reporting.items'],['transactions','reporting.transactions'],['discounts','reporting.discounts'],['refunds','reporting.refunds'],['payments','reporting.payments'],['shifts','reporting.shifts']]);
 
 export function handleReporting(url, method, res, db, user) {
   const p = url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
@@ -145,6 +145,31 @@ export function handleReporting(url, method, res, db, user) {
     const discountWhere=filter.shiftId?{sql:'o.shift_id=?',args:[filter.shiftId]}:filter.shiftBasis?{sql:'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)',args:[filter.from,filter.to]}:{sql:'d.created_at>=? AND d.created_at<?',args:[filter.from,filter.to]};
     const discounts = rows(db,`SELECT d.*,o.receipt_number,st.username AS staff,ap.username AS approver,GROUP_CONCAT(DISTINCT oi.name) AS related_products FROM discounts d JOIN orders o ON o.id=d.order_id LEFT JOIN order_items oi ON oi.order_id=o.id LEFT JOIN users st ON st.id=d.staff_id LEFT JOIN users ap ON ap.id=d.approved_by WHERE ${discountWhere.sql} GROUP BY d.id ORDER BY d.created_at DESC`,discountWhere.args);
     const gross=orders.reduce((s,o)=>s+cents(o.subtotal),0), discount=orders.reduce((s,o)=>s+cents(o.discount_total),0), refund=refunds.reduce((s,r)=>s+cents(r.amount),0), net=gross-discount-refund;
+    if(type==='modifiers'){
+      const available=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_item_modifiers'").get();
+      const choices=available?rows(db,`
+        WITH selected AS (
+          SELECT oi.id,oi.quantity,MIN(oi.quantity,COALESCE((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id),0)) AS refunded
+          FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE ${completed}
+        )
+        SELECT m.option_id,m.group_id,m.group_name,m.option_name,
+          SUM(m.quantity*s.quantity) AS gross_quantity,
+          SUM(m.quantity*s.refunded) AS refunded_quantity,
+          SUM(m.quantity*(s.quantity-s.refunded)) AS net_quantity,
+          SUM(m.quantity*(s.quantity-s.refunded)*m.price_minor) AS listed_value_minor
+        FROM selected s JOIN order_item_modifiers m ON m.order_item_id=s.id
+        GROUP BY m.option_id,m.group_id,m.group_name,m.option_name
+        ORDER BY net_quantity DESC,m.group_name,m.option_name`,args).map(row=>({
+          ...row,kind:/^no(?:\s|$)/i.test(row.option_name.trim())?'Removal':'Option'
+        })):[];
+      if(p.endsWith('/export')){
+        csv(res,'v5-modifiers.csv',{
+          columns:['group_name','option_name','kind','gross_quantity','refunded_quantity','net_quantity','listed_add_on_value_before_discounts'],
+          rows:choices.map(row=>({...row,listed_add_on_value_before_discounts:row.listed_value_minor/100}))
+        });
+      }else headers(res,200,{filter,data:{available,choices}});
+      return true;
+    }
     const itemRows=rows(db,`SELECT oi.product_id,oi.name,COALESCE(oi.category,'Category unavailable') AS category, SUM(oi.quantity) AS gross_quantity, SUM(oi.price*oi.quantity) AS gross_revenue, COALESCE(SUM(oi.discount_amount),0) AS discount_allocated, COALESCE(SUM((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id)),0) AS refunded_quantity, COALESCE(SUM((SELECT SUM(r.amount) FROM refunds r WHERE r.item_id=oi.id)),0) AS refunded_value FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE ${completed} GROUP BY oi.product_id,oi.name,category ORDER BY gross_revenue DESC`,args).map(i=>({...i,net_quantity:i.gross_quantity-i.refunded_quantity,discount_allocated:Number(i.discount_allocated||0),net_revenue:i.gross_revenue-Number(i.discount_allocated||0)-i.refunded_value}));
     // Older databases can still run sales reports before the cost snapshot migration is present.
     const hasCostSnapshots=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_item_cost_snapshots'").get();
