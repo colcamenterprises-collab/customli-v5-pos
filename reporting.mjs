@@ -160,7 +160,7 @@ export function handleReporting(url, method, res, db, user) {
         FROM selected s JOIN order_item_modifiers m ON m.order_item_id=s.id
         GROUP BY m.option_id,m.group_id,m.group_name,m.option_name
         ORDER BY net_quantity DESC,m.group_name,m.option_name`,args).map(row=>({
-          ...row,kind:/^no(?:\s|$)/i.test(row.option_name.trim())?'Removal':'Option'
+          ...row,kind:/^(?:no(?:\s|$)|x\s+no\s+)/i.test(row.option_name.trim())?'Removal':'Option'
         })):[];
       if(p.endsWith('/export')){
         csv(res,'v5-modifiers.csv',{
