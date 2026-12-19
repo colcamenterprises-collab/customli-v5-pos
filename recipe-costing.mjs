@@ -36,7 +36,7 @@ export function costRecipe(db,recipe){
   const base=multi?contents[0]:purchase?.[0],valid=!pending&&!!used&&(used[0]===base||multi&&l.unit_used==='each'||portion);const quantityBase=valid?((multi&&l.unit_used==='each'||portion)?l.quantity*l.each_quantity*contents[1]:l.quantity*used[1]):null,packBase=l.pack_quantity*(multi?l.each_quantity*contents[1]:purchase?.[1]||1);
   const price=valid&&packBase>0?(l.item_id?(l.manual_unit_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):Math.round(quantityBase*l.manual_unit_cost_minor)):(l.manual_line_cost_minor===null?Math.round(quantityBase/packBase*l.pack_cost_minor):l.manual_line_cost_minor)):null;
   const costWithWaste=price===null?null:l.line_type==='ingredient'?Math.round(price/(1-l.waste_percent/100)):Math.round(price*(1+l.waste_percent/100));
-  return {...l,quantity_base:quantityBase,cost_minor:costWithWaste,cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
+  return {...l,quantity_base:quantityBase,quantity_base_unit:valid?base:null,cost_minor:costWithWaste,cost_source:!l.item_id?'manual estimate':l.manual_unit_cost_minor===null?'purchasing':'manual override'};
  });
  const complete=costed.length>0&&costed.every(l=>l.cost_minor!==null),base=complete?costed.reduce((sum,l)=>sum+l.cost_minor,0)+recipe.packaging_cost_minor:null;
  const total=base===null?null:Math.round(base*(1+recipe.waste_percent/100)),per=total===null?null:Math.round(total/recipe.yield_quantity);
@@ -90,14 +90,31 @@ function rememberIngredient(db,user,line){
  if(!tenant)fail(403,'Restaurant identity required.');
  db.prepare('INSERT OR IGNORE INTO recipe_ingredient_library(id,tenant_id,name,name_key,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),tenant,line.manualName,line.manualName.normalize('NFKC').toLowerCase(),line.packQuantity,line.packUnit,line.eachQuantity,line.eachUnit,line.packCostMinor,new Date().toISOString());
 }
+function manualFingerprint(l){
+ const pack=l.packUnit??l.pack_unit, each=l.eachUnit??l.each_unit;
+ const dimension=units[pack==='each'&&each!=='each'?each:pack]?.[0];
+ if(!dimension||(l.lineType??l.line_type)!=='ingredient')return null;
+ return JSON.stringify([l.manualName??l.name,l.brand||'',l.supplier||'',dimension]);
+}
 function save(db,user,input,existing,options={}){const row=validate(db,input,existing,options),id=existing?.id||randomUUID(),now=new Date().toISOString();
  const clash=db.prepare('SELECT id FROM food_recipes WHERE name=? COLLATE NOCASE AND id<>?').get(row.name,id);if(clash)fail(409,'A recipe with this name already exists.');
  const old=existing?.historical_metadata;const historical=Object.keys(row.historical).length?JSON.stringify(row.historical):old||'{}';
  if(existing)db.prepare('UPDATE food_recipes SET name=?,yield_quantity=?,packaging_cost_minor=?,waste_percent=?,target_price_minor=?,product_id=?,instructions=?,updated_at=?,description=?,category=?,yield_unit=?,image_url=?,status=?,delivery_price_minor=?,direct_price_minor=?,suggested_price_minor=?,notes=?,preparation_instructions=?,cooking_instructions=?,special_notes=?,historical_metadata=?,active=? WHERE id=?').run(row.name,row.yieldQuantity,row.packaging,row.waste,row.target,existing.product_id||null,row.instructions,now,row.description,row.category,row.yieldUnit,row.imageUrl,row.status,row.delivery,row.direct,row.suggested,row.notes,row.preparationInstructions,row.cookingInstructions,row.specialNotes,historical,row.active,id);
  else db.prepare('INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,target_price_minor,product_id,instructions,updated_at,description,category,yield_unit,image_url,status,delivery_price_minor,direct_price_minor,suggested_price_minor,notes,preparation_instructions,cooking_instructions,special_notes,historical_metadata,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,row.name,row.yieldQuantity,row.packaging,row.waste,row.target,null,row.instructions,now,row.description,row.category,row.yieldUnit,row.imageUrl,row.status,row.delivery,row.direct,row.suggested,row.notes,row.preparationInstructions,row.cookingInstructions,row.specialNotes,historical,row.active);
+ const retainManualIds=new Map();
+ if(existing&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='food_manual_recipe_stock_links'").get()){
+   const previous=db.prepare('SELECT l.*,m.manual_line_id FROM manual_recipe_cost_lines l LEFT JOIN food_manual_recipe_stock_links m ON m.manual_line_id=l.id WHERE l.recipe_id=?').all(id);
+   const next=row.lines.filter(l=>l.manual);
+   for(const line of previous){
+     if(!line.manual_line_id)continue;
+     const key=manualFingerprint(line);
+     if(key&&previous.filter(l=>manualFingerprint(l)===key).length===1&&next.filter(l=>manualFingerprint(l)===key).length===1)retainManualIds.set(key,line.id);
+     else db.prepare('DELETE FROM food_manual_recipe_stock_links WHERE manual_line_id=?').run(line.id);
+   }
+ }
  db.prepare('DELETE FROM recipe_cost_lines WHERE recipe_id=?').run(id);db.prepare('DELETE FROM manual_recipe_cost_lines WHERE recipe_id=?').run(id);db.prepare('DELETE FROM food_recipe_components WHERE recipe_id=?').run(id);
  const add=db.prepare('INSERT INTO recipe_cost_lines(id,recipe_id,item_id,line_type,quantity,unit_used,waste_percent,manual_unit_cost_minor,notes,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?)'),addManual=db.prepare('INSERT INTO manual_recipe_cost_lines(id,recipe_id,line_type,name,brand,supplier,quantity,unit_used,waste_percent,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor,manual_line_cost_minor,costing_incomplete,notes,sort_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'),legacy=db.prepare('INSERT OR IGNORE INTO food_recipe_components(recipe_id,ingredient_id,quantity) VALUES(?,?,?)');
- for(const [position,l] of row.lines.entries()){if(l.manual){rememberIngredient(db,user,l);addManual.run(randomUUID(),id,l.lineType,l.manualName,l.brand,l.supplier,l.quantity,l.unitUsed,l.wastePercent,l.packQuantity,l.packUnit,l.eachQuantity,l.eachUnit,l.packCostMinor,l.manualLineCostMinor,l.costingIncomplete?1:0,l.notes,position+1);continue}add.run(randomUUID(),id,l.itemId,l.lineType,l.quantity,l.unitUsed,l.wastePercent,l.manualUnitCostMinor,l.notes,position+1);if(l.lineType==='ingredient'){const item=db.prepare('SELECT pack_unit,each_unit,each_quantity FROM food_ingredients WHERE id=?').get(l.itemId);legacy.run(id,l.itemId,l.quantity*(item.pack_unit==='each'&&item.each_unit!=='each'&&l.unitUsed==='each'?item.each_quantity*units[item.each_unit][1]:units[l.unitUsed][1]))}}
+ for(const [position,l] of row.lines.entries()){if(l.manual){rememberIngredient(db,user,l);addManual.run(retainManualIds.get(manualFingerprint(l))||randomUUID(),id,l.lineType,l.manualName,l.brand,l.supplier,l.quantity,l.unitUsed,l.wastePercent,l.packQuantity,l.packUnit,l.eachQuantity,l.eachUnit,l.packCostMinor,l.manualLineCostMinor,l.costingIncomplete?1:0,l.notes,position+1);continue}add.run(randomUUID(),id,l.itemId,l.lineType,l.quantity,l.unitUsed,l.wastePercent,l.manualUnitCostMinor,l.notes,position+1);if(l.lineType==='ingredient'){const item=db.prepare('SELECT pack_unit,each_unit,each_quantity FROM food_ingredients WHERE id=?').get(l.itemId);legacy.run(id,l.itemId,l.quantity*(item.pack_unit==='each'&&item.each_unit!=='each'&&l.unitUsed==='each'?item.each_quantity*units[item.each_unit][1]:units[l.unitUsed][1]))}}
  db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,'recipe',id,existing?'updated':'created',now);
  return costRecipe(db,db.prepare('SELECT * FROM food_recipes WHERE id=?').get(id));
 }

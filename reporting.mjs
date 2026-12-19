@@ -162,11 +162,11 @@ export function handleReporting(url, method, res, db, user) {
       for(const c of components){
         if(c.line_type==='packaging')continue;
         const name=String(c.name||'').trim();if(!name)continue;
-        const unit=reportBaseUnit(c.stock_unit||c.unit),ingredientKey=[c.ingredient_id||'',name,unit].join('|');
+        const unit=reportBaseUnit(c.stock_unit||c.unit),ingredientKey=JSON.stringify(c.ingredient_id?['id',c.ingredient_id,unit]:['name',name,unit]);
         if(c.stock_base_per_item===null||c.stock_base_per_item===undefined)continue;
         const used=Number(c.stock_base_per_item)*netQty;
         const entry=ingredientMap.get(ingredientKey)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,items_count:0};
-        entry.quantity_used+=used;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
+        if(c.source_name)entry.name=name;entry.quantity_used+=used;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
       }
     }
     for(const item of itemRows){const c=costByItem.get([item.product_id||'',item.name,item.category].join('|'))||{known_cogs_minor:0,cogs_complete:false};item.known_cogs_minor=c.known_cogs_minor;item.cogs_complete=c.cogs_complete;item.cogs_minor=c.cogs_complete?c.known_cogs_minor:null;}
