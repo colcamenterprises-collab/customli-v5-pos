@@ -95,4 +95,29 @@ if(process.env.OVERVIEW_FIXTURE) {
  writeFileSync(process.env.OVERVIEW_FIXTURE,JSON.stringify(read(range.replace('03%3A00','03%3A01'))));
 }
 console.log('PASS overnight hourly net, Grab refunds, separate partner, daily fallback, and aggregate-only permissions');
+
+assert.deepEqual(JSON.parse(call('Owner','modifiers').body).data,{available:false,choices:[]});
+db.exec("CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,group_id TEXT,group_name TEXT,option_name TEXT,price_minor INT,quantity INT)");
+const addMod=db.prepare('INSERT INTO order_item_modifiers VALUES(?,?,?,?,?,?,?)');
+addMod.run(i1,'bacon','extras','Extras','Bacon',6000,2);
+addMod.run(i1,'no-bun','removals','Removals','No Bun',0,1);
+addMod.run(i2,'coke','drink','Set drink','Coke',0,1);
+const queryMods='shiftId='+shift;
+const choices=JSON.parse(call('Manager','modifiers','',queryMods,new Set(['reporting.items'])).body).data.choices;
+assert.deepEqual(choices.map(c=>[c.option_name,c.kind,c.gross_quantity,c.refunded_quantity,c.net_quantity,c.listed_value_minor]),[['Bacon','Option',4,2,2,12000],['No Bun','Removal',2,1,1,0],['Coke','Option',1,0,1,0]]);
+assert.equal(call('Manager','modifiers','',queryMods,new Set(['reporting.sales'])).status,403);
+assert.equal(call('Manager','modifiers','/export',queryMods,new Set(['reporting.items'])).status,403);
+assert.match(call('Owner','modifiers','/export',queryMods).body,/No Bun/);
+assert.deepEqual(JSON.parse(call('Owner','modifiers','','shiftId=not-this-shift').body).data.choices,[]);
+assert.equal(JSON.parse(call('Owner','overview','',queryMods).body).data.net_sales,9500);
+console.log('PASS modifier snapshots, paid/zero/removals, partial returns, permission, exact shift and unchanged net sales');
+
+// Exact selection of a later overnight shift must never include the earlier shift.
+addMod.run('grab-item','no-cheese','removals','Removals','No Cheese',0,1);
+const laterQuery='shiftId='+overnight;
+const laterChoices=JSON.parse(call('Owner','modifiers','',laterQuery).body).data.choices;
+assert.deepEqual(laterChoices.map(c=>[c.option_name,c.kind,c.gross_quantity,c.refunded_quantity,c.net_quantity,c.listed_value_minor]),[['No Cheese','Removal',1,1,0,0]]);
+assert.ok(!call('Owner','modifiers','/export',queryMods).body.includes('No Cheese'));
+assert.match(call('Manager','modifiers','/export',laterQuery,new Set(['reporting.items','reporting.export'])).body,/No Cheese/);
+
 db.close();
