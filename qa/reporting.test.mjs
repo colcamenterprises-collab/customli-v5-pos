@@ -113,11 +113,12 @@ assert.equal(JSON.parse(call('Owner','overview','',queryMods).body).data.net_sal
 console.log('PASS modifier snapshots, paid/zero/removals, partial returns, permission, exact shift and unchanged net sales');
 
 // Exact selection of a later overnight shift must never include the earlier shift.
-addMod.run('grab-item','no-cheese','removals','Removals','No Cheese',0,1);
+addMod.run('grab-item','no-cheese','removals','No Choices','X No Cheese',0,1);
+addMod.run('grab-item','coke-zero','drink','Set drink','Coke No Sugar',0,1);
 const laterQuery='shiftId='+overnight;
 const laterChoices=JSON.parse(call('Owner','modifiers','',laterQuery).body).data.choices;
-assert.deepEqual(laterChoices.map(c=>[c.option_name,c.kind,c.gross_quantity,c.refunded_quantity,c.net_quantity,c.listed_value_minor]),[['No Cheese','Removal',1,1,0,0]]);
-assert.ok(!call('Owner','modifiers','/export',queryMods).body.includes('No Cheese'));
-assert.match(call('Manager','modifiers','/export',laterQuery,new Set(['reporting.items','reporting.export'])).body,/No Cheese/);
+assert.deepEqual(laterChoices.map(c=>[c.option_name,c.kind,c.gross_quantity,c.refunded_quantity,c.net_quantity,c.listed_value_minor]),[['X No Cheese','Removal',1,1,0,0],['Coke No Sugar','Option',1,1,0,0]]);
+assert.ok(!call('Owner','modifiers','/export',queryMods).body.includes('X No Cheese'));
+assert.match(call('Manager','modifiers','/export',laterQuery,new Set(['reporting.items','reporting.export'])).body,/X No Cheese/);
 
 db.close();
