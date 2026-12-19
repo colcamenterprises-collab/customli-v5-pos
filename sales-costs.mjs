@@ -45,7 +45,7 @@ export function snapshotSaleCost(db,lineId,productId,qty){
  const hasLines=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_cost_lines'").get();
  const recipe=hasLines?db.prepare('SELECT r.* FROM food_recipes r LEFT JOIN recipe_menu_links l ON l.recipe_id=r.id WHERE r.product_id=? OR l.product_id=? LIMIT 1').get(productId,productId):db.prepare('SELECT * FROM food_recipes WHERE product_id=?').get(productId);
  const mods=db.prepare('SELECT option_id,option_name,quantity FROM order_item_modifiers WHERE order_item_id=? ORDER BY rowid').all(lineId);
- let complete=true,reason='',components=[],unitCost=null;
+ let complete=true,reason='',components=[],unitCost=null,parentBatchCost=null;
  if(!recipe){complete=false;reason='No linked recipe';}
  else{
   const current=hasLines?costRecipe(db,recipe):null;
@@ -53,12 +53,12 @@ export function snapshotSaleCost(db,lineId,productId,qty){
   if(hasLines&&current?.lines.length){
    components=recipeComponents(db,recipe,current.lines);
    if(current.cost_per_serve_minor===null){complete=false;reason='Recipe has incomplete costing lines';}
-   else unitCost=current.cost_per_serve_minor;
+   else {unitCost=current.cost_per_serve_minor;parentBatchCost=current.lines.reduce((n,r)=>n+r.cost_minor,recipe.packaging_cost_minor);}
   }else if(!ingredients.length){complete=false;reason='Recipe has no ingredient quantities';}
   else if(!hasLines||!current?.lines.length){
    components=ingredients.map(r=>({ingredient_id:r.id,name:r.name,quantity:r.quantity,unit:r.base_unit,stock_unit:baseUnit(r.base_unit),line_type:'ingredient',cost_minor:costOf(r,r.quantity),per_serve_cost_minor:costOf(r,r.quantity)/recipe.yield_quantity*(1+recipe.waste_percent/100),stock_base_per_item:r.quantity/recipe.yield_quantity*(1+recipe.waste_percent/100)}));
-   let batch=components.reduce((n,r)=>n+r.cost_minor,0)+recipe.packaging_cost_minor;
-   unitCost=Math.round(Math.round(batch*(1+recipe.waste_percent/100))/recipe.yield_quantity);
+   parentBatchCost=components.reduce((n,r)=>n+r.cost_minor,0)+recipe.packaging_cost_minor;
+   unitCost=Math.round(Math.round(parentBatchCost*(1+recipe.waste_percent/100))/recipe.yield_quantity);
   }
  }
  const baseAvailable=new Map(),baseValue=new Map();
@@ -66,11 +66,13 @@ export function snapshotSaleCost(db,lineId,productId,qty){
  const flag=message=>{complete=false;if(!reason)reason=message;};
  for(const c of components)if(c.line_type==='ingredient'&&c.ingredient_id&&Number.isFinite(c.stock_base_per_item)){
    const key=ingredientKey(c.ingredient_id,c.stock_unit);baseAvailable.set(key,(baseAvailable.get(key)||0)+c.stock_base_per_item);
-   const value=Number.isFinite(c.per_serve_cost_minor)?c.per_serve_cost_minor:NaN;
+   const value=Number.isFinite(c.cost_minor)?c.cost_minor:NaN;
    baseValue.set(key,(baseValue.get(key)??0)+value);
  }
  const completeParentIngredients=!!recipe&&components.length>0&&components.filter(c=>c.line_type==='ingredient').every(c=>c.ingredient_id&&Number.isFinite(c.stock_base_per_item));
  const parentAvailable=new Map(baseAvailable);
+ let roundedParentCost=unitCost;
+ const roundParent=batch=>Math.round(Math.round(batch*(1+recipe.waste_percent/100))/recipe.yield_quantity);
  const removalsSeen=new Set(),recipeLinksEnabled=tableExists(db,'food_modifier_recipe_links'),removalLinksEnabled=tableExists(db,'food_modifier_removal_ingredients');
  for(const m of mods){
    const option={modifier:m.option_name,option_id:m.option_id,option_quantity:m.quantity};
@@ -91,7 +93,14 @@ export function snapshotSaleCost(db,lineId,productId,qty){
      removalsSeen.add(key);
      const delta=-(baseAvailable.get(key)||0);baseAvailable.set(key,0);
      const deductedValue=baseValue.get(key)*(-delta)/parentAvailable.get(key);
-     const cost=Number.isFinite(deductedValue)?-Math.round(deductedValue):null;
+     let cost=null;
+     if(Number.isFinite(deductedValue)&&parentBatchCost!==null){
+       // Difference of rounded remaining parent totals, not independent rounding of each removal.
+       parentBatchCost-=deductedValue;
+       const remaining=roundParent(parentBatchCost);
+       cost=remaining-roundedParentCost;
+       roundedParentCost=remaining;
+     }
      if(cost===null)flag('Removal cost unavailable: '+ing.name);else if(unitCost!==null)unitCost+=cost;
      components.push({...component,quantity:delta,stock_base_per_item:delta,cost_minor:cost,...(!completeParentIngredients?{issue:'Only verified parent quantity deducted; parent stock coverage is incomplete'}:{})});
    }

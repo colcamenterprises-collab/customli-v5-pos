@@ -255,3 +255,19 @@ test('exact option recipe, manual canonical parent removal and explicit re-add c
  snapshotSaleCost(d,'legacy','burger',1);
  assert.equal(d.prepare("SELECT complete FROM order_item_cost_snapshots WHERE order_item_id='legacy'").get().complete,1);
 });
+
+test('multiple verified removals reconcile to the rounded batch parent and preserve other components',()=>{
+ const d=db();
+ d.exec("INSERT INTO products VALUES('burger','Burger',1,10000);CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO order_items VALUES('both'),('one');INSERT INTO modifier_options VALUES('no-a'),('no-b');INSERT INTO order_item_modifiers VALUES('both','no-a','No A',1),('both','no-b','No B',1),('one','no-a','No A',1);INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('a','A','g',1,'g',101,'2026-12-18'),('b','B','g',1,'g',101,'2026-12-18')");
+ migrateSaleCosts(d);
+ const saved=call(d,'','POST',{name:'Burger',yieldQuantity:2,lines:[{itemId:'a',lineType:'ingredient',quantity:1,unitUsed:'g'},{itemId:'b',lineType:'ingredient',quantity:1,unitUsed:'g'}]});
+ assert.equal(saved.status,201);
+ d.prepare("INSERT INTO recipe_menu_links VALUES(?,'burger')").run(saved.data.recipe.id);
+ d.exec("INSERT INTO food_modifier_removal_ingredients VALUES('no-a','a'),('no-b','b')");
+ snapshotSaleCost(d,'both','burger',1);snapshotSaleCost(d,'one','burger',1);
+ const read=id=>d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id=?").get(id);
+ assert.equal(read('both').complete,1);assert.equal(read('both').total_cost_minor,0);
+ assert.equal(consumptionFromSnapshots([read('both')],'a').quantity,0);
+ assert.equal(read('one').total_cost_minor,51);
+ assert.equal(consumptionFromSnapshots([read('one')],'b').quantity,0.5);
+});
