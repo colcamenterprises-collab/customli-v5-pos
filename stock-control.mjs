@@ -1,3 +1,4 @@
+import {exactShiftStockReview} from './shift-stock-review.mjs';
 import {migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {toBase,purchasePackBase,variance,suggestPurchase,consumptionFromSnapshots} from './stock-math.mjs';
@@ -242,6 +243,14 @@ export function handleStockControl(url,method,res,db,user,body){
   if(p[0]==='variance'){
    requirePermission(user,'operations.stock.variance');
    const reviewFor=(countId,itemId)=>db.prepare('SELECT status,reason,actor_id,updated_at FROM stock_variance_reviews WHERE tenant_id=? AND location_id=? AND count_id=? AND item_id=?').get(s.tenant,s.location,countId,itemId)||null;
+   if(method==='GET'&&!p[1]&&url.searchParams.get('review')==='exact'){
+    const id=url.searchParams.get('shiftId');
+    if(!id)fail(400,'Choose an exact shift.');
+    if(!process.env.PLATFORM_TENANT_ID||!process.env.PLATFORM_LOCATION_ID)fail(503,'Restaurant shift scope is unavailable.');
+    const payload=exactShiftStockReview(db,s,id,{allowLegacy:process.env.PLATFORM_TENANT_ID===s.tenant});
+    if(!payload)fail(404,'Shift not found.');
+    return respond(res,200,payload);
+   }
    if(method==='GET'&&!p[1]){
     const q=url.searchParams,conditions=["c.tenant_id=?","c.location_id=?","c.status='submitted'",countStillActive],params=[s.tenant,s.location];
     for(const [parameter,column] of [['shiftId','c.shift_id'],['itemId','e.item_id'],['categoryId','i.category_id'],['actorId','c.actor_id']]){const value=q.get(parameter);if(value){conditions.push(column+'=?');params.push(value)}}
