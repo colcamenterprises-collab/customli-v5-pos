@@ -176,23 +176,41 @@ export function handleReporting(url, method, res, db, user) {
     const costColumns=hasCostSnapshots?'c.per_item_cost_minor,c.complete,c.components_json':"NULL AS per_item_cost_minor,0 AS complete,'[]' AS components_json";
     const costJoin=hasCostSnapshots?'LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=oi.id':'';
     const saleLines=rows(db,`SELECT oi.id,oi.product_id,oi.name,COALESCE(oi.category,'Category unavailable') AS category,oi.quantity,COALESCE((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id),0) AS refunded_quantity,${costColumns} FROM order_items oi JOIN orders o ON o.id=oi.order_id ${costJoin} WHERE ${completed}`,args);
-    const costByItem=new Map(),ingredientMap=new Map();let uncostedLines=0;
+    const costByItem=new Map(),ingredientMap=new Map();
+    let uncostedLines=0,stockIncompleteLines=0,refundedUnits=0;
     for(const line of saleLines){
       const key=[line.product_id||'',line.name,line.category].join('|'),item=costByItem.get(key)||{known_cogs_minor:0,cogs_complete:true};
       const netQty=Math.max(0,Number(line.quantity||0)-Number(line.refunded_quantity||0));
       if(!line.complete||line.per_item_cost_minor===null){item.cogs_complete=false;uncostedLines++;}
       else item.known_cogs_minor+=Number(line.per_item_cost_minor)*netQty;
       costByItem.set(key,item);
-      let components=[];try{components=JSON.parse(line.components_json||'[]');if(!Array.isArray(components))components=[];}catch{}
+      // A financial refund does not put cooked food back in stock. Report the
+      // recipe-based quantity for the original sale; measured returns are stock movements.
+      const soldQty=Number(line.quantity||0);
+      refundedUnits+=soldQty-netQty;
+      let components=[];
+      try{components=JSON.parse(line.components_json||'[]');if(!Array.isArray(components))components=[];}catch{}
+      const perLine=new Map();let physicalLines=0,uncertain=!line.complete;
       for(const c of components){
+        if(!c||typeof c!=='object'){uncertain=true;continue;}
         if(c.line_type==='packaging')continue;
-        const name=String(c.name||'').trim();if(!name)continue;
-        const unit=reportBaseUnit(c.stock_unit||c.unit),ingredientKey=JSON.stringify(c.ingredient_id?['id',c.ingredient_id,unit]:['name',name,unit]);
-        if(c.stock_base_per_item===null||c.stock_base_per_item===undefined)continue;
-        const used=Number(c.stock_base_per_item)*netQty;
-        const entry=ingredientMap.get(ingredientKey)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,items_count:0};
-        if(c.source_name)entry.name=name;entry.quantity_used+=used;entry.items_count+=netQty;ingredientMap.set(ingredientKey,entry);
+        physicalLines++;
+        const name=String(c.name||'').trim(),amount=c.stock_base_per_item;
+        const unit=reportBaseUnit(c.stock_unit||c.unit);
+        if(!c.ingredient_id||!['g','ml','each'].includes(c.stock_unit)||!name||!Number.isFinite(amount)||amount<0&&c.line_type!=='modifier')uncertain=true;
+        if(!name||!Number.isFinite(amount)||amount<0&&c.line_type!=='modifier')continue;
+        const key=JSON.stringify(c.ingredient_id?['id',c.ingredient_id,unit]:['name',name,unit]);
+        const entry=perLine.get(key)||{ingredient_id:c.ingredient_id||null,name,unit,quantity_used:0,items_count:0};
+        if(c.source_name)entry.name=name;
+        entry.quantity_used+=amount;
+        perLine.set(key,entry);
       }
+      for(const [key,component] of perLine){
+        if(component.quantity_used < -1e-6){uncertain=true;continue;}
+        const entry=ingredientMap.get(key)||{...component,quantity_used:0};
+        entry.name=component.name;entry.quantity_used+=Math.max(0,component.quantity_used)*soldQty;entry.items_count+=soldQty;ingredientMap.set(key,entry);
+      }
+      if(!physicalLines||uncertain)stockIncompleteLines++;
     }
     for(const item of itemRows){const c=costByItem.get([item.product_id||'',item.name,item.category].join('|'))||{known_cogs_minor:0,cogs_complete:false};item.known_cogs_minor=c.known_cogs_minor;item.cogs_complete=c.cogs_complete;item.cogs_minor=c.cogs_complete?c.known_cogs_minor:null;}
     const ingredientRows=[...ingredientMap.values()].sort((a,b)=>a.name.localeCompare(b.name));
@@ -225,7 +243,9 @@ export function handleReporting(url, method, res, db, user) {
     else if(type==='refunds') data=refunds.map(({sale_channel_id,...r})=>r);
     else if(type==='payments') data={methods:paymentTotals,corrections:rows(db,`SELECT pc.*,o.receipt_number FROM payment_corrections pc JOIN orders o ON o.id=pc.order_id WHERE ${filter.shiftId?'o.shift_id=?':filter.shiftBasis?'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)':'pc.created_at>=? AND pc.created_at<?'} ORDER BY pc.created_at DESC`,args)};
     else data=shiftRows;
-    headers(res,200,{filter,data});
+    if(type==='ingredients'){
+      headers(res,200,{filter,data,usage_coverage:{sale_lines:saleLines.length,incomplete_lines:stockIncompleteLines,refunded_units_included:refundedUnits,basis:'sale_time_recipe_estimate'}});
+    }else headers(res,200,{filter,data});
     return true;
   } catch(e) { headers(res,e.status||500,{message:e.status?e.message:'Reports could not be loaded. Refresh and try again.'}); return true; }
 }

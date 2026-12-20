@@ -121,4 +121,19 @@ assert.deepEqual(laterChoices.map(c=>[c.option_name,c.kind,c.gross_quantity,c.re
 assert.ok(!call('Owner','modifiers','/export',queryMods).body.includes('X No Cheese'));
 assert.match(call('Manager','modifiers','/export',laterQuery,new Set(['reporting.items','reporting.export'])).body,/X No Cheese/);
 
+
+// Stock usage is distinct from net sales, COGS and a physical return.
+db.exec("CREATE TABLE order_item_cost_snapshots(order_item_id TEXT PRIMARY KEY, per_item_cost_minor INTEGER, complete INTEGER, components_json TEXT)");
+const snap=db.prepare('INSERT INTO order_item_cost_snapshots VALUES(?,?,?,?)');
+const part=(ingredient_id,name,quantity,line_type='ingredient',stock_unit='each')=>({ingredient_id,name,stock_unit,line_type,stock_base_per_item:quantity});
+snap.run(i1,1500,1,JSON.stringify([part('bun','Rolls',1),part('cheese','Cheese',1),part('cheese','Cheese',-1,'modifier'),part('bacon','Bacon',10,'modifier','g')]));
+snap.run(i2,700,1,JSON.stringify([part(null,'Unlinked lettuce',20,'ingredient','g')]));
+const usage=JSON.parse(call('Owner','ingredients','','shiftId='+shift).body);
+assert.deepEqual(usage.usage_coverage,{sale_lines:2,incomplete_lines:1,refunded_units_included:1,basis:'sale_time_recipe_estimate'});
+assert.deepEqual(usage.data.map(x=>[x.name,x.quantity_used,x.items_count]),[['Bacon',20,2],['Cheese',0,2],['Rolls',2,2],['Unlinked lettuce',20,1]]);
+const finance=JSON.parse(call('Owner','items','','shiftId='+shift).body).data.find(x=>x.product_id==='p1');
+assert.deepEqual([finance.net_quantity,finance.known_cogs_minor],[1,1500],'financial refunds retain original reporting behaviour');
+assert.match(call('Owner','ingredients','/export','shiftId='+shift).body,/"Rolls","2","each","2"/);
+assert.equal(JSON.parse(call('Owner','ingredients','','shiftId='+overnight).body).usage_coverage.incomplete_lines,1,'separate shift cost coverage');
+console.log('PASS sold recipe usage retains refunded units, applies modifiers and reports stock-link coverage separately');
 db.close();
