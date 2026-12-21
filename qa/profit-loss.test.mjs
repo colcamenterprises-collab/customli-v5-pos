@@ -8,6 +8,7 @@ test('P&L is scope-safe, uses whole exact shift, and never calls pending fees ze
  db.exec(`
  CREATE TABLE shifts(id TEXT,opened_at TEXT,closed_at TEXT,tenant_id TEXT);
  CREATE TABLE orders(id TEXT,shift_id TEXT,created_at TEXT,status TEXT,subtotal INT,discount_total INT,tax INT,payment_method TEXT,channel_id TEXT,tenant_id TEXT,partner_reference TEXT);
+ CREATE TABLE shift_signoffs(shift_id TEXT PRIMARY KEY,labor_cost_minor INT,tenant_id TEXT);
  CREATE TABLE refunds(order_id TEXT,amount INT,payment_method TEXT,created_at TEXT,tenant_id TEXT);
  CREATE TABLE sales_channels(id TEXT,name TEXT,kind TEXT,tenant_id TEXT);
  CREATE TABLE order_items(id TEXT,order_id TEXT,quantity INT,tenant_id TEXT);
@@ -27,6 +28,9 @@ test('P&L is scope-safe, uses whole exact shift, and never calls pending fees ze
  `);
  const opts={db,user:{role:'Owner',tenantId:'tenant'},tenantId:'tenant',locationId:'shop'};
  const exact=buildProfitLoss({...opts,filter:{shiftId:'s'}});
+ assert.equal(exact.labor.signed_off_cost_minor,null);
+ assert.equal(exact.labor.missing_shifts,1);
+ assert(exact.issues.some(i=>i.code==='labor_wage_evidence_missing'));
  assert.equal(exact.sales.net_minor,28500);
  assert.equal(exact.sales.tenders.find(t=>t.name==='Cash').net_minor,8500);
  assert.equal(exact.costs.cogs_minor,6000);
@@ -55,6 +59,22 @@ test('P&L is scope-safe, uses whole exact shift, and never calls pending fees ze
  assert.equal(match.sales.channels.find(c=>c.id==='grab').statement_net_minor,16790);
  assert.equal(match.result.known_profit_minor,18890);
  assert.equal(match.cash.recorded_drawer_outflows_minor,1600);
+ db.exec("INSERT INTO shift_signoffs VALUES('s',5000,'tenant'); INSERT INTO shift_cash_movements VALUES('wages','s',800,'Wages','Shop','out','2026-12-20T19:00:00Z',NULL); INSERT INTO shift_expense_reviews VALUES('wages','Staff & Payroll','business');");
+ const labor=buildProfitLoss({...opts,filter:{shiftId:'s'},settlementReader});
+ assert.deepEqual(labor.labor,{signed_off_cost_minor:5000,signed_off_shifts:1,missing_shifts:0,booked_payroll_minor:800});
+ assert.equal(labor.result.known_profit_minor,18090,'signed-off amount not deducted again');
+ assert.equal(labor.result.profit_minor,null);
+ assert(labor.issues.some(i=>i.code==='labor_wages_unverified'));
+ const payoutFixture={type:'payout',tenantId:'tenant',locationId:'shop',currency:'THB',id:'payout',postedDate:'2026-12-25',amountMinor:16790};
+ const payout=buildProfitLoss({...opts,filter:{from:'2026-12-24T17:00:00Z',to:'2026-12-25T17:00:00Z',shiftBasis:true},settlementReader:args=>{
+   assert.equal(args.postingFrom,'2026-12-25');assert.equal(args.postingTo,'2026-12-25');
+   return {status:'ready',financeRows:[finance,payoutFixture]};
+ }});
+ assert.equal(payout.settlement.payout_count,1);
+ assert.equal(payout.settlement.payout_minor,16790);
+ assert.equal(payout.sales.net_minor,0,'payout is not sales');
+ assert.equal(payout.result.known_profit_minor,0,'payout is not P&L income');
+
  db.exec("INSERT INTO shifts VALUES('next','2026-12-20T22:00:00Z','2026-12-21T00:00:00Z',NULL); INSERT INTO orders VALUES('repeat','next','2026-12-20T22:02:00Z','paid',20000,0,0,'Partner','grab',NULL,'GF-QA');");
  assert.equal(buildProfitLoss({...opts,filter:{shiftId:'s'},settlementReader}).costs.marketplace_fee_minor,null,'same calendar date ambiguity outside selected shift blocks fees');
 

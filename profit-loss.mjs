@@ -11,7 +11,7 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  // The POS gateway binds this database to one configured tenant and location.
  // Its legacy checkout has no tenant column writes. Only include untagged rows
  // when there is no evidence this database mixes tenants.
- const scopedTables=['shifts','orders','order_items','refunds','shift_cash_movements','business_expenses','sales_channels','order_item_cost_snapshots'];
+ const scopedTables=['shifts','orders','order_items','refunds','shift_cash_movements','business_expenses','sales_channels','order_item_cost_snapshots','shift_signoffs'];
  const columns=new Map(scopedTables.map(t=>[t,new Set(db.prepare('PRAGMA table_info('+t+')').all().map(c=>c.name))]));
  const mixed=scopedTables.some(t=>columns.get(t).has('tenant_id')&&db.prepare('SELECT 1 FROM '+t+' WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(tenantId));
  const hasSettings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_settings'").get();
@@ -56,7 +56,7 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  const isGrab=t=>t.kind==='partner'&&/\bgrab(?:[\s-]*food)?\b/i.test(t.name);
  const grabChannels=[...channels.values()].filter(isGrab);
  let market=null, settlementRead=null, unmatchedOrders=0, posting={payout_count:0,payout_minor:null,adjustment_count:0,adjustment_minor:null};
- if(grabChannels.length&&settlementReader&&allowLegacy){
+ if((grabChannels.length||!exact)&&settlementReader&&allowLegacy&&(exact||filter.from<filter.to)){
    const today=new Date().toISOString();
    const reportStart=filter.from||shifts[0]?.opened_at;
    const reportEnd=filter.to?new Date(Date.parse(filter.to)-1).toISOString():(shifts[0]?.closed_at||today);
@@ -152,10 +152,20 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
    const g=bucket(groups,JSON.stringify([source,category,treatment]),{source,category,treatment,amount_minor:0,count:0});
    g.amount_minor+=row.amount_minor;g.count++;
  }
+ // Signed-off labour is evidence, not automatically additional wages:
+ // it may already have been booked in either expense source.
+ const laborShifts=new Set([...shifts.map(s=>s.id),...orders.map(o=>o.shift_id)]);
+ const signoffs=columns.get('shift_signoffs').size&&laborShifts.size?db.prepare(
+   'SELECT l.shift_id,l.labor_cost_minor FROM shift_signoffs l JOIN shifts s ON s.id=l.shift_id WHERE '+scope('shifts','s')+' AND '+scope('shift_signoffs','l')
+ ).all().filter(r=>laborShifts.has(r.shift_id)&&Number.isSafeInteger(r.labor_cost_minor)&&r.labor_cost_minor>=0):[];
+ const labor={signed_off_cost_minor:signoffs.length?sum(signoffs,'labor_cost_minor'):null,signed_off_shifts:signoffs.length,
+   missing_shifts:laborShifts.size-signoffs.length,booked_payroll_minor:sum([...groups.values()].filter(g=>g.treatment==='operating'&&clean(g.category)==='staff & payroll'),'amount_minor')};
+ issue('labor_wages_unverified',signoffs.filter(l=>l.labor_cost_minor>0).length);
+ issue('labor_wage_evidence_missing',labor.missing_shifts);
  const known=top.net_minor-knownCogs-knownMarketFees-shiftExpense-businessExpense;
  const pending=[...channels.values()].some(c=>c.fee_status==='pending');
  return {currency:'THB',scope:{shift_id:filter.shiftId||null,from:filter.from||shifts[0]?.opened_at||null,to:filter.to||shifts[0]?.closed_at||null,basis:shiftBasis?'shift':'transaction',business_expenses_allocated:!exact},
    settlement:{source_status:settlementRead?.status||'not_configured',unmatched_orders:unmatchedOrders,...posting},status:issues.size?'provisional':'complete',issues:[...issues].map(([code,count])=>({code,count})),sales:{...top,channels:[...channels.values()],tenders:[...tenders.values()]},
    costs:{cogs_minor:missingCogs?null:knownCogs,known_cogs_minor:knownCogs,marketplace_fee_minor:pending?null:knownMarketFees,known_marketplace_fee_minor:knownMarketFees,shift_expense_minor:shiftExpense,business_expense_minor:businessExpense,personal_minor:personal,excluded_minor:excluded},
-   result:{known_profit_minor:known,profit_minor:issues.size?null:known},cash:{recorded_cash_sales_net_minor:tenders.get('Cash')?.net_minor||0,recorded_drawer_outflows_minor:sum(movements,'amount_minor'),recorded_cash_less_outflows_minor:(tenders.get('Cash')?.net_minor||0)-sum(movements,'amount_minor')},expenses:[...groups.values()]};
+   result:{known_profit_minor:known,profit_minor:issues.size?null:known},labor,cash:{recorded_cash_sales_net_minor:tenders.get('Cash')?.net_minor||0,recorded_drawer_outflows_minor:sum(movements,'amount_minor'),recorded_cash_less_outflows_minor:(tenders.get('Cash')?.net_minor||0)-sum(movements,'amount_minor')},expenses:[...groups.values()]};
 }
