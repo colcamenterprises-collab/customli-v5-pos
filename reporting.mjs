@@ -1,5 +1,8 @@
+import { createGrabSettlementReader } from "./grab-settlement-source.mjs";
 import { randomUUID } from 'node:crypto';
+import { buildProfitLoss } from './profit-loss.mjs';
 
+let settlementReader;
 const TZ_OFFSET = 7 * 60 * 60 * 1000; // Asia/Bangkok has no daylight-saving time.
 const isLocalDateTime=s=>/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(s||''))&&Number.isFinite(Date.parse(s+'+07:00'))&&new Date(Date.parse(s+'+07:00')+TZ_OFFSET).toISOString().slice(0,16)===s;
 const isDay = s => { if(!/^\d{4}-\d{2}-\d{2}$/.test(String(s||'')))return false;const [y,m,d]=s.split('-').map(Number);return new Date(Date.UTC(y,m-1,d)).toISOString().slice(0,10)===s; };
@@ -131,6 +134,16 @@ export function handleReporting(url, method, res, db, user) {
   const p = url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
   if (!p.startsWith('/reports')) return false;
   if (method !== 'GET') { headers(res,405,{message:'This report is read-only.'}); return true; }
+  if (p === '/reports/profit-loss') {
+    if (user.role !== 'Owner') { headers(res,403,{message:'Profit and loss is owner-only.'}); return true; }
+    try {
+      const filter=!url.searchParams.has('shiftId')&&url.searchParams.get('period')==='latest-shift'?{latest:true}:bounds(url.searchParams,db);
+      headers(res,200,buildProfitLoss({db,user,tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID,filter,settlementReader:settlementReader??=createGrabSettlementReader({dir:process.env.V5_DATA_DIR||'/var/lib/customli-v5',scope:{tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID,currency:'THB'}})}));
+    } catch (e) {
+      headers(res,e.status||500,{message:e.status?e.message:'Unable to calculate profit and loss.'});
+    }
+    return true;
+  }
   const type=url.searchParams.get('type')||'overview';
   if (!reports.has(type)) { headers(res,400,{message:'Choose a report type.'}); return true; }
   if (type==='shifts'&&!['Owner','Manager'].includes(user.role)) { headers(res,403,{message:'Shift reports require management access.'}); return true; }

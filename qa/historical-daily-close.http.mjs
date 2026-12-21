@@ -21,14 +21,17 @@ try{
  let ready=false;for(let i=0;i<100;i++){try{ready=(await fetch(base+'/readyz')).ok;if(ready)break;}catch{}await new Promise(r=>setTimeout(r,50));}
  assert(ready,'Isolated V5 server did not start: '+logs);
  assert.equal((await fetch(base+'/historical-daily-close')).status,401);
+ assert.equal((await fetch(base+'/reports/profit-loss')).status,401);
  const identity=await fetch(base+'/me',{headers});assert.equal(identity.status,200);assert.equal((await identity.json()).role,'Owner');
  assert.equal((await fetch(base+'/historical-daily-close',{headers})).status,404);
  writeFileSync(path.join(data,'historical-daily-close-v1.json'),JSON.stringify({schemaVersion:1,source:'Historical forms fixture',tenantId:fixture.tenantId,locationId:'qa-location',sales:[{id:'legacy-form',shiftDate:'2026-12-19',submittedAtISO:'2026-12-20T03:00:00',payload:{rollsEnd:0,meatEnd:null},deletedAt:null}],stock:[]}),{mode:0o600});
  const before=clean();
+ const pnl=await fetch(base+'/reports/profit-loss?period=month',{headers});assert.equal(pnl.status,200);assert.equal((await pnl.json()).sales.net_minor,0);
  let response=await fetch(base+'/historical-daily-close',{headers});assert.equal(response.status,200);assert.equal((await response.json()).forms[0].id,'legacy-form');
  response=await fetch(base+'/historical-daily-close/legacy-form',{headers});assert.equal(response.status,200);assert.deepEqual((await response.json()).form.sales.payload,{rollsEnd:0,meatEnd:null});
  fixture.setRole('Manager');fixture.setStaffAccess([{tenantId:fixture.tenantId,locations:['qa-location'],permissions:['applications.dashboard','operations.stock.history','operations.closing.financial']}]);
  assert.equal((await fetch(base+'/historical-daily-close',{headers})).status,403);
+ assert.equal((await fetch(base+'/reports/profit-loss?period=month',{headers})).status,403);
  fixture.setRole('Owner');
  assert.equal((await fetch(base+'/historical-daily-close/legacy-form',{method:'DELETE',headers})).status,405);
  assert.deepEqual(clean(),before);
