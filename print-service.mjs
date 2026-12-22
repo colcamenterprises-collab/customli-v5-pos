@@ -42,7 +42,7 @@ function savePrintTemplate(db,loc,user,input){
  if(!input?.config||typeof input.config!=='object'||Array.isArray(input.config))fail(400,'Choose a receipt design.');
  const isCustomer=input.config.purpose==='customer';
  if(isCustomer)customerOwner(db,user,loc);
- const config=validateTemplate(isCustomer?{...input.config,checkboxes:input.config.checkboxes??true,receiptLayoutVersion:2}:input.config);
+ const config=validateTemplate(isCustomer?{...input.config,checkboxes:input.config.checkboxes??true,receiptLayoutVersion:3}:input.config);
  if(isCustomer&&!config.name)fail(400,'Enter a receipt template name.');
  verifyTemplateAssets(db,loc,config);
  db.exec('BEGIN IMMEDIATE');

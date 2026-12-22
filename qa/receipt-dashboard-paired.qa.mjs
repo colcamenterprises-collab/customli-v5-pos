@@ -109,7 +109,7 @@ try{
  await check.check();
  await page.getByLabel('Business name',{exact:true}).fill('QA Restaurant / ร้านอาหาร');
  await page.getByLabel('Welcome message',{exact:true}).fill('Welcome to QA');await screenshot(page,576,'modern-preview-80.png');
- assert.equal(previewLog.at(-1).body.config.receiptLayoutVersion,2);
+ assert.equal(previewLog.at(-1).body.config.receiptLayoutVersion,3);
  await page.getByRole('button',{name:'Save changes'}).click();
  await page.getByRole('status').filter({hasText:'Version saved. Printing still uses '+name+' · v1.'}).waitFor();
  let actual=await fetchApi('/print/state');

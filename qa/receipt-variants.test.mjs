@@ -5,6 +5,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {migratePrint,location,templates,defaults,createDocuments,simplePacking,enqueuePrint} from '../print-model.mjs';
 import {printRoute} from '../print-service.mjs';
 import {renderDocument,encodeDocument} from '../print-render.mjs';
+import sharp from 'sharp';
 
 const fixtureOrder=()=>({id:'legacy-order',receipt_number:'QA-123',created_at:'2026-01-05T12:30:00.000Z',status:'paid',payment_method:'Cash',channel_id:'in-store',mode:'Takeaway',subtotal:31000,tax:0,total:31000,discount_total:500,refund_total:0,received:35000,change_due:4500,items:[{id:'burger',product_id:'p-1',name:'Double Burger / ดับเบิลเบอร์เกอร์',price:12500,quantity:2,modifiers:[{name:'Bacon',priceMinor:1500,quantity:1},{name:'No Tomato',priceMinor:0,quantity:1}],instructions:'Long Thai note / ไม่ใส่มะเขือเทศ ขอบคุณครับ'},{id:'fries',product_id:'p-2',name:'French fries',price:6000,quantity:1,modifiers:[]}]});
 const svgHash=s=>createHash('sha256').update(s).digest('hex');
@@ -39,7 +40,7 @@ test('named customer variants are scoped, immutable, separately selected, and ex
   db.prepare('INSERT INTO native_print_owner VALUES(?,?,?)').run(loc,'native-installation-01',new Date().toISOString());
   const queued=seq=>{const o={...order,id:'queue-'+seq};enqueuePrint(db,o);return db.prepare("SELECT snapshot FROM native_auto_jobs WHERE order_id=? AND purpose='customer'").get(o.id).snapshot;};
   const oldSnapshot=queued('before');assert.equal(JSON.parse(oldSnapshot).templateVersion,standard.version);
-  const updated=ok(await call('/print/templates',{id:standard.id,expectedVersion:standard.version,config:{...standard.config,name:'Standard',businessName:'QA Shop',checkboxes:true,signoff:true}}));assert.equal(updated.version,standard.version+1);assert.equal(updated.config.receiptLayoutVersion,2);
+  const updated=ok(await call('/print/templates',{id:standard.id,expectedVersion:standard.version,config:{...standard.config,name:'Standard',businessName:'QA Shop',checkboxes:true,signoff:true}}));assert.equal(updated.version,standard.version+1);assert.equal(updated.config.receiptLayoutVersion,3);
   assert.equal(ok(await call('/print/state')).activeReceipt.version,standard.version,'saving the active ID must not activate its new version');
   const promo=ok(await call('/print/templates',{config:{...updated.config,name:'Weekend Promo',header:'Special offer',footer:'See you again',stylePreset:'promotional'}}));
   assert.notEqual(promo.id,standard.id);assert.equal(promo.version,1);
@@ -65,13 +66,31 @@ test('named customer variants are scoped, immutable, separately selected, and ex
   assert.equal((await call('/print/native-test',{templateId:fakeId,templateVersion:1,paperWidth:58,purpose:'customer'},manager)).status,403);
   assert(!JSON.stringify(ok(await call('/print/state'))).includes(fakeId));
   for(const width of [58,80]){
-   const preview=ok(await call('/print/preview',{templateId:promo.id,templateVersion:1,paperWidth:width}));
+   const preview=ok(await call('/print/preview',{orderId:order.id,templateId:promo.id,templateVersion:1,paperWidth:width}));
    assert.equal(preview.templateId,promo.id);assert.equal(preview.templateVersion,1);assert.equal(preview.previews[0].width,width===58?384:576);assert(preview.previews[0].image.startsWith('data:image/png;base64,'));
    const raster=ok(await call('/print/native-receipt',{orderId:order.id,paperWidth:width,purpose:'customer',templateId:promo.id,templateVersion:1}));
    assert.equal(raster.templateId,promo.id);assert.equal(raster.templateVersion,1);assert.equal(raster.printed,false);
    const doc=createDocuments(order,{...promo.config,width},simplePacking(order),{batchId:'NATIVE-DEVICE',templateId:promo.id,templateVersion:1})[0];
    const expected=await encodeDocument(doc,{language:'escpos',transport:'bluetooth',width,height:0,dpi:203,media:'continuous'});
    assert.deepEqual(Buffer.from(raster.base64,'base64'),expected,'native output must derive exactly from selected saved config');
+   // Compare preview for the SAME order and version to the actual Bluetooth
+   // print bits, not a sample or a second unrelated order.
+   const encoded=Buffer.from(raster.base64,'base64');
+   const raw=await sharp(Buffer.from(preview.previews[0].image.split(',')[1],'base64')).flatten({background:'#fff'}).greyscale().threshold(160).raw().toBuffer({resolveWithObject:true});
+   const pw=raw.info.width,ph=raw.info.height;
+   assert.equal(raw.info.channels,1);
+   assert.equal(pw,width===58?384:576);
+   let off=8;
+   for(let top=0;top<ph;top+=24){
+    assert.deepEqual([...encoded.subarray(off,off+5)],[27,42,33,pw&255,pw>>8]);off+=5;
+    for(let x=0;x<pw;x++)for(let bit=0;bit<24;bit++){
+     const got=Boolean(encoded[off+x*3+(bit>>3)]&(128>>(bit%8)));
+     const want=top+bit<ph&&raw.data[(top+bit)*pw+x]<128;
+     assert.equal(got,want,'Preview and print raster differ at '+x+','+(top+bit));
+    }
+    off+=pw*3;assert.equal(encoded[off++],10);
+   }
+
   }
   const legacyTest=ok(await call('/print/native-test',{paperWidth:58,purpose:'customer'}));
   assert.equal(legacyTest.templateId,standard.id);assert.equal(legacyTest.templateVersion,standard.version);
@@ -132,6 +151,7 @@ test('compact customer layout preserves totals, renders one parent checkbox and 
   if(purpose!=='customer')continue;
   const modernDoc={...doc,template:{...t,receiptLayoutVersion:2}};
   const modern=await renderDocument(modernDoc);
+   assert.equal(svgHash(modern.svg),{58:'8f78fb8d97f65c68a230f71a0f8052000e6cd73cb55bf46015539c266edf9a02',80:'18dca6b6c0f2823a466f97f9e3a3b7d2afa4c4d277accc1c9c5c6b6ea59082d5'}[width],'saved v2 snapshot must retain exact vector rendering');
   assert.equal(modern.width,width===58?384:576);assert(modern.png.subarray(1,4).toString()==='PNG');
   assert(modern.height<legacy.height,'compact layout should reduce paper length on representative receipt');
   assert.equal((modern.svg.match(/stroke-width="1\.6"/g)||[]).length,2,'one checkable box per parent item');
@@ -149,5 +169,107 @@ test('compact customer layout preserves totals, renders one parent checkbox and 
   assert.deepEqual([...bytes.subarray(0,2)],[27,64]);assert(bytes.length>1000);
   const compactNoChecks=await renderDocument({...modernDoc,template:{...modernDoc.template,checkboxes:false,signoff:false,checker:false}});
   assert.equal((compactNoChecks.svg.match(/stroke-width="1\.6"/g)||[]).length,0);assert(!compactNoChecks.svg.includes('>Signature</text>'));
+ }
+});
+
+test('v3 customer thermal receipt uses visible section gaps, suppresses only redundant free modifier totals and preserves paid breakdown (58/80mm)',async()=>{
+ const paid=fixtureOrder();
+ const free={...paid,subtotal:30000,discount_total:0,total:30000,items:[{...paid.items[0],price:12000,modifiers:[{name:'No onion',priceMinor:0,quantity:1}],instructions:'Sauce on the side / ไม่ใส่หัวหอม'},{...paid.items[1]}]};
+ for(const width of [58,80]){
+  const t={...defaults('customer'),receiptLayoutVersion:3,width,businessName:'QA Restaurant / ร้านอาหาร',address:'123 QA Street / ภูเก็ต',footer:'Come again',checkboxes:true,signoff:true,checker:true};
+  const doc=createDocuments(free,t,simplePacking(free),{batchId:'QA'})[0],r=await renderDocument(doc);
+  assert.equal(r.width,width===58?384:576);
+  assert(r.png.subarray(1,4).toString()==='PNG');
+  assert(r.height<16000);
+  assert(!r.svg.includes('Item total'),'Free modifiers must not duplicate the parent amount');
+  assert.equal((r.svg.match(/>THB 240\.00<\/text>/g)||[]).length,1);
+  assert(r.svg.includes('No onion')&&r.svg.includes('Note:')&&r.svg.includes('ไม่ใส่'));
+  assert.equal((r.svg.match(/stroke-width="1\.6"/g)||[]).length,2,'parent template checkboxes retained');
+  assert.equal((r.svg.match(/<circle /g)||[]).length,1,'modifier is visibly nested');
+  const texts=[...r.svg.matchAll(/<text x="([^"]+)" y="([^"]+)"[^>]*>([^<]*)<\/text>/g)].map(m=>({x:Number(m[1]),y:Number(m[2]),label:m[3]}));
+  const sections=[...r.svg.matchAll(/<line x1="([^"]+)" x2="([^"]+)" y1="([^"]+)" y2="([^"]+)"[^>]*>/g)].map(m=>({x1:Number(m[1]),x2:Number(m[2]),y:Number(m[3])})).filter(m=>m.x1===(width===58?14:18));
+  assert.equal(sections.length,5,'header, subtotal, total before/after, footer separators');
+  const lastBefore=y=>Math.max(...texts.filter(t=>t.y<y).map(t=>t.y));
+  const firstAfter=y=>Math.min(...texts.filter(t=>t.y>y).map(t=>t.y));
+  const fries=texts.find(t=>t.label==='THB 60.00');
+  assert(fries,'fries amount must be visible');
+  const signature=texts.find(t=>t.label==='Signature');
+  assert(signature);
+  // Inspect actual printer raster as it will be thresholded at the printer.
+  // Count longest continuous completely blank run, not only SVG baseline deltas.
+  const {data,info}=await sharp(r.png).flatten({background:'#fff'}).greyscale().raw().toBuffer({resolveWithObject:true});
+  assert.equal(info.width,r.width);assert.equal(info.height,r.height);assert.equal(info.channels,1);
+  const ink=Array.from({length:info.height},(_,y)=>data.subarray(y*info.width,(y+1)*info.width).some(v=>v<160));
+  function blankRows(from,to){
+   let run=0,max=0;
+   for(let y=Math.max(0,Math.floor(from));y<=Math.min(info.height-1,Math.ceil(to));y++){if(!ink[y])max=Math.max(max,++run);else run=0;}
+   return max;
+  }
+  const first=sections[0].y,sub=sections[1].y,footer=sections.at(-1).y;
+  const gaps={
+   addressToRule:blankRows(lastBefore(first)-1,first),
+   ruleToOrder:blankRows(first,firstAfter(first)-1),
+   itemToItem:blankRows(lastBefore(fries.y)-1,fries.y-1),
+   friesToSubtotalRule:blankRows(lastBefore(sub)-1,sub),
+   subtotalRuleToText:blankRows(sub,firstAfter(sub)-1),
+   signatureToFooterRule:blankRows(signature.y+2,footer),
+   footerRuleToPromo:blankRows(footer,firstAfter(footer)-1)
+  };
+  for(const [name,rows] of Object.entries(gaps))assert(rows>=8,width+'mm '+name+' has only '+rows+' blank raster rows');
+  for(let y=0;y<info.height;y++)for(const x of [0,1,info.width-2,info.width-1])assert(data[y*info.width+x]>=160,'receipt ink clips canvas edge');
+  console.log('v3 thermal gap rows',width,gaps);
+  const paidDoc=createDocuments(paid,t,simplePacking(paid),{batchId:'QA'})[0],paidRaster=await renderDocument(paidDoc);
+  for(const value of ['THB 220.00','THB 30.00','THB 250.00','THB 60.00','THB 310.00','THB 5.00','THB 305.00'])assert(paidRaster.svg.includes(value),'Paid breakdown amount missing '+value);
+  assert.equal((paidRaster.svg.match(/>Item total<\/text>/g)||[]).length,1,'Paid modifier group retains gross item total');
+  const noCheck=await renderDocument({...doc,template:{...t,checkboxes:false,signoff:false,checker:false,showModifiers:false,showPayment:false,showCashDetails:false}});
+  assert.equal((noCheck.svg.match(/stroke-width="1\.6"/g)||[]).length,0);
+  assert(!noCheck.svg.includes('>Signature</text>')&&!noCheck.svg.includes('No onion')&&!noCheck.svg.includes('Payment:')&&!noCheck.svg.includes('Received '));
+  const marketing=await renderDocument({...doc,template:{...t,marketingUrl:'https://example.com',marketingCaption:'COME BACK SOON / ขอบคุณครับ'}});
+  const qr=[...marketing.svg.matchAll(/<image x="([^"]+)" y="([^"]+)" width="([^"]+)"/g)].at(-1);
+  assert(qr,'Configured link must produce a QR image');
+  const qrTop=Number(qr[2]),captionEnd=Math.max(...[...marketing.svg.matchAll(/<text x="([^"]+)" y="([^"]+)"[^>]*>([^<]*)<\/text>/g)].map(m=>Number(m[2])).filter(y=>y<qrTop));
+  assert(qrTop-captionEnd>=Math.ceil(t.fontSize*.8),'Promo caption descenders need room before QR image');
+  const promo=await renderDocument({...doc,template:{...t,fontSize:24,stylePreset:'promotional',marketingUrl:'https://example.com',marketingCaption:'COME BACK SOON / ขอบคุณครับ'}});
+  const box=promo.svg.match(/<rect x="[^"]+" y="([^"]+)" width="[^"]+" height="([^"]+)" fill="none" stroke="#000" stroke-width="2"/);
+  assert(box,'Promotional template keeps its caption box');
+  const top=Number(box[1]),bottom=top+Number(box[2]);
+  const inside=[...promo.svg.matchAll(/<text x="[^"]+" y="([^"]+)" font-size="([^"]+)"[^>]*>/g)].map(m=>({y:Number(m[1]),size:Number(m[2])})).filter(m=>m.y>top&&m.y<bottom);
+  assert(inside.length&&inside[0].y-inside[0].size-top>=10,'Promotional caption top must not cross the box');
+  assert(bottom-inside.at(-1).y>=Math.ceil(inside.at(-1).size*.35)+10,'Promotional caption bottom must clear Thai descenders');
+  const bytes=await encodeDocument(doc,{language:'escpos',transport:'bluetooth',width,height:0,dpi:203,media:'continuous'});
+  assert.deepEqual([...bytes.subarray(0,2)],[27,64]);assert(bytes.length>1000);
+ }
+});
+
+test('v3 wide glyphs wrap without clipping or overlapping printed amounts',async()=>{
+ const order=fixtureOrder();
+ for(const width of [58,80])for(const fontSize of [16,24]){
+  const o={...order,items:[{...order.items[0],name:'Double Burger / ดับเบิลเบอร์เกอร์',modifiers:[{name:'m'.repeat(36),priceMinor:1500,quantity:1},{name:'w'.repeat(36),priceMinor:0,quantity:1}],instructions:'w'.repeat(45)},{...order.items[1]}]};
+  const t={...defaults('customer'),width,fontSize,receiptLayoutVersion:3,checkboxes:true,signoff:true,footer:'Thank you'};
+  const r=await renderDocument(createDocuments(o,t,simplePacking(o),{batchId:'QA'})[0]);
+  const texts=[...r.svg.matchAll(/<text x="[^"]+" y="([^"]+)"[^>]*>([^<]*)<\/text>/g)].map(m=>({node:m[0],y:Number(m[1]),label:m[2]}));
+  const long=texts.filter(x=>/^(?:Note: )?[mw]+$/.test(x.label));
+  assert(long.length>=3);
+  assert.equal(long.map(x=>x.label).join('').match(/m/g)?.length,36);
+  assert.equal(long.map(x=>x.label).join('').match(/w/g)?.length,81);
+  // Render each line on a canvas three times wider. A clipped line on the
+  // normal receipt can still be fully measured here, using the same font,
+  // x/y and text-anchor. Check margin fit and separation from the amount.
+  const margin=width===58?14:18;
+  async function bounds(textNode){
+   const canvasWidth=r.width*3;
+   const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+canvasWidth+'" height="'+r.height+'"><rect width="100%" height="100%" fill="white"/><g fill="black" font-family="Noto Sans Thai,DejaVu Sans,sans-serif">'+textNode+'</g></svg>';
+   const {data,info}=await sharp(Buffer.from(svg)).flatten({background:'#fff'}).greyscale().threshold(160).raw().toBuffer({resolveWithObject:true});
+   let left=info.width,right=-1;
+   for(let i=0;i<data.length;i++)if(data[i]<128){const x=i%info.width;left=Math.min(left,x);right=Math.max(right,x);}
+   assert(right>=left,'Regression must inspect rendered ink');
+   return {left,right};
+  }
+  for(const line of long){
+   const measured=await bounds(line.node);
+   assert(measured.right<=r.width-margin,width+'mm '+fontSize+'pt wide text crossed the right margin: '+line.label);
+   const amount=texts.find(x=>x.y===line.y&&/^THB /.test(x.label));
+   if(amount){const price=await bounds(amount.node);assert(price.left-measured.right>=8,'Wide modifier overlaps the price column');}
+  }
  }
 });

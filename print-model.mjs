@@ -16,7 +16,7 @@ export function validateTemplate(t){
  const out=defaults(t.purpose);
  for(const k of ['name','businessName','address','phone','taxId','header','footer','marketingUrl','marketingCaption','logoAsset','paymentAsset','timezone','logoPosition','campaignStart','campaignEnd']){out[k]=String(t[k]??out[k]).trim();if(out[k].length>(['header','footer','address'].includes(k)?500:250))fail(400,'Shorten '+k+'.');if(/[\x00-\x08\x0b-\x1f]/.test(out[k]))fail(400,'Remove control characters.');}
  try{new Intl.DateTimeFormat('en',{timeZone:out.timezone})}catch{fail(400,'Choose a valid time zone.');}
- if(t.purpose==='customer'&&t.receiptLayoutVersion===2)out.receiptLayoutVersion=2;
+ if(t.purpose==='customer'&&[2,3].includes(t.receiptLayoutVersion))out.receiptLayoutVersion=t.receiptLayoutVersion;
  out.stylePreset=['promotional','minimalist','editorial'].includes(t.stylePreset)?t.stylePreset:'editorial';
  out.logoSize=['small','medium','large'].includes(t.logoSize)?t.logoSize:'small';
  out.marketingUrl=normalizeMarketingUrl(out.marketingUrl);
