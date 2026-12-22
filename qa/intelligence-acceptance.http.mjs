@@ -39,7 +39,7 @@ const child=spawn(process.execPath,['server.mjs'],{cwd,env:{...process.env,PORT:
  V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',V5_PRINT_KDS_DB:'',V5_KDS_ROUTING_ENABLED:'0',
  PLATFORM_AUTH_INTROSPECT_URL:'http://127.0.0.1:'+auth.address().port+'/api/auth/introspect',
  PLATFORM_AUTH_SERVICE_SECRET:secret,PLATFORM_TENANT_ID:scope.tenantId,PLATFORM_LOCATION_ID:scope.locationId,
- V5_REQUIRE_STAFF_ACCESS:'false',V5_INTELLIGENCE_PAID_ENABLED:'false',V5_INTELLIGENCE_AUTO_BRIEFING:'1'},stdio:['ignore','ignore','pipe']});
+ V5_REQUIRE_STAFF_ACCESS:'false',V5_INTELLIGENCE_PAID_ENABLED:'false',V5_INTELLIGENCE_AUTO_BRIEFING:'1',V5_INTELLIGENCE_ENTITLEMENT:'trial',V5_INTELLIGENCE_DISABLED:'0'},stdio:['ignore','ignore','pipe']});
 let logs='';child.stderr.on('data',chunk=>logs+=String(chunk));
 const call=async(route,{method='GET',body,actor='owner',location=scope.locationId,headers={}}={})=>{
  const r=await fetch(base+route,{method,headers:{...(actor?{Authorization:'Bearer '+tokens[actor]}:{}),
@@ -81,17 +81,89 @@ try {
  deny(await call('/intelligence/briefing?period=arbitrary-invalid'),[400]);
  deny(await call('/intelligence/ask',{method:'POST',body:{question:'',period:'latest-shift'}}),[400]);
  console.log('PASS owner-only, verified-location, device restrictions and invalid request rejection');
+ const feature='/intelligence/feature';
+ assert.deepEqual(ok(await call(feature)),{entitlement:'trial',enabled:true,requestedEnabled:true,canManage:true});
+ for(const actor of ['staff','manager','foreign','wrongLocation','noLocation','pos','cds','kds']){
+  deny(await call(feature,{actor,location:null}),[401,403]);
+  deny(await call(feature,{actor,location:null,method:'POST',body:{enabled:false}}),[401,403]);
+ }
+ assert.equal(ok(await call(feature,{method:'POST',body:{enabled:false}})).enabled,false);
+ deny(await call(route),[403]);deny(await call('/intelligence/shifts'),[403]);deny(await call('/intelligence/ask',{method:'POST',body:{question:'sales'}}),[403]);
+ assert.equal((await call('/products')).code,200,'Turning off Intelligence leaves POS menu access working');
+ assert.equal(ok(await call(feature,{method:'POST',body:{enabled:true}})).enabled,true);
+ // Identical auth, an independently provisioned service with no operator
+ // entitlement. Owner cannot purchase/grant a feature by posting the switch.
+ const noneDir=mkdtempSync(path.join(tmpdir(),'ci-unentitled-'));
+ const noneProbe=http.createServer();await listen(noneProbe);const nonePort=noneProbe.address().port;await close(noneProbe);
+ const noneBase='http://127.0.0.1:'+nonePort+'/v5-test/api';
+ const noneChild=spawn(process.execPath,['server.mjs'],{cwd,env:{...process.env,PORT:String(nonePort),V5_DATA_DIR:noneDir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',V5_PRINT_KDS_DB:'',V5_KDS_ROUTING_ENABLED:'0',PLATFORM_AUTH_INTROSPECT_URL:'http://127.0.0.1:'+auth.address().port+'/api/auth/introspect',PLATFORM_AUTH_SERVICE_SECRET:secret,PLATFORM_TENANT_ID:scope.tenantId,PLATFORM_LOCATION_ID:scope.locationId,V5_REQUIRE_STAFF_ACCESS:'false',V5_INTELLIGENCE_ENTITLEMENT:'',V5_INTELLIGENCE_DISABLED:'0',V5_INTELLIGENCE_AUTO_BRIEFING:'1'},stdio:['ignore','ignore','pipe']});
+ try{
+  let ready=false;
+  for(let i=0;i<120;i++){if(noneChild.exitCode!==null)break;try{if((await fetch(noneBase+'/readyz')).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,50));}
+  assert(ready,'Unentitled service did not start');
+  const noneCall=async(p,method='GET',body)=>{const response=await fetch(noneBase+p,{method,headers:{Authorization:'Bearer '+tokens.owner,'X-Customli-Location':scope.locationId,'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});return {code:response.status,data:await response.json()}};
+  assert.deepEqual(ok(await noneCall(feature)),{entitlement:'none',enabled:false,requestedEnabled:false,canManage:false});
+  deny(await noneCall(feature,'POST',{enabled:true}),[403]);deny(await noneCall(route),[403]);deny(await noneCall('/intelligence/shifts'),[403]);
+  assert.equal((await noneCall('/products')).code,200);
+  const noneDb=new DatabaseSync(path.join(noneDir,'pos.sqlite'),{readOnly:true});try{
+   assert.equal(noneDb.prepare('SELECT COUNT(*) n FROM intelligence_feature_settings').get().n,0);
+   assert.equal(noneDb.prepare('SELECT COUNT(*) n FROM intelligence_request_audit').get().n,0);
+  }finally{noneDb.close()}
+ }finally{if(noneChild.exitCode===null){const stopped=new Promise(resolve=>noneChild.once('exit',resolve));noneChild.kill();await stopped;}rmSync(noneDir,{recursive:true,force:true})}
+ console.log('PASS real HTTP entitlement none/off direct routes, owner-only preference and unchanged POS access');
+
 
  // Explicitly provision the verified, dedicated restaurant setting in the disposable DB.
  db=new DatabaseSync(path.join(dir,'pos.sqlite'));
  db.prepare("INSERT INTO stock_settings(tenant_id,location_id,model,sales_enabled,counts_enabled,requisitions_enabled,timezone,updated_at) VALUES(?,?,'basic',1,1,1,'Asia/Bangkok',?)").run(scope.tenantId,scope.locationId,new Date().toISOString());
  // Actual checkout and shift close through the normal HTTP entry point; every record disposable.
+ // Reproduce the reported mismatch: a prior closed shift has no sales, while
+ // the current open shift has real checkout data. The default and exact shift
+ // reports must follow that open shift without starting post-close generation.
+ const priorShift='qa-previous-closed-empty';
+ db.prepare('INSERT INTO shifts(id,opened_at,closed_at,opening_cash,closing_cash) VALUES(?,?,?,?,?)').run(priorShift,new Date(Date.now()-86400000).toISOString(),new Date(Date.now()-82800000).toISOString(),0,0);
+ setScope(db,'shifts',priorShift,scope.tenantId,scope.locationId);
+
  const product=ok(await call('/products'))[0];assert(product&&Number.isSafeInteger(product.price)&&product.price>0);
  const shift=ok(await call('/shift/open',{method:'POST',body:{openingCash:0}}),201).shift;
+ // The Test issue involved an old-but-still-open shift. Give this disposable
+ // open shift an opening timestamp older than the previous empty closed shift
+ // so 'latest by date' alone demonstrably fails the Home contract.
+ const originalOpenedAt=shift.opened_at;
+ const staleOpenedAt=new Date(Date.now()-2*86400000).toISOString();
+ db.prepare('UPDATE shifts SET opened_at=? WHERE id=?').run(staleOpenedAt,shift.id);
+
  const command={idempotencyKey:'qa-intelligence-single',expectedShiftId:shift.id,expectedTotalMinor:product.price,
   items:[{productId:product.id,quantity:1}],paymentMethod:'Cash',received:product.price/100};
  const sale=ok(await call('/orders',{method:'POST',body:command}),201);
  assert.equal(ok(await call('/orders',{method:'POST',body:command})).id,sale.id,'Checkout retry duplicated sale');
+ const currentList=ok(await call('/intelligence/shifts?limit=1'));
+ assert.equal(currentList.shifts.length,1);assert.equal(currentList.shifts[0].id,shift.id);
+ assert.equal(currentList.shifts[0].status,'open');assert.equal(currentList.shifts[0].closedAt,null);
+ assert.equal(currentList.shifts[0].openedAt,staleOpenedAt);
+ assert.equal(currentList.nextCursor,shift.id);
+ const older=ok(await call('/intelligence/shifts?limit=1&before='+encodeURIComponent(currentList.nextCursor)));
+ assert.equal(older.shifts[0].id,priorShift);assert.equal(older.shifts[0].status,'closed');
+ const liveDefault=ok(await call(route));safeResponse(liveDefault);
+ assert.equal(liveDefault.period.shiftId,shift.id);
+ assert.equal(metric(liveDefault,'revenueMinor').value,product.price);
+ assert.equal(metric(liveDefault,'orders').value,1);
+ const liveExact=ok(await call(route+'&shiftId='+encodeURIComponent(shift.id)));
+ assert.equal(metric(liveExact,'revenueMinor').value,product.price);assert.equal(liveExact.period.shiftId,shift.id);
+ assert.equal(liveDefault.period.status,'open');assert.equal(liveExact.period.status,'open');
+ assert.equal(liveDefault.period.toTime,null);assert.equal(liveDefault.period.openShiftCount,1);assert.equal(liveDefault.period.closedShiftCount,0);
+ for(const key of ['cashVarianceMinor','receiptVariance','incompleteReports'])assert.equal(metric(liveDefault,key).value,null,'Open shift must not invent final closing data');
+ assert(!liveDefault.missing.some(x=>x.id.startsWith('sales-form:')||x.id.startsWith('stock-form:')),'Open shift must not flag missing closing forms');
+ const liveAsk=ok(await call('/intelligence/ask',{method:'POST',body:{question:'How many orders and what were net sales?',period:'latest-shift',shiftId:shift.id}}));
+ safeResponse(liveAsk);assert.equal(liveAsk.period.shiftId,shift.id);assert.equal(liveAsk.period.status,'open');
+ assert.equal(liveDefault.initialBriefing,null);assert.equal(liveExact.initialBriefing,null);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM intelligence_shift_briefings WHERE shift_id=?').get(shift.id).n,0);
+ console.log('PASS current open shift matches actual checkout totals and shift list, previous empty close does not override current sales');
+ // Restore fixture chronology before standard close/paired tests so the
+ // ordinary post-close latest-by-business-date assertions remain comparable.
+ db.prepare('UPDATE shifts SET opened_at=? WHERE id=?').run(originalOpenedAt,shift.id);
+
+
  ok(await call('/shift/close',{method:'POST',body:{closingCash:0}}));
  // Actual deployments have legacy NULL data; canonical fixture tags the exact known test records.
  setScope(db,'shifts',shift.id,scope.tenantId,scope.locationId);
@@ -111,6 +183,13 @@ try {
  seedNativeJob('qa-local-native-job',printLocal);
  const before=readLedger(db);
  const exact=route+'&shiftId='+encodeURIComponent(shift.id);
+ const choices=ok(await call('/intelligence/shifts?limit=1'));
+ assert.equal(choices.timezone,'Asia/Bangkok');assert.equal(choices.shifts.length,1);assert.equal(choices.shifts[0].id,shift.id);
+ assert.equal(choices.shifts[0].businessDate,new Date(Date.parse(shift.opened_at)+7*3600000).toISOString().slice(0,10));
+ assert.equal(typeof choices.shifts[0].closedAt,'string');assert.equal(choices.shifts[0].status,'closed');
+ deny(await call('/intelligence/shifts?before=missing-shift'),[404]);
+ deny(await call('/intelligence/shifts?limit=101'),[400]);
+
  const first=await call(exact),briefing=ok(first);
  assert(first.cache?.includes('no-store'));safeResponse(briefing);
  assert(Array.isArray(briefing.metrics));

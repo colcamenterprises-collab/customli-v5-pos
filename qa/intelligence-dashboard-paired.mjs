@@ -8,10 +8,10 @@ const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=
  '.json':'application/json','.png':'image/png','.webp':'image/webp','.jpg':'image/jpeg','.svg':'image/svg+xml',
  '.woff2':'font/woff2','.woff':'font/woff','.ico':'image/x-icon'};
 const normalize=s=>s.replace(/\s+/g,' ').trim();
-export async function verifyPairedDashboard({dist,base,token,scope,shift,price}){
+export async function verifyPairedDashboard({dist,base,token,scope,shift,price,openLatest=false}){
  const root=path.resolve(dist);assert(existsSync(path.join(root,'index.html')),'Dashboard production build missing');
  const {chromium}=await import(process.env.CI_INTELLIGENCE_PLAYWRIGHT_MODULE||'@playwright/test');
- const calls=[],errors=[];
+ const calls=[],pnlCalls=[],errors=[];
  const staticServer=http.createServer(async(req,res)=>{
   try{
    const url=new URL(req.url,'http://localhost');
@@ -35,6 +35,7 @@ export async function verifyPairedDashboard({dist,base,token,scope,shift,price})
      calls.push({method:req.method,relative,status:forwarded.status,request:payload?.length?JSON.parse(payload.toString('utf8')):null,
       response:JSON.parse(raw.toString('utf8'))});
     }
+    if(relative==='/reports/profit-loss')pnlCalls.push({status:forwarded.status,query:Object.fromEntries(url.searchParams),response:JSON.parse(raw.toString('utf8'))});
     res.writeHead(forwarded.status,{'Content-Type':forwarded.headers.get('content-type')||'application/json','Cache-Control':'no-store'});
     return res.end(raw);
    }
@@ -59,34 +60,147 @@ export async function verifyPairedDashboard({dist,base,token,scope,shift,price})
   // Deny all external traffic. Internal static assets and real loopback proxy continue.
   await page.route('**/*',route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
   await page.goto(origin+'/v5-dashboard/');
-  const region=page.getByRole('region',{name:'Customli Intelligence'});
-  await region.getByText(/Partial data · Latest closed shift/).waitFor({timeout:15000});
+  const navigate=async(group,name)=>{const expand=page.getByRole('button',{name:'Expand sidebar'});if(await expand.isVisible())await expand.click();const g=page.getByRole('button',{name:group,exact:true});if(await g.getAttribute('aria-expanded')!=='true')await g.click();await page.getByRole('button',{name,exact:true}).click();};
+  const period=async(label)=>{await page.getByRole('combobox',{name:'Intelligence period'}).click();await page.getByRole('option',{name:label,exact:true}).click();};
+  const waitFor=async(pred)=>{for(let i=0;i<100;i++){if(pred())return;await new Promise(r=>setTimeout(r,100));}throw Error('Expected actual API response not seen');};
+  const noDataCalls=()=>calls.filter(c=>c.relative!=='/intelligence/feature').length;
+  const overflow=async()=>assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2));
+  await page.getByRole('heading',{name:'Home',exact:true}).waitFor();
+  await waitFor(()=>calls.some(c=>c.relative==='/intelligence/feature'&&c.response.enabled===true));
+  assert.equal(noDataCalls(),0,'Home must not fetch intelligence records');
+  assert.equal(await page.getByRole('button',{name:'Ask My Business',exact:true}).count(),0,'No global Ask button');
+  assert.equal(await page.locator('[aria-label="Kitchen Intelligence briefing"]').count(),0);
+  await navigate('Kitchen Intelligence','Briefing');
+  const region=page.locator('[aria-label="Kitchen Intelligence briefing"]');
+  const figures=region.getByRole('region',{name:'Key figures'});
+  await figures.waitFor();
   const actualRead=calls.find(c=>c.relative==='/intelligence/briefing'&&c.status===200);
-  assert(actualRead,'No actual POS intelligence response');
-  assert.equal(actualRead.response.period.shiftId,shift.id);
+  assert(actualRead,'No actual POS intelligence response');assert.equal(actualRead.response.period.shiftId,shift.id);
   assert.equal(actualRead.response.metrics.find(m=>m.id==='revenueMinor').value,price);
-  const money=normalize(new Intl.NumberFormat('en',{style:'currency',currency:'THB',minimumFractionDigits:2,maximumFractionDigits:2}).format(price/100));
-  const summary=normalize(await region.textContent());assert(summary.includes(money),'Actual sale absent from rendered brief: '+summary.slice(0,300));
-  await region.getByText('Supporting figures and comparisons').click();
-  assert(await region.getByText(/Operating profit/).first().isVisible());
-  assert(await region.locator('dd',{hasText:/^Unavailable$/}).first().isVisible());
-  await page.getByRole('button',{name:'Ask My Business',exact:true}).click();
-  const dialog=page.getByRole('dialog',{name:'Ask My Business'});await dialog.waitFor();
-  await dialog.getByRole('textbox',{name:'Your question'}).fill('How many orders and what were net sales?');
-  await dialog.getByRole('button',{name:'Ask',exact:true}).click();
-  await dialog.getByText(/Orders: 1/).waitFor({timeout:15000});
+  assert.equal(actualRead.response.metrics.find(m=>m.id==='netProfitMinor').value,null);
+  const money=(price/100).toFixed(2);
+  assert(normalize(await figures.textContent()).includes(money),'Actual sale absent from rendered brief');
+  assert(await figures.getByLabel('Operating profit not verified').isVisible());
+  if(openLatest){
+   assert.equal(actualRead.response.period.openShiftCount,1);
+   assert.equal(actualRead.response.period.closedShiftCount,0);
+   assert.equal(actualRead.response.period.status,'open');
+   assert.equal(actualRead.response.period.shiftId,shift.id);
+   await region.getByText('Shift open · Closing checks appear after close.',{exact:true}).waitFor();
+   await period('Choose a shift');
+   await page.getByRole('combobox',{name:'Shift',exact:true}).click();
+   const openOption=page.getByRole('option',{name:/· Open$/}),closedOption=page.getByRole('option',{name:/· Closed$/});
+   await openOption.waitFor();await closedOption.waitFor();
+   const listed=calls.findLast(c=>c.relative==='/intelligence/shifts'&&c.status===200);
+   assert(listed.response.shifts.some(x=>x.id===shift.id&&x.status==='open'&&x.closedAt===null));
+   assert(listed.response.shifts.some(x=>x.status==='closed'));
+   await openOption.click();await figures.waitFor();
+   // The fixture is deliberately old and current. A calendar day with no opening
+   // must not silently substitute the open shift. The explicit action recovers it.
+   await period('Today');
+   await region.getByText('No shifts in this date range',{exact:true}).waitFor();
+   const blank=calls.findLast(c=>c.relative==='/intelligence/briefing'&&c.response?.period?.empty===true);
+   assert(blank);assert.equal(blank.response.period.shiftCount,0);
+   assert.equal(blank.response.metrics.find(m=>m.id==='revenueMinor').value,null);
+   assert.equal(await figures.count(),0);
+   await region.getByRole('button',{name:'View latest shift'}).click();await figures.waitFor();
+   await period('Choose a shift');await page.getByRole('combobox',{name:'Shift',exact:true}).click();await openOption.click();await figures.waitFor();
+
+   await waitFor(()=>calls.some(c=>c.relative==='/intelligence/briefing'&&c.response?.period?.key==='shift'&&c.response.period.shiftId===shift.id&&c.response.period.status==='open'));
+   await page.getByRole('button',{name:'Ask My Business',exact:true}).last().click();
+   const chat=page.getByRole('region',{name:'Business assistant'});
+   await chat.getByRole('textbox',{name:'Your question'}).fill('How many orders and what were net sales?');
+   await chat.getByRole('button',{name:'Ask',exact:true}).click();
+   await chat.getByText(/Orders: 1/).waitFor({timeout:15000});
+   const answer=calls.findLast(c=>c.relative==='/intelligence/ask'&&c.status===200);
+   assert.equal(answer.request.shiftId,shift.id);assert.equal(answer.response.period.shiftId,shift.id);
+   assert.equal(answer.response.period.status,'open');
+   assert(normalize(await chat.textContent()).includes(money));await overflow();
+   await page.setViewportSize({width:390,height:844});await overflow();
+   assert.deepEqual(pageErrors,[]);assert.deepEqual(errors,[]);await page.close();
+   console.log('PASS real open latest shift actual checkout figures and pinned Ask, explicit open and closed shift options, 834/390');
+   return;
+  }
+  await period('Choose a shift');
+  await page.getByRole('combobox',{name:'Shift',exact:true}).click();
+  const option=page.getByRole('option').filter({hasText:/→/}).first();
+  await option.waitFor();await option.click();
+  await waitFor(()=>calls.some(c=>c.relative==='/intelligence/briefing'&&c.response?.period?.key==='shift'&&c.response.period.shiftId===shift.id));
+  await figures.waitFor();assert(normalize(await figures.textContent()).includes(money));
+  // Actual API dates are full Bangkok business days and never fall back to another shift.
+  const dayParts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date(shift.opened_at)).map(p=>[p.type,p.value]));
+  const saleDay=dayParts.year+'-'+dayParts.month+'-'+dayParts.day;
+  const following=new Date(new Date(saleDay+'T00:00:00Z').getTime()+86400000).toISOString().slice(0,10);
+  await period('Custom dates');
+  await page.getByLabel('Intelligence from date').fill(saleDay);await page.getByLabel('Intelligence to date').fill(saleDay);
+  await waitFor(()=>calls.some(c=>c.relative==='/intelligence/briefing'&&c.response?.period?.key==='custom'&&c.response.period.fromTime===new Date(saleDay+'T00:00:00+07:00').toISOString()&&c.response.period.shiftCount===1));
+  await figures.waitFor();assert(normalize(await figures.textContent()).includes(money));
+  await page.getByLabel('Intelligence to date').fill(following);
+  await page.getByLabel('Intelligence from date').fill(following);
+  await region.getByText('No shifts in this date range',{exact:true}).waitFor();
+  const absent=calls.findLast(c=>c.relative==='/intelligence/briefing'&&c.response?.period?.empty===true);
+  assert(absent);assert.equal(absent.response.period.shiftCount,0);
+  assert.equal(await figures.count(),0,'No sale from another business date rendered as zero/actual');
+  await region.getByRole('button',{name:'View latest shift'}).click();
+  await figures.waitFor();
+  await page.getByRole('button',{name:'Ask My Business',exact:true}).last().click();
+  const assistant=page.getByRole('region',{name:'Business assistant'});
+  await assistant.waitFor();
+  await assistant.getByRole('textbox',{name:'Your question'}).fill('How many orders and what were net sales?');
+  await assistant.getByRole('button',{name:'Ask',exact:true}).click();
+  await assistant.getByText(/Orders: 1/).waitFor({timeout:15000});
   const actualAsk=calls.find(c=>c.relative==='/intelligence/ask'&&c.status===200);
-  assert(actualAsk,'No actual POS intelligence answer');
-  assert.equal(actualAsk.request.shiftId,shift.id);assert.equal(actualAsk.response.cost.paidUsageMinor,0);
-  assert(normalize(await dialog.textContent()).includes(money),'Actual answer did not render sale total');
-  await dialog.getByText('Supporting evidence').first().click();
-  assert(await dialog.getByText(/Profit & loss \/ recorded sales/).first().isVisible());
-  assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.getBoundingClientRect().width<=window.innerWidth));
+  assert(actualAsk);assert.equal(actualAsk.request.shiftId,shift.id);
+  assert(normalize(await assistant.textContent()).includes(money));
+  await overflow();
+  await page.setViewportSize({width:390,height:844});await overflow();
+  await page.setViewportSize({width:834,height:1112});
+  await navigate('Settings','Kitchen Intelligence access');
+  const settings=page.getByRole('region',{name:'Kitchen Intelligence access'});
+  await settings.getByRole('checkbox',{name:'Enable Kitchen Intelligence'}).click();
+  await settings.getByText('Disabled for this restaurant',{exact:true}).waitFor();
+  const changed=calls.findLast(c=>c.relative==='/intelligence/feature'&&c.method==='POST');
+  assert.equal(changed.response.enabled,false);
+  const before=noDataCalls();
+  await page.goto(origin+'/v5-dashboard/#intelligence-briefing');await page.reload();
+  await page.getByText('Kitchen Intelligence is not enabled for this restaurant.',{exact:false}).waitFor();
+  assert.equal(await page.locator('[aria-label="Kitchen Intelligence briefing"]').count(),0);
+  assert.equal(noDataCalls(),before,'Disabled hash direct entry must not retrieve intelligence data');
+  await navigate('Settings','Kitchen Intelligence access');
+  await page.getByRole('checkbox',{name:'Enable Kitchen Intelligence'}).click();
+  await settings.getByText('Enabled for this restaurant',{exact:true}).waitFor();
+  await navigate('Kitchen Intelligence','Briefing');await figures.waitFor();
+  console.log('PASS real browser isolated Intelligence: Home no data or global Ask, exact closed shift picker, recorded total and missing profit, Bangkok custom range/no fallback, actual Ask, persisted owner off/on, disabled deep link read-free, 834/390');
+  await page.goto(origin+'/v5-dashboard/#profit-loss');await page.reload();
+  await page.getByRole('heading',{name:'Provisional operating profit'}).waitFor({timeout:15000});
+  await page.getByRole('combobox',{name:'P&L period'}).click();
+  await page.getByRole('option',{name:'Custom range',exact:true}).click();
+  const today=saleDay;
+  const from=new Date(Date.UTC(Number(dayParts.year),Number(dayParts.month)-2,15)).toISOString().slice(0,10);
+  await page.getByLabel('From',{exact:true}).fill(from);
+  await page.getByLabel('To',{exact:true}).fill(today);
+  const stmt=page.getByRole('region',{name:'Monthly profit and loss statement'});
+  await stmt.getByRole('columnheader',{name:/Period total/}).waitFor({timeout:15000});
+  const wanted=(price/100).toFixed(2);
+  const downloadPromise=page.waitForEvent('download');
+  await page.getByRole('button',{name:'Export CSV'}).click({timeout:30000});
+  const csv=readFileSync(await (await downloadPromise).path(),'utf8');
+  const netRow=csv.split(/\r?\n/).find(line=>line.startsWith('"Net sales","",'));
+  assert.equal(netRow,'"Net sales","","'+wanted+'","0.00","'+wanted+'"','Actual monthly sum must be exact once');
+  assert(pnlCalls.some(c=>c.status===200&&(c.response.data||c.response)?.sales?.net_minor===price),'No actual P&L POS response with matching revenue');
+  assert(await page.getByRole('img',{name:'Net sales, known cost and operating profit by period'}).isVisible());
+  const accountNet=normalize(await stmt.getByRole('row',{name:/^Net sales/}).innerText());
+  assert(accountNet.includes(wanted),'Actual sale absent in accounting statement');
+  await page.getByRole('combobox',{name:'P&L period'}).click();
+  await page.getByRole('option',{name:'Latest shift',exact:true}).click();
+  await page.getByRole('heading',{name:'Provisional operating profit'}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Reporting status"]')?.textContent?.includes('Single shift'));
+  assert(pnlCalls.some(c=>c.status===200&&(c.response.data||c.response)?.scope?.shift_id===shift.id),'No actual exact-shift P&L response');
   await page.setViewportSize({width:390,height:844});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
-  assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.getBoundingClientRect().width<=window.innerWidth));
   assert.deepEqual(pageErrors,[]);assert.deepEqual(errors,[]);
   await page.close();
-  console.log('PASS paired Dashboard production build -> actual local POS briefing/Ask API, recorded sales/period/evidence, missing profit, tablet and phone overflow');
+  console.log('PASS paired actual monthly P&L through real POS API: custom two months, exact period/current-month sales and zero in prior month CSV, actual single shift, provisional costs, chart and phone overflow');
+  console.log('PASS paired Kitchen Intelligence and P&L actual local POS API');
  }finally{await browser.close();await new Promise(resolve=>staticServer.close(resolve));}
 }

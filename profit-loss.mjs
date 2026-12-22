@@ -13,14 +13,18 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  // when there is no evidence this database mixes tenants.
  const scopedTables=['shifts','orders','order_items','refunds','shift_cash_movements','business_expenses','sales_channels','order_item_cost_snapshots','shift_signoffs'];
  const columns=new Map(scopedTables.map(t=>[t,new Set(db.prepare('PRAGMA table_info('+t+')').all().map(c=>c.name))]));
- const mixed=scopedTables.some(t=>columns.get(t).has('tenant_id')&&db.prepare('SELECT 1 FROM '+t+' WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(tenantId));
+ const mixed=scopedTables.some(t=>[['tenant_id',tenantId],['location_id',locationId]].some(([column,value])=>
+   columns.get(t).has(column)&&db.prepare('SELECT 1 FROM '+t+' WHERE '+column+' IS NOT NULL AND '+column+'<>? LIMIT 1').get(value)));
  const hasSettings=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_settings'").get();
  const configured=hasSettings?db.prepare('SELECT tenant_id,location_id FROM stock_settings LIMIT 2').all():[];
  const allowLegacy=!mixed&&configured.length===1&&configured[0].tenant_id===tenantId&&configured[0].location_id===locationId;
- const tenantLiteral="'"+tenantId.replaceAll("'","''")+"'";
- const scope=(table,alias)=>columns.get(table).has('tenant_id')
-   ? '('+alias+'.tenant_id='+tenantLiteral+(allowLegacy?' OR '+alias+'.tenant_id IS NULL':'')+')'
-   : allowLegacy?'1=1':'0=1';
+ const tenantLiteral="'"+tenantId.replaceAll("'","''")+"'",locationLiteral="'"+locationId.replaceAll("'","''")+"'";
+ const scope=(table,alias)=>{
+   const c=columns.get(table);
+   if(!c.has('tenant_id')&&!allowLegacy)return '0=1';
+   return [['tenant_id',tenantLiteral],['location_id',locationLiteral]].filter(([column])=>c.has(column))
+     .map(([column,value])=>'('+alias+'.'+column+'='+value+(allowLegacy?' OR '+alias+'.'+column+' IS NULL':'')+')').join(' AND ')||'1=1';
+ };
  const issues=new Map();
  const issue=(code,count=1)=>{if(count)issues.set(code,(issues.get(code)||0)+count);};
  if(!allowLegacy)issue('legacy_scope_unverified');
@@ -131,11 +135,23 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  issue('tax_review',orders.filter(o=>o.tax!==0).length);
  // Exact shifts have no allocation of dated rent, bank costs or invoices.
  // Period reports pick these once by receipt date, not once per shift.
- const external=exact||filter.from===filter.to?[]:db.prepare('SELECT e.*, e.receipt_date AS business_day FROM business_expenses e WHERE '+scope('business_expenses','e')+' AND e.receipt_date BETWEEN ? AND ?').all(localDay(filter.from),localDay(new Date(Date.parse(filter.to)-1).toISOString()));
+ // Potential overlaps are a property of the expense and scoped ledger,
+ // not of the report window. Use the shift's opening business date, including
+ // the three days on either side of the external receipt, even outside this
+ // report. Only the external rows in this report and the original in-period
+ // till movements affect its totals. Same amount is evidence for REVIEW, not
+ // proof of a duplicate; there is no reviewed shift-to-expense link in V5.
+ const overlapExists="EXISTS (SELECT 1 FROM shift_cash_movements om JOIN shifts os ON os.id=om.shift_id "+
+   "JOIN shift_expense_reviews ore ON ore.movement_id=om.id WHERE om.direction='out' AND ore.classification='business' "+
+   "AND om.amount=e.amount_minor AND "+scope('shift_cash_movements','om')+" AND "+scope('shifts','os')+
+   " AND date(os.opened_at,'+7 hours') BETWEEN date(e.receipt_date,'-3 days') AND date(e.receipt_date,'+3 days'))";
+ const external=exact||filter.from===filter.to?[]:db.prepare(
+   "SELECT e.*,e.receipt_date AS business_day,CASE WHEN e.classification='business' AND "+overlapExists+
+   " THEN 1 ELSE 0 END AS possible_overlap FROM business_expenses e WHERE "+scope('business_expenses','e')+
+   " AND e.receipt_date BETWEEN ? AND ?").all(localDay(filter.from),localDay(new Date(Date.parse(filter.to)-1).toISOString()));
  if(!exact&&(filter.from.slice(11,19)!=='17:00:00'||filter.to.slice(11,19)!=='17:00:00')&&external.length)issue('date_only_expenses',external.length);
  const movementWhere=shiftBasis?shiftBounds:'m.created_at>=? AND m.created_at<?';
  const movements=db.prepare("SELECT m.id,m.amount AS amount_minor,m.place AS supplier,m.description,COALESCE(r.category,'') AS category,r.classification,substr(datetime(s.opened_at,'+7 hours'),1,10) AS business_day FROM shift_cash_movements m JOIN shifts s ON s.id=m.shift_id LEFT JOIN shift_expense_reviews r ON r.movement_id=m.id WHERE m.direction='out' AND "+scope('shift_cash_movements','m')+' AND '+scope('shifts','s')+' AND '+movementWhere).all(...range);
- const potentialDuplicate=(a,b)=>a.classification==='business'&&b.classification==='business'&&a.amount_minor===b.amount_minor&&Math.abs(Date.parse(a.business_day)-Date.parse(b.business_day))<=3*86400000;
  const groups=new Map();
  let shiftExpense=0,businessExpense=0,personal=0,excluded=0;
  for(const [source,list] of [['shift',movements],['business',external]])for(const row of list){
@@ -145,7 +161,7 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
    else if(row.classification==='transfer'){treatment='transfer';}
    else if(row.classification!=='business'){treatment='review';issue('unreviewed_drawer_outflow');}
    else if(holdCategories.has(clean(category))||!row.category||/\btax\b|vat|withholding/i.test(row.description||'')){treatment='review';issue('expense_accounting_review');}
-   else if(source==='business'&&movements.some(m=>potentialDuplicate(m,row))){treatment='review';issue('possible_expense_overlap');}
+   else if(source==='business'&&row.possible_overlap===1){treatment='review';issue('possible_expense_overlap');}
    else if(source==='shift')shiftExpense+=row.amount_minor;
    else businessExpense+=row.amount_minor;
    if(treatment==='review')excluded+=row.amount_minor;

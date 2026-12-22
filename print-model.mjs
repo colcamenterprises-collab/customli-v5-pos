@@ -16,6 +16,7 @@ export function validateTemplate(t){
  const out=defaults(t.purpose);
  for(const k of ['name','businessName','address','phone','taxId','header','footer','marketingUrl','marketingCaption','logoAsset','paymentAsset','timezone','logoPosition','campaignStart','campaignEnd']){out[k]=String(t[k]??out[k]).trim();if(out[k].length>(['header','footer','address'].includes(k)?500:250))fail(400,'Shorten '+k+'.');if(/[\x00-\x08\x0b-\x1f]/.test(out[k]))fail(400,'Remove control characters.');}
  try{new Intl.DateTimeFormat('en',{timeZone:out.timezone})}catch{fail(400,'Choose a valid time zone.');}
+ if(t.purpose==='customer'&&t.receiptLayoutVersion===2)out.receiptLayoutVersion=2;
  out.stylePreset=['promotional','minimalist','editorial'].includes(t.stylePreset)?t.stylePreset:'editorial';
  out.logoSize=['small','medium','large'].includes(t.logoSize)?t.logoSize:'small';
  out.marketingUrl=normalizeMarketingUrl(out.marketingUrl);
@@ -39,6 +40,7 @@ export function migratePrint(db){db.exec(`
  CREATE TABLE IF NOT EXISTS print_policies(location_id TEXT PRIMARY KEY,config TEXT NOT NULL,updated_at TEXT NOT NULL,actor_id TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS receipt_templates(id TEXT PRIMARY KEY,location_id TEXT NOT NULL,purpose TEXT NOT NULL,name TEXT NOT NULL,version INTEGER NOT NULL,active INTEGER NOT NULL DEFAULT 1);
  CREATE TABLE IF NOT EXISTS receipt_template_versions(template_id TEXT NOT NULL,version INTEGER NOT NULL,location_id TEXT NOT NULL,config TEXT NOT NULL,actor_id TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(template_id,version));
+ CREATE TABLE IF NOT EXISTS receipt_customer_selection(location_id TEXT PRIMARY KEY,template_id TEXT NOT NULL,template_version INTEGER NOT NULL,updated_at TEXT NOT NULL,actor_id TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS receipt_assets(id TEXT PRIMARY KEY,location_id TEXT NOT NULL,data TEXT NOT NULL,width INTEGER NOT NULL,height INTEGER NOT NULL,created_at TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS printer_devices(id TEXT PRIMARY KEY,location_id TEXT NOT NULL,name TEXT NOT NULL,physical_key TEXT NOT NULL,profile TEXT NOT NULL,token_hash TEXT,pair_hash TEXT,pair_expires TEXT,revoked INTEGER NOT NULL DEFAULT 0,last_seen TEXT,agent_session TEXT,agent_expires TEXT,UNIQUE(location_id,physical_key));
  CREATE TABLE IF NOT EXISTS printer_routes(id TEXT PRIMARY KEY,location_id TEXT NOT NULL,printer_id TEXT NOT NULL,template_id TEXT NOT NULL,trigger TEXT NOT NULL,filters TEXT NOT NULL,backup_id TEXT,active INTEGER NOT NULL DEFAULT 1);
@@ -59,7 +61,46 @@ export function migratePrint(db){db.exec(`
 }
 export const location=db=>db.prepare('SELECT id FROM print_location').get().id;
 export function audit(db,loc,actor,action,details={},job=null){db.prepare('INSERT INTO print_events(location_id,job_id,actor_id,action,details,created_at) VALUES(?,?,?,?,?,?)').run(loc,job,actor,action,JSON.stringify(details),now());}
-export function templates(db,loc){return db.prepare('SELECT t.*,v.config FROM receipt_templates t JOIN receipt_template_versions v ON v.template_id=t.id AND v.version=t.version WHERE t.location_id=? AND t.active=1 ORDER BY t.rowid').all(loc).map(x=>({...x,config:JSON.parse(x.config)}));}
+export function templates(db,loc){return db.prepare('SELECT t.*,v.config FROM receipt_templates t JOIN receipt_template_versions v ON v.template_id=t.id AND v.version=t.version AND v.location_id=t.location_id WHERE t.location_id=? AND t.active=1 ORDER BY t.rowid').all(loc).map(x=>({...x,config:JSON.parse(x.config)}));}
+
+// A selected customer document pins its immutable saved version; save-as and
+// editing an existing design cannot change the current live output.
+export function receiptTemplateVersion(db,loc,id,version,purpose='customer'){
+ if(typeof id!=='string'||!id||id.length>128||!Number.isSafeInteger(version)||version<1)fail(400,'Choose a saved receipt version.');
+ const row=db.prepare('SELECT t.id,t.location_id,t.purpose,t.active,t.version AS current_version,v.version,v.config FROM receipt_templates t JOIN receipt_template_versions v ON v.template_id=t.id AND v.location_id=t.location_id WHERE t.location_id=? AND t.id=? AND v.version=? AND t.active=1').get(loc,id,version);
+ if(!row||row.purpose!==purpose)fail(404,'Receipt template version not found.');
+ const config=JSON.parse(row.config);
+ if(config.purpose!==row.purpose)fail(409,'Receipt template version is unavailable.');
+ return {...row,name:config.name,config};
+}
+export function activeCustomerReceipt(db,loc=location(db)){
+ const pin=db.prepare('SELECT template_id,template_version FROM receipt_customer_selection WHERE location_id=?').get(loc);
+ if(pin)return receiptTemplateVersion(db,loc,pin.template_id,pin.template_version);
+ const legacy=templates(db,loc).find(t=>t.purpose==='customer');
+ if(!legacy)fail(409,'Customer receipt template is unavailable.');
+ return legacy;
+}
+export function publicCustomerReceipt(t){
+ return {id:t.id,version:t.version,name:t.name,purpose:t.purpose,config:t.config};
+}
+export function pinCurrentCustomerReceipt(db,loc,actor){
+ const current=activeCustomerReceipt(db,loc);
+ db.prepare('INSERT OR IGNORE INTO receipt_customer_selection(location_id,template_id,template_version,updated_at,actor_id) VALUES(?,?,?,?,?)').run(loc,current.id,current.version,now(),actor);
+ return current;
+}
+export function activateCustomerReceipt(db,loc,input,actor){
+ const current=activeCustomerReceipt(db,loc);
+ if(input?.expectedTemplateId!==current.id||input?.expectedTemplateVersion!==current.version)fail(409,'Active receipt changed. Reload before selecting.');
+ const target=receiptTemplateVersion(db,loc,input.templateId,input.templateVersion);
+ if(target.current_version!==target.version)fail(409,'Receipt changed. Reload before selecting.');
+ db.prepare('INSERT INTO receipt_customer_selection(location_id,template_id,template_version,updated_at,actor_id) VALUES(?,?,?,?,?) ON CONFLICT(location_id) DO UPDATE SET template_id=excluded.template_id,template_version=excluded.template_version,updated_at=excluded.updated_at,actor_id=excluded.actor_id').run(loc,target.id,target.version,now(),actor);
+ audit(db,loc,actor,'receipt.selection.changed',{from:{id:current.id,version:current.version},to:{id:target.id,version:target.version}});
+ return target;
+}
+export function defaultPrintTemplate(db,loc,purpose,all=templates(db,loc)){
+ return purpose==='customer'?activeCustomerReceipt(db,loc):all.find(t=>t.purpose===purpose);
+}
+
 export function validatePackingRule(db,productId,config){
  if(!db.prepare('SELECT id FROM products WHERE id=? AND active=1').get(productId))fail(404,'Menu item not found.');
  if(!['single','meal'].includes(config.kind)||!['separate','combined'].includes(config.mode))fail(400,'Select the package arrangement.');
@@ -98,17 +139,22 @@ export function enqueuePrint(db,order,event='sale.completed',actor='system',even
  }else{
   db.prepare('INSERT INTO print_batches(id,location_id,order_id,revision,event_key,created_at) VALUES(?,?,?,?,?,?)').run(batchId,loc,order.id,packing.revision,key,now());
  }
- const all=templates(db,loc),policy=readPrintPolicy(db,loc),savedRoutes=db.prepare('SELECT * FROM printer_routes WHERE location_id=? AND trigger=? AND active=1').all(loc,event),automatic=event==='sale.completed',configuredRoutes=automatic?printPurposes.filter(p=>policy.auto[p]&&policy.printerAssignments[p]).map(p=>({printer_id:policy.printerAssignments[p],template_id:all.find(t=>t.purpose===p)?.id,filters:'{}',active:1})).filter(r=>r.template_id):[],routes=[...configuredRoutes,...savedRoutes.filter(r=>!automatic||!printPurposes.includes(all.find(t=>t.id===r.template_id)?.purpose)||policy.auto[all.find(t=>t.id===r.template_id)?.purpose])],seen=new Set();
+ const all=templates(db,loc),policy=readPrintPolicy(db,loc),queueTemplate=purpose=>{
+  // A missing selected version must not silently print a different design or
+  // abort the sale. The print exception remains visible in the scoped audit.
+  try{return defaultPrintTemplate(db,loc,purpose,all);}
+  catch(e){if(purpose!=='customer')throw e;audit(db,loc,actor,'receipt.selection.unavailable',{orderId:order.id});return null;}
+ },savedRoutes=db.prepare('SELECT * FROM printer_routes WHERE location_id=? AND trigger=? AND active=1').all(loc,event),automatic=event==='sale.completed',configuredRoutes=automatic?printPurposes.filter(p=>policy.auto[p]&&policy.printerAssignments[p]).map(p=>{const selected=queueTemplate(p);return {printer_id:policy.printerAssignments[p],template_id:selected?.id,selectedTemplate:selected,filters:'{}',active:1}}).filter(r=>r.template_id):[],routes=[...configuredRoutes,...savedRoutes.filter(r=>!automatic||!printPurposes.includes(all.find(t=>t.id===r.template_id)?.purpose)||policy.auto[all.find(t=>t.id===r.template_id)?.purpose])],seen=new Set();
  if(automatic&&db.prepare('SELECT 1 FROM native_print_owner WHERE location_id=?').get(loc)){
   for(const purpose of printPurposes.filter(p=>policy.auto[p]&&!policy.printerAssignments[p])){
-   const saved=all.find(t=>t.purpose===purpose);
+   const saved=queueTemplate(purpose);
    if(!saved)continue;
    const [document]=createDocuments(order,saved.config,packing,{batchId,templateId:saved.id,templateVersion:saved.version});
    db.prepare('INSERT OR IGNORE INTO native_auto_jobs(id,location_id,order_id,purpose,snapshot,created_at) VALUES(?,?,?,?,?,?)')
     .run(randomUUID(),loc,order.id,purpose,JSON.stringify(document),now());
   }
  }
- for(const route of routes){const t=all.find(t=>t.id===route.template_id),device=db.prepare('SELECT * FROM printer_devices WHERE id=? AND location_id=? AND revoked=0').get(route.printer_id,loc);if(!t||!device)continue;
+ for(const route of routes){const t=route.selectedTemplate||all.find(t=>t.id===route.template_id),device=db.prepare('SELECT * FROM printer_devices WHERE id=? AND location_id=? AND revoked=0').get(route.printer_id,loc);if(!t||!device)continue;
  const filter=JSON.parse(route.filters);if(filter.channels?.length&&!filter.channels.includes(order.channel_id))continue;
  let routed=packing;if(t.purpose==='kitchen'&&(filter.products?.length||filter.categories?.length||filter.station)){
  const ids=new Set(order.items.filter(i=>!filter.products?.length||filter.products.includes(i.product_id)).filter(i=>!filter.categories?.length||filter.categories.includes(i.category)).map(i=>i.id));

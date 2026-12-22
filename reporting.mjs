@@ -24,6 +24,8 @@ export function migrateReporting(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_orders_shift_time ON orders(shift_id,created_at);
     CREATE INDEX IF NOT EXISTS idx_refunds_order ON refunds(order_id);
+    CREATE INDEX IF NOT EXISTS idx_refunds_item ON refunds(item_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
     CREATE INDEX IF NOT EXISTS idx_discounts_order ON discounts(order_id);
   `);
   const usersSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get()?.sql || '';
