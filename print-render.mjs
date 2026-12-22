@@ -25,16 +25,16 @@ export function wrap(text,limit){
 }
 export async function renderDocument(document,assets={}){
  const t=document.template,o=document.order,p=t.purpose,label=p.endsWith('label'),width=label?Math.round(t.width*8):(t.width===58?384:576),font=t.fontSize;
- // Immutable documents without this explicit saved version marker retain the
- // original receipt renderer, including historical reprints and queued jobs.
- const compact=p==='customer'&&t.receiptLayoutVersion===2,margin=compact?14:16,lineHeight=Math.ceil(font*(compact?1.25:1.5)),nodes=[];let y=margin;
+ // Immutable documents retain their saved renderer, including v1/v2 historical
+ // reprints and queued jobs. V3 is a new editable customer-receipt design only.
+ const airy=p==='customer'&&t.receiptLayoutVersion===3,compact=p==='customer'&&[2,3].includes(t.receiptLayoutVersion),margin=airy?(t.width===58?14:18):compact?14:16,lineHeight=Math.ceil(font*(airy?1.4:compact?1.25:1.5)),nodes=[];let y=margin;
  const preset=['promotional','minimalist','editorial'].includes(t.stylePreset)?t.stylePreset:'editorial';
  const sizeFor=function(scale){return Math.max(8,Math.min(48,Math.round(font*(scale||1))))};
  const text=function(value,align,size,bold,indent,family){
   size=size||font;align=align||'left';indent=indent||0;
   const limit=Math.max(5,Math.floor((width-margin*2-indent)/(size*.68)));
   for(const line of wrap(value,limit)){
-   y+=Math.ceil(size*(compact?1.25:1.45));
+   y+=Math.ceil(size*(airy?1.4:compact?1.25:1.45));
    const x=align==='center'?width/2:align==='right'?width-margin:margin+indent;
    const anchor=align==='center'?'middle':align==='right'?'end':'start';
    nodes.push('<text x="'+x+'" y="'+y+'" font-size="'+size+'" font-weight="'+(bold?700:400)+'" text-anchor="'+anchor+'"'+(family?' font-family="'+xml(family)+'"':'')+'>'+xml(line)+'</text>');
@@ -43,11 +43,11 @@ export async function renderDocument(document,assets={}){
  const receipt=['customer','cashier','payment','delivery'].includes(p);
  const centered=function(value,scale,bold){text(value,receipt?'center':'left',sizeFor(scale||1),bold!==false,0)};
  const rule=function(){
-  y+=Math.ceil(lineHeight*(compact?.32:.6));
+  y+=Math.ceil(lineHeight*(airy?.68:compact?.32:.6));
   nodes.push(preset==='minimalist'
    ? '<line x1="'+margin+'" x2="'+(width-margin)+'" y1="'+y+'" y2="'+y+'" stroke="#555" stroke-width="1"/>'
    : '<line x1="'+margin+'" x2="'+(width-margin)+'" y1="'+y+'" y2="'+y+'" stroke="#222" stroke-width="'+(preset==='promotional'?1.5:1)+'"'+(preset==='editorial'?' stroke-dasharray="5 4"':'')+'/>');
-  y+=Math.ceil(lineHeight*(compact?.22:.45));
+  y+=Math.ceil(lineHeight*(airy?.58:compact?.22:.45));
  };
 
 // Price amounts retain the full original values. Wrap item names using the
@@ -59,7 +59,25 @@ export async function renderDocument(document,assets={}){
   const span=width-margin-x,priceWidth=price?Math.max(92,Math.ceil(Array.from(segmenter.segment(String(price))).length*font*.73)+12):0;
   const separate=!!price&&span-priceWidth<font*3.4;
   const nameSpan=span-(separate?0:priceWidth);
-  const lines=wrap(name,Math.max(3,Math.floor(nameSpan/(font*.88))));
+  // V3 uses a conservative per-grapheme bound for ordinary Latin text so
+  // short names fit on 58 mm without shrinking or touching the price column.
+  // Thai and other scripts retain the older wider bound; saved V2 is unchanged.
+  const nameLines=value=>{
+   const widthOf=s=>{if(/^[ilI.,:;!|']$/.test(s))return font*.34;if(/^[MW@%&]$/.test(s))return font*.95;if(/^[A-Z0-9]$/.test(s))return font*.76;if(/^[a-z]$/.test(s))return font*.64;if(s===' ')return font*.38;return font*.92;};
+   const output=[];
+   for(const part of String(value??'').split('\n')){
+    const units=Array.from(segmenter.segment(part),e=>e.segment);
+    while(units.length){
+     let count=0,used=0;
+     while(count<units.length&&(count===0||used+widthOf(units[count])<=nameSpan)){used+=widthOf(units[count]);count++;}
+     if(count<units.length){const space=units.slice(0,count+1).lastIndexOf(' ');if(space>0)count=space;}
+     output.push(units.splice(0,count).join(''));if(units[0]===' ')units.shift();
+    }
+    if(!part)output.push('');
+   }
+   return output;
+  };
+  const lines=airy?nameLines(name):wrap(name,Math.max(3,Math.floor(nameSpan/(font*.88))));
   for(let i=0;i<lines.length;i++){
    y+=lineHeight;
    if(i===0&&marker==='box'){
@@ -67,25 +85,25 @@ export async function renderDocument(document,assets={}){
     nodes.push('<rect x="'+markerX+'" y="'+Math.round(y-n+1)+'" width="'+n+'" height="'+n+'" fill="none" stroke="#111" stroke-width="1.6"/>');
    }
    if(i===0&&marker==='bullet')nodes.push('<circle cx="'+(markerX+4)+'" cy="'+Math.round(y-font*.33)+'" r="2.2" fill="#111"/>');
-   nodes.push('<text x="'+x+'" y="'+y+'" font-size="'+font+'" font-weight="'+(bold?700:500)+'">'+xml(lines[i])+'</text>');
+   nodes.push('<text x="'+x+'" y="'+y+'" font-size="'+font+'" font-weight="'+(bold?700:airy?400:500)+'">'+xml(lines[i])+'</text>');
    if(i===0&&price&&!separate)nodes.push('<text x="'+(width-margin)+'" y="'+y+'" font-size="'+font+'" font-weight="'+(bold?700:400)+'" text-anchor="end">'+xml(price)+'</text>');
   }
   if(separate)text(price,'right',font,bold,0);
  };
  const writingLine=function(labelText){
   const size=Math.min(16,font),start=margin+Math.ceil(Array.from(segmenter.segment(labelText)).length*size*.72)+12;
-  y+=Math.ceil(size*2.05);
+  y+=Math.ceil(size*(airy?2.25:2.05));
   nodes.push('<text x="'+margin+'" y="'+y+'" font-size="'+size+'" font-weight="500">'+xml(labelText)+'</text>');
   nodes.push('<line x1="'+start+'" x2="'+(width-margin)+'" y1="'+(y+2)+'" y2="'+(y+2)+'" stroke="#111" stroke-width="1.4"/>');
-  y+=3;
+  y+=airy?5:3;
  };
 
  const amount=function(labelText,value,strong){
   if(compact){
-   const size=strong?sizeFor(1.14):font,gap=14,available=width-margin*2;
+   const size=strong?sizeFor(airy?1.20:1.14):font,gap=14,available=width-margin*2;
    const measured=s=>Array.from(segmenter.segment(String(s))).length*size*.71;
    if(measured(labelText)+measured(value)+gap>available){text(labelText,'left',size,strong,0);text(value,'right',size,strong,0);return;}
-   y+=Math.ceil(size*1.26);
+   y+=Math.ceil(size*(airy?1.4:1.26));
    nodes.push('<text x="'+margin+'" y="'+y+'" font-size="'+size+'" font-weight="'+(strong?700:400)+'">'+xml(labelText)+'</text><text x="'+(width-margin)+'" y="'+y+'" font-size="'+size+'" font-weight="'+(strong?700:400)+'" text-anchor="end">'+xml(value)+'</text>');
    return;
   }
@@ -95,11 +113,18 @@ export async function renderDocument(document,assets={}){
  const hero=function(value,scale,boxed,editorial){
   const size=sizeFor(scale||1.5),limit=Math.max(4,Math.floor((width-margin*2-20)/(size*(editorial?.63:.66))));
   const lines=wrap(value,limit),leading=Math.ceil(size*(editorial?1.24:1.28)),pad=editorial?8:12;
+  if(airy&&boxed){
+   const top=y+Math.ceil(lineHeight*.5),bottom=top+pad+size+(lines.length-1)*leading+Math.ceil(size*.35)+pad;
+   nodes.push('<rect x="'+(margin+8)+'" y="'+top+'" width="'+(width-2*(margin+8))+'" height="'+(bottom-top)+'" fill="none" stroke="#000" stroke-width="2"/>');
+   y=top+pad+size-leading;
+   for(const line of lines){y+=leading;nodes.push('<text x="'+(width/2)+'" y="'+y+'" font-size="'+size+'" font-weight="900" text-anchor="middle">'+xml(line)+'</text>');}
+   y=bottom;return;
+  }
   if(boxed){const h=lines.length*leading+pad*2;y+=pad;nodes.push('<rect x="'+(margin+8)+'" y="'+(y-size)+'" width="'+(width-2*(margin+8))+'" height="'+h+'" fill="none" stroke="#000" stroke-width="2"/>');}
   for(const line of lines){y+=leading;nodes.push('<text x="'+(width/2)+'" y="'+y+'" font-size="'+size+'" font-weight="'+(editorial?700:900)+'" text-anchor="middle"'+(editorial?' font-family="Noto Serif Thai, Noto Serif, Georgia, serif" letter-spacing="1"':'')+'>'+xml(line)+'</text>');}
   if(boxed)y+=pad;
  };
- const image=function(data,w,h,align){const x=compact&&align==='left'?margin:compact&&align==='right'?width-margin-w:(width-w)/2;nodes.push('<image x="'+Math.round(x)+'" y="'+y+'" width="'+w+'" height="'+h+'" href="'+xml(data)+'"/>');y+=h+(compact?4:8)};
+ const image=function(data,w,h,align){const x=compact&&align==='left'?margin:compact&&align==='right'?width-margin-w:(width-w)/2;nodes.push('<image x="'+Math.round(x)+'" y="'+y+'" width="'+w+'" height="'+h+'" href="'+xml(data)+'"/>');y+=h+(airy?8:compact?4:8)};
  const logoSize=['small','medium','large'].includes(t.logoSize)?t.logoSize:'small';
  if(t.logoAsset&&assets[t.logoAsset]){
   const a=assets[t.logoAsset],fraction={small:.16,medium:.22,large:.28}[logoSize],w=Math.min(width*fraction,90),h=Math.max(1,w*a.height/a.width);image(a.data,w,h,t.logoPosition);
@@ -129,6 +154,7 @@ export async function renderDocument(document,assets={}){
   for(const line of document.packing.lines){centered((t.checkboxes?'□ ':'')+line.quantity+' × '+line.name,.95,true);for(const c of line.components)if(c.name!==line.name||line.components.length>1)centered((t.componentBoxes?'□ ':'')+c.quantity+' × '+c.name,.9,false);if(t.showModifiers)for(const m of line.modifiers)centered('+ '+m.name+(m.quantity>1?' ×'+m.quantity:''),.9,false);if(line.instructions)centered(line.instructions,.9,true);}
   if(p!=='kitchen')centered('Packages: '+document.packageCount,.9,true);
  }else{
+  if(airy&&o.items.length)y+=Math.ceil(lineHeight*.55);
   for(const item of o.items){
    const mods=t.showModifiers?(item.modifiers||[]):[];
    const modTotal=mods.reduce((sum,m)=>sum+Number(m.priceMinor==null?(m.price||0):m.priceMinor)*Number(m.quantity||1),0);
@@ -149,8 +175,10 @@ export async function renderDocument(document,assets={}){
     for(const m of mods){const q=Number(m.quantity||1),price=Number(m.priceMinor==null?(m.price||0):m.priceMinor)*q*Number(item.quantity||1);compactRow(m.name+(q>1?' ×'+q:''),price?money(price):'',{indent:nested,marker:'bullet'});}
     if(item.instructions)compactRow('Note: '+item.instructions,'',{indent:nested});
     if(Number(item.partner_discount||0)>0)compactRow('Item discount','−'+money(item.partner_discount),{indent:nested});
-    if(mods.length)compactRow('Item total',money(gross),{indent:nested,bold:true});
-    y+=Math.ceil(lineHeight*.16);
+    // A zero-priced modifier adds no financial breakdown, so retain the
+    // main price without repeating it. Paid modifiers still show the gross.
+    if(mods.length&&(!airy||mods.some(m=>Number(m.priceMinor==null?(m.price||0):m.priceMinor)!==0)))compactRow('Item total',money(gross),{indent:nested,bold:true});
+    y+=Math.ceil(lineHeight*(airy?.55:.16));
    }else{
     row(Number(item.quantity||1)+' × '+item.name,money(base),0,true);
     for(const m of mods){const q=Number(m.quantity||1),price=Number(m.priceMinor==null?(m.price||0):m.priceMinor)*q*Number(item.quantity||1);row('+ '+m.name+(q>1?' ×'+q:''),price?money(price):'',12,false);}
@@ -179,8 +207,8 @@ export async function renderDocument(document,assets={}){
  const safeUrl=url?(/^[a-z][a-z\d+.-]*:/i.test(url)?url:'https://'+url):'';
  const qrValue=label&&t.packageQr?JSON.stringify({order:o.id,batch:document.batchId||'preview',revision:document.revision,unit:document.unit?document.unit.id:'summary'}):marketing?safeUrl:'';
  if(marketing){rule();if(preset==='promotional')hero(t.marketingCaption||'THANK YOU · COME BACK SOON',1.35,true,false);else if(preset==='editorial')hero(t.marketingCaption||'THANK YOU · COME BACK SOON',1.25,false,true);else centered(t.marketingCaption||'THANK YOU · COME BACK SOON',1.05,true);}
- if(qrValue){const size=Math.min(width-32,{small:160,medium:200,large:240}[t.qrSize]||200);const data=await QRCode.toDataURL(qrValue,{errorCorrectionLevel:'M',margin:4,width:size,color:{dark:'#000000',light:'#ffffff'}});image(data,size,size);if(label)centered('Package verification',.82,false);}
- if(!label&&t.footer){rule();if(preset==='promotional')hero(t.footer,1.45,false,false);else if(preset==='editorial')hero(t.footer,1.35,false,true);else centered(t.footer,1.1,true);}
+ if(qrValue){if(airy)y+=Math.ceil(lineHeight*.7);const size=Math.min(width-32,{small:160,medium:200,large:240}[t.qrSize]||200);const data=await QRCode.toDataURL(qrValue,{errorCorrectionLevel:'M',margin:4,width:size,color:{dark:'#000000',light:'#ffffff'}});image(data,size,size);if(label)centered('Package verification',.82,false);}
+ if(!label&&t.footer){rule();if(preset==='promotional')hero(t.footer,airy?1.30:1.45,false,false);else if(preset==='editorial')hero(t.footer,airy?1.20:1.35,false,true);else centered(t.footer,1.1,true);}
  y+=margin;const height=label?Math.round(t.height*8):y;
  if(y>height)fail(422,'Content exceeds this label. Choose larger media or reduce text and optional fields.');
  if(height>16000)fail(422,'Receipt is too long for one print job.');
