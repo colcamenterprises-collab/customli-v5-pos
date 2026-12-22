@@ -52,20 +52,48 @@ function scopeFor(db,tenantId,locationId,table,alias){
   }
   return {sql:tests.join(' AND ')||'1=1',args};
 }
-function exactClosed(db,tenantId,locationId,shiftId,priorTo){
+function findShift(db,tenantId,locationId,shiftId,priorTo,closedOnly=false,latestClosure=false){
   const sf=scopeFor(db,tenantId,locationId,'shifts','s');
-  let sql='SELECT id,opened_at,closed_at FROM shifts s WHERE '+sf.sql+' AND closed_at IS NOT NULL';
+  let sql='SELECT id,opened_at,closed_at FROM shifts s WHERE '+sf.sql+(closedOnly?' AND closed_at IS NOT NULL':'');
   const args=[...sf.args];
   if(shiftId){sql+=' AND id=?';args.push(shiftId);}
   if(priorTo){sql+=' AND opened_at<?';args.push(priorTo);}
-  return db.prepare(sql+' ORDER BY opened_at DESC,id DESC LIMIT 1').get(...args);
+  const ordering=closedOnly?(latestClosure?'closed_at DESC,opened_at DESC,id DESC':'opened_at DESC,id DESC'):'(closed_at IS NULL) DESC,opened_at DESC,id DESC';
+  return db.prepare(sql+' ORDER BY '+ordering+' LIMIT 1').get(...args);
 }
-function periodFor({db,tenantId,locationId,period='latest-shift',shiftId,fromTime,toTime,now=new Date()}){
+const exactClosed=(db,t,l,id,priorTo)=>findShift(db,t,l,id,priorTo,true);
+const shiftMetadata=row=>row?{id:row.id,openedAt:row.opened_at,closedAt:row.closed_at,status:row.closed_at?'closed':'open',businessDate:iso(parse(row.opened_at)+offset).slice(0,10)}:null;
+
+// Dedicated owner-scoped shift picker (open and closed). The cursor is a shift ID in this
+// same proven location, never a caller-supplied timestamp/tenant or data fallback.
+export function listIntelligenceShifts({db,user,tenantId,locationId,limit=100,before}){
+  if(user?.role!=='Owner'||user.tenantId!==tenantId||user.device)fail(403,'Restaurant owner access is required.');
+  scopeProof(db,tenantId,locationId);
+  if(!Number.isInteger(limit)||limit<1||limit>100)fail(400,'Choose up to 100 shifts.');
+  const sf=scopeFor(db,tenantId,locationId,'shifts','s');
+  let sql='SELECT id,opened_at,closed_at FROM shifts s WHERE '+sf.sql;
+  const args=[...sf.args];
+  if(before!==undefined){
+    if(typeof before!=='string'||!/^[A-Za-z0-9._-]{1,128}$/.test(before))fail(400,'Invalid shift cursor.');
+    const anchor=findShift(db,tenantId,locationId,before);
+    if(!anchor)fail(404,'Shift not found.');
+    const open=anchor.closed_at===null?1:0;
+    sql+=' AND ((closed_at IS NULL)<? OR ((closed_at IS NULL)=? AND (opened_at<? OR (opened_at=? AND id<?))))';
+    args.push(open,open,anchor.opened_at,anchor.opened_at,anchor.id);
+  }
+  const rows=db.prepare(sql+' ORDER BY (closed_at IS NULL) DESC,opened_at DESC,id DESC LIMIT ?').all(...args,limit+1);
+  const page=rows.slice(0,limit);
+  return {timezone:'Asia/Bangkok',shifts:page.map(shiftMetadata),nextCursor:rows.length>limit?page[page.length-1].id:null};
+}
+function periodFor({db,tenantId,locationId,period='latest-shift',shiftId,fromTime,toTime,now=new Date(),closedOnly=false}){
   if(shiftId||period==='latest-shift'){
-    const row=exactClosed(db,tenantId,locationId,shiftId);
-    if(!row&&shiftId)fail(404,'Closed shift not found.');
-    return {key:shiftId?'shift':'latest-shift',label:shiftId?'Selected closed shift':'Latest closed shift',
-      shiftId:row?.id??null,fromTime:row?.opened_at??null,toTime:row?.closed_at??null,timezone:'Asia/Bangkok',empty:!row};
+    const row=findShift(db,tenantId,locationId,shiftId,undefined,closedOnly,closedOnly&&!shiftId);
+    if(!row&&shiftId)fail(404,closedOnly?'Closed shift not found.':'Shift not found.');
+    const status=row?(row.closed_at?'closed':'open'):null;
+    return {key:shiftId?'shift':'latest-shift',label:shiftId?(status==='open'?'Selected open shift':'Selected closed shift'):(closedOnly?'Latest closed shift':'Latest shift'),
+      shiftId:row?.id??null,fromTime:row?.opened_at??null,toTime:row?.closed_at??null,timezone:'Asia/Bangkok',empty:!row,basis:'shift-opening-date',
+      businessDate:shiftMetadata(row)?.businessDate??null,status,shiftCount:row?1:0,closedShiftCount:status==='closed'?1:0,openShiftCount:status==='open'?1:0,
+      latestShift:shiftMetadata(findShift(db,tenantId,locationId)),latestClosedShift:shiftMetadata(exactClosed(db,tenantId,locationId)),closedOnly};
   }
   const current=+now;if(!Number.isFinite(current))fail(400,'Invalid reporting time.');
   const midnight=Math.floor((current+offset)/day)*day-offset;
@@ -84,7 +112,12 @@ function periodFor({db,tenantId,locationId,period='latest-shift',shiftId,fromTim
   // V5 financial reports group by opening business date, not by sale clock.
   if(start>=end||end-start>maxDays*day)fail(400,'Choose a reporting period of at most 366 days.');
   if((start+offset)%day!==0||(end+offset)%day!==0)fail(400,'Choose whole local business dates for intelligence reporting.');
-  return {key:period,label,shiftId:null,fromTime:iso(start),toTime:iso(end),timezone:'Asia/Bangkok',empty:false};
+  const from=iso(start),to=iso(end),sf=scopeFor(db,tenantId,locationId,'shifts','s');
+  const count=db.prepare('SELECT count(*) AS n,sum(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) AS closed FROM shifts s WHERE '+sf.sql+' AND opened_at>=? AND opened_at<?').get(...sf.args,from,to);
+  const closed=count.closed??0;
+  return {key:period,label,shiftId:null,fromTime:from,toTime:to,timezone:'Asia/Bangkok',empty:count.n===0,basis:'shift-opening-date',
+    businessDate:null,status:null,shiftCount:count.n,closedShiftCount:closed,openShiftCount:count.n-closed,
+    latestShift:shiftMetadata(findShift(db,tenantId,locationId)),latestClosedShift:shiftMetadata(exactClosed(db,tenantId,locationId))};
 }
 export function resolveIntelligencePeriod(input){
   scopeProof(input.db,input.tenantId,input.locationId);
@@ -130,7 +163,7 @@ function orderRows(db,t,l,p){
 }
 function financial(input,p){
   const {db,tenantId:t,locationId:l,user,settlementReader}=input;
-  if(p.empty)return {metrics:Object.keys(metricLabels).filter(id=>!['cashVarianceMinor','receiptVariance','incompleteReports'].includes(id)).map(id=>metric(id,null,'profit-loss')),channels:[],issues:[{code:'no_closed_shift',count:1}],orders:[]};
+  if(p.empty)return {metrics:Object.keys(metricLabels).filter(id=>!['cashVarianceMinor','receiptVariance','incompleteReports'].includes(id)).map(id=>metric(id,null,'profit-loss')),channels:[],issues:[{code:p.key==='latest-shift'?(p.closedOnly?'no_closed_shift':'no_shift_recorded'):'no_shift_in_period',count:1}],orders:[]};
   const filter=p.shiftId?{shiftId:p.shiftId}:{from:p.fromTime,to:p.toTime,shiftBasis:true};
   // This existing canonical service preserves refunded-item production COGS, actual
   // marketplace fees, personal expenses, and unreconciled operating-cost evidence.
@@ -160,10 +193,10 @@ function previousPeriod(input,p){
   if(p.shiftId){
     const prev=exactClosed(input.db,input.tenantId,input.locationId,null,p.fromTime);
     if(!prev)return null;
-    return {...p,key:'shift',label:'Previous closed shift',shiftId:prev.id,fromTime:prev.opened_at,toTime:prev.closed_at};
+    return {...periodFor({...input,shiftId:prev.id,period:'latest-shift',closedOnly:true}),label:'Previous closed shift'};
   }
   const start=parse(p.fromTime),end=parse(p.toTime),len=end-start;
-  return {...p,label:'Previous equal-length period',fromTime:iso(start-len),toTime:p.fromTime};
+  return {...periodFor({...input,shiftId:undefined,period:'custom',fromTime:iso(start-len),toTime:p.fromTime}),label:'Previous equal-length period'};
 }
 function compare(current,previous){
   if(!previous)return [];
@@ -346,9 +379,18 @@ export function buildIntelligenceSnapshot(input){
   if(user?.role!=='Owner'||user.tenantId!==t||user.device)fail(403,'Restaurant owner access is required.');
   const settings=scopeProof(db,t,l),p=periodFor(input);
   const current=financial(input,p),previous=previousPeriod(input,p);
-  const comparisons=compare(current.metrics,previous?financial(input,previous):null);
-  const missing=current.issues.map(i=>missingItem('finance:'+i.code,i.code.replaceAll('_',' '),'profit-loss','Recorded financial report flags '+i.count+' affected record(s).'));
-  if(!previous)missing.push(missingItem('comparison','Previous comparison unavailable','profit-loss','No earlier closed shift was found.'));
+  const previousFinancial=previous?financial(input,previous):null;
+  // A prior closed shift/range with no paid/refunded receipts is not a useful
+  // comparison baseline. Do not imply 0 sales growth or an audited zero.
+  const comparisons=compare(current.metrics,previousFinancial?.orders.length?previousFinancial:null);
+  const missing=current.issues.map(i=>{
+    if(i.code==='no_shift_recorded')return missingItem('finance:'+i.code,'No shifts recorded','profit-loss','This location has no recorded shift. Open or select a shift to see recorded sales.');
+    if(i.code==='open_shift')return missingItem('finance:'+i.code,'Shift is still open','profit-loss','Sales and available recipe costs are recorded so far. Final profit and closing checks are not complete until the shift closes.');
+    if(i.code==='no_closed_shift')return missingItem('finance:'+i.code,'No closed shift recorded','profit-loss','This location has no closed shift yet. Select a business date to view recorded activity from an open shift.');
+    if(i.code==='no_shift_in_period')return missingItem('finance:'+i.code,'No shifts opened in selected dates','profit-loss','This location has no shift opening date within the selected period. Overnight shifts belong to their opening business date. Choose a different date range or an exact shift.');
+    return missingItem('finance:'+i.code,i.code.replaceAll('_',' '),'profit-loss','Recorded financial report flags '+i.count+' affected record(s).');
+  });
+  if(!comparisons.length&&!p.empty)missing.push(missingItem('comparison','Previous comparison unavailable','profit-loss','No paid or refunded receipts were found in the comparable previous closed shift or period.'));
   if(p.empty)return {period:p,currency:'THB',metrics:[...current.metrics,metric('cashVarianceMinor',null,'shift-review'),metric('receiptVariance',null,'shift-review'),metric('incompleteReports',null,'shift-review')],comparisons,channels:[],menu:[],stock:[],purchasing:[],paymentVariances:[],incompleteReports:[],failures:[],missing,sources};
   const shifts=selectedShifts(db,t,l,p),refunds=refundRows(db,t,l,p),saleLines=lines(db,t,l,p);
   const menu=menuFor(saleLines,refunds,statusOf(current.metrics,'revenueMinor')?.value);
@@ -356,7 +398,7 @@ export function buildIntelligenceSnapshot(input){
   const payment=paymentReview(db,t,l,shifts,current.orders,refunds,settings);
   const stock=stockFor(db,t,l,shifts,settings);
   const selectedLatest=[...shifts].reverse().find(s=>s.closed_at);
-  const purchasing=settings.requisitions_enabled&&settings.model!=='disabled'?purchasingFor(db,t,l,p,selectedLatest,saleLines,now):{rows:[],missing:[]};
+  const purchasing=selectedLatest&&settings.requisitions_enabled&&settings.model!=='disabled'?purchasingFor(db,t,l,p,selectedLatest,saleLines,now):{rows:[],missing:[]};
   const delivery=operationalFailures(db,t,l,p);
   missing.push(...payment.missing,...stock.missing,...purchasing.missing,...delivery.missing);
   const vals=(key)=>payment.results.length&&payment.results.every(r=>r[key]!==null)?payment.results.reduce((sum,r)=>sum+Math.abs(r[key]),0):null;

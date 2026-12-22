@@ -65,8 +65,41 @@ try{
  let first;
  for(let i=0;i<30;i++){
   const body={idempotencyKey:'universal-'+i,expectedShiftId:originalShift.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],paymentMethod:'Cash',received:1000};
+  if(i===0){
+   // Inject a durable outbox failure after sale and costing writes. The whole
+   // checkout transaction must roll back, allowing a later same-key retry.
+   const fault=new DatabaseSync(dir+'/pos.sqlite');
+   fault.exec("CREATE TRIGGER qa_fail_kitchen_outbox BEFORE INSERT ON kitchen_outbox BEGIN SELECT RAISE(ABORT,'synthetic outbox failure'); END;");
+   assert.equal((await call('/orders','POST',body)).status,500);
+   for(const table of ['orders','order_items','order_request_hashes','order_request_canonical_hashes','device_order_links','order_packing_snapshots','kitchen_outbox']){
+    assert.equal(fault.prepare('SELECT COUNT(*) n FROM '+table).get().n,0,'Partial checkout row in '+table);
+   }
+   assert.equal(fault.prepare("SELECT value FROM sequence WHERE name='receipt'").get().value,0);
+   fault.exec('DROP TRIGGER qa_fail_kitchen_outbox');
+   fault.close();
+  }
   const sale=ok(await call('/orders','POST',body),201);if(!first)first=sale;
   assert.equal(ok(await call('/orders','POST',body)).id,sale.id);
+  if(i===0||i===1){
+   const reordered={paymentMethod:body.paymentMethod,received:body.received,items:body.items.map(x=>({quantity:x.quantity,productId:x.productId})),expectedTotalMinor:body.expectedTotalMinor,expectedShiftId:body.expectedShiftId,idempotencyKey:body.idempotencyKey};
+   if(i===0){
+    const recovered=await call('/orders','POST',reordered);
+    assert.equal(recovered.status,200,'A semantically identical committed retry must recover its original receipt, not force a second payment: '+JSON.stringify(recovered.data));
+    assert.equal(recovered.data.id,sale.id);
+    const simultaneous=await Promise.all(Array.from({length:6},()=>call('/orders','POST',reordered)));
+    for(const replay of simultaneous)assert.equal(ok(replay).id,sale.id);
+    assert.equal((await call('/orders','POST',reordered,'pos2')).status,403,'Canonical retry remains device-bound');
+    assert.equal((await call('/orders','POST',{...reordered,items:[{productId:product.id,quantity:2}]})).status,409,'A real nested payment change must fail');
+   }else{
+    // Simulate a pre-migration raw-only request. Do not guess its canonical
+    // contents or modify the original digest. The original payload still works.
+    const legacy=new DatabaseSync(dir+'/pos.sqlite');
+    legacy.prepare('DELETE FROM order_request_canonical_hashes WHERE idempotency_key=?').run(body.idempotencyKey);
+    legacy.close();
+    assert.equal(ok(await call('/orders','POST',body)).id,sale.id);
+    assert.equal((await call('/orders','POST',reordered)).status,409);
+   }
+  }
   assert.equal((await call('/orders','POST',{...body,received:1001})).status,409);
   if(i===0)assert.equal((await call('/orders','POST',body,'pos2')).status,403);
  }
@@ -81,7 +114,7 @@ try{
  assert.equal((await call('/display','POST',{revision:3,orderId:first.id},'pos2')).status,404);
  ok(await call('/shift/close','POST',{closingCash:0}));ok(await call('/shift/open','POST',{openingCash:0}),201);const staleBody={idempotencyKey:'stale-shift',expectedShiftId:originalShift.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],paymentMethod:'Cash',received:1000};assert.equal((await call('/orders','POST',staleBody)).status,409,'Queued sale cannot move to a different shift');assert.equal(ok(await call('/display/revision')).revision,2);
  const setup=new DatabaseSync(dir+'/pos.sqlite');const salt='isolated-pin-salt';setup.prepare('INSERT INTO manager_pins(user_id,salt,pin_hash,failed_attempts) VALUES(?,?,?,0)').run('owner',salt,scryptSync('123456',salt,64).toString('hex'));setup.close();ok(await call('/orders/resolve-pending','POST',{idempotencyKey:staleBody.idempotencyKey,command:staleBody,reason:'Isolated rejected request test',approval:{managerId:'owner',pin:'123456'}}));assert.equal((await call('/orders','POST',staleBody)).status,409,'Resolved command is tombstoned against late replay');
- const db=new DatabaseSync(dir+'/pos.sqlite',{readOnly:true});assert.equal(db.prepare('SELECT COUNT(*) n FROM orders').get().n,30);assert.equal(db.prepare("SELECT value FROM sequence WHERE name='receipt'").get().value,30);assert.equal(db.prepare('SELECT COUNT(*) n FROM kitchen_outbox').get().n,30);assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');db.close();
+ const db=new DatabaseSync(dir+'/pos.sqlite',{readOnly:true});assert.equal(db.prepare('SELECT COUNT(*) n FROM orders').get().n,30);assert.equal(db.prepare("SELECT value FROM sequence WHERE name='receipt'").get().value,30);assert.equal(db.prepare('SELECT COUNT(*) n FROM kitchen_outbox').get().n,30);assert.equal(db.prepare('SELECT COUNT(*) n FROM order_request_hashes').get().n,30);assert.equal(db.prepare('SELECT COUNT(*) n FROM order_request_canonical_hashes').get().n,29);assert.equal(db.prepare('SELECT COUNT(DISTINCT order_id) n FROM kitchen_outbox').get().n,30);assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');db.close();
  revoked=true;assert.equal((await call('/me','GET',null,'account','restaurant')).status,401);assert.equal((await call('/display','GET',null,'cds')).status,401);
- console.log('PASS universal API: 30 orders, duplicate/mutated retry protection, scoped CDS, tenant/location/mode enforcement, revocation and integrity');
+ console.log('PASS universal API: 30 orders, canonical/legacy/concurrent/mutated retry protection, scoped CDS, tenant/location/mode enforcement, revocation and integrity');
 }finally{api.kill();await new Promise(r=>api.once('exit',r));await new Promise(r=>auth.close(r));rmSync(dir,{recursive:true,force:true})}

@@ -1,6 +1,7 @@
-import {createNativePrintQueue} from './native-print-queue.mjs';
+import {createNativePrintQueue,nativePrintScope} from './native-print-queue.mjs';
 let queue;
 const printQueue=()=>queue||=createNativePrintQueue();
+const requirePrintScope=scope=>{if(nativePrintScope()!==scope)throw Error('Print session changed. Check the original receipt before retrying.')};
 export const nativePrintJobs=()=>printQueue().jobs();
 // Android Classic Bluetooth ESC/POS is available only inside the native Customli V5 POS app.
 // The browser cannot use Bluetooth RFCOMM. Never replace the device API with a fake print queue.
@@ -23,10 +24,10 @@ export async function listPairedPrinters(){if(!plugin())return [];return (await 
 export async function sendTestPrint(printer=readPrinter(),request){
  if(!plugin())throw Error('Bluetooth printing requires the Customli V5 Android app.');
  if(!printer)throw Error('Find and connect a Bluetooth printer first.');
- const payload=request?await request('/print/native-test','POST',{paperWidth:printer.width,purpose:'customer'}):null;
- return printQueue().run({receiptId:'test',printer,purpose:'test'},async()=>{
+ const scope=nativePrintScope();const payload=request?await request('/print/native-test','POST',{paperWidth:printer.width,purpose:'customer'}):null;
+ requirePrintScope(scope);return printQueue().run({receiptId:'test',printer,purpose:'test'},async()=>{
   try{
-   await plugin().connect({address:printer.address});
+   await plugin().connect({address:printer.address});requirePrintScope(scope);
    if(payload){if(payload.format!=='escpos'||!payload.base64)throw Error('Test receipt could not be prepared');await plugin().printRaw({base64:payload.base64});}
    else await plugin().printTest();
   }finally{await plugin().disconnect().catch(()=>{})}
@@ -37,10 +38,10 @@ export async function printPaidReceipt(request,receipt,printer=readPrinter(),pur
  if(!printer)throw Error('Connect a Bluetooth printer first.');
  if(!receipt?.id)throw Error('Choose a saved paid receipt.');
  // Server renders exactly the saved Receipt Studio raster; no second text-only receipt layout.
- const payload=await request('/print/native-receipt','POST',{orderId:receipt.id,paperWidth:printer.width,purpose});
- if(payload.format!=='escpos'||!payload.base64)throw Error('The receipt could not be prepared.');
+ const scope=nativePrintScope();const payload=await request('/print/native-receipt','POST',{orderId:receipt.id,paperWidth:printer.width,purpose});
+ requirePrintScope(scope);if(payload.format!=='escpos'||!payload.base64)throw Error('The receipt could not be prepared.');
  const result=await printQueue().run({receiptId:receipt.id,receiptNumber:payload.receiptNumber,printer,purpose},async()=>{
-  try{await plugin().connect({address:printer.address});await plugin().printRaw({base64:payload.base64})}finally{await plugin().disconnect().catch(()=>{})}
+  try{await plugin().connect({address:printer.address});requirePrintScope(scope);await plugin().printRaw({base64:payload.base64})}finally{await plugin().disconnect().catch(()=>{})}
  });
  return {...result,receiptNumber:payload.receiptNumber};
 }
@@ -50,26 +51,27 @@ export async function drainAutomaticPrints(request){
  if(draining||!plugin()||!readPrinter())return;
  draining=true;
  try{
-  const printer=readPrinter();
+  const printer=readPrinter(),scope=nativePrintScope();
   for(let count=0;count<6;count++){
+   if(nativePrintScope()!==scope)return;
    let job;
    try{
     await printQueue().reserve(async()=>{
-     const claimed=await request('/print/native-jobs','POST',{action:'claim',paperWidth:printer.width});
-     job=claimed.job;if(!job)return null;
+     requirePrintScope(scope);const claimed=await request('/print/native-jobs','POST',{action:'claim',paperWidth:printer.width});
+     job=claimed.job;requirePrintScope(scope);if(!job)return null;
      return {
       meta:{receiptId:job.orderId,receiptNumber:job.receiptNumber,printer,purpose:job.purpose},
       send:async()=>{
-       try{await plugin().connect({address:printer.address});await plugin().printRaw({base64:job.base64})}
+       try{await plugin().connect({address:printer.address});requirePrintScope(scope);await plugin().printRaw({base64:job.base64})}
        finally{await plugin().disconnect().catch(()=>{})}
       }
      };
     });
    }catch(error){
-    if(job)await request('/print/native-jobs','POST',{action:'complete',id:job.id,lease:job.lease,status:'uncertain'}).catch(()=>{});
+    if(job&&nativePrintScope()===scope)await request('/print/native-jobs','POST',{action:'complete',id:job.id,lease:job.lease,status:'uncertain'}).catch(()=>{});
     throw error;
    }
-   if(!job)return;
+   if(!job||nativePrintScope()!==scope)return;
    await request('/print/native-jobs','POST',{action:'complete',id:job.id,lease:job.lease,status:'sent'});
   }
  }finally{draining=false}

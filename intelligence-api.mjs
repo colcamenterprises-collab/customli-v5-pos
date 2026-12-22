@@ -51,6 +51,12 @@ export function migrateIntelligence(db){
   attempts INTEGER NOT NULL CHECK(attempts BETWEEN 1 AND 3),
   attempted_at INTEGER NOT NULL,generated_at INTEGER,payload_json TEXT,
   PRIMARY KEY(tenant_id,location_id,shift_id)
+ );CREATE TABLE IF NOT EXISTS intelligence_feature_settings(
+  tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,requested_enabled INTEGER NOT NULL CHECK(requested_enabled IN (0,1)),
+  updated_at INTEGER NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id)
+ );CREATE TABLE IF NOT EXISTS intelligence_feature_audit(
+  id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,actor_id TEXT NOT NULL,
+  requested_enabled INTEGER NOT NULL CHECK(requested_enabled IN (0,1)),changed_at INTEGER NOT NULL
  );`);
 }
 function reserve(db,scope,action,period,now,{perMinute,perDay}){
@@ -74,7 +80,7 @@ export function deterministicProvider({buildBriefing,answerQuestion}){
 }
 async function loadModules(){
  const [data,insights]=await Promise.all([import('./intelligence-data.mjs'),import('./intelligence-insights.mjs')]);
- return {buildIntelligenceSnapshot:data.buildIntelligenceSnapshot,resolveIntelligencePeriod:data.resolveIntelligencePeriod,provider:deterministicProvider(insights)};
+ return {buildIntelligenceSnapshot:data.buildIntelligenceSnapshot,resolveIntelligencePeriod:data.resolveIntelligencePeriod,listIntelligenceShifts:data.listIntelligenceShifts,provider:deterministicProvider(insights)};
 }
 function snapshotStatus(snapshot){
  if(!snapshot||typeof snapshot!=='object'||!snapshot.period||typeof snapshot.currency!=='string'||!Array.isArray(snapshot.metrics)||!Array.isArray(snapshot.sources)||!Array.isArray(snapshot.missing))throw new Error('Invalid intelligence snapshot.');
@@ -91,6 +97,44 @@ function permittedScope(user,tenantId,locationId){
  if(!tenantId||!locationId||!user?.id||user.role!=='Owner'||user.device||user.tenantId!==tenantId||user.intelligenceLocationVerified!==true)fail(403,'Intelligence requires owner access to this restaurant location.');
  return {tenantId,locationId,actorId:user.id};
 }
+// Entitlement is operator-controlled per dedicated service. Owner preference
+// cannot grant, purchase or renew a paid feature. Missing/invalid config is off.
+export function configuredIntelligenceEntitlement(){
+ const e=process.env.V5_INTELLIGENCE_ENTITLEMENT;
+ return e==='trial'||e==='active'?e:'none';
+}
+function featureState(db,scope,entitlement,emergency=false){
+ const configured=entitlement(),state=configured==='trial'||configured==='active'?configured:'none';
+ const row=db.prepare('SELECT requested_enabled FROM intelligence_feature_settings WHERE tenant_id=? AND location_id=?').get(scope.tenantId,scope.locationId);
+ const requestedEnabled=row?row.requested_enabled===1:state!=='none';
+ const canManage=state!=='none'&&!emergency;
+ return {entitlement:state,enabled:canManage&&requestedEnabled,requestedEnabled,canManage};
+}
+function setFeaturePreference(db,scope,enabled,entitlement,disabled,now){
+ db.exec('BEGIN IMMEDIATE');
+ try{
+  const current=featureState(db,scope,entitlement,disabled());
+  if(!current.canManage)fail(403,'Intelligence is not enabled for this restaurant subscription.');
+  if(current.requestedEnabled!==enabled){
+   db.prepare(`INSERT INTO intelligence_feature_settings(tenant_id,location_id,requested_enabled,updated_at,actor_id) VALUES(?,?,?,?,?)
+    ON CONFLICT(tenant_id,location_id) DO UPDATE SET requested_enabled=excluded.requested_enabled,updated_at=excluded.updated_at,actor_id=excluded.actor_id`).run(scope.tenantId,scope.locationId,Number(enabled),now,scope.actorId);
+   db.prepare('INSERT INTO intelligence_feature_audit(id,tenant_id,location_id,actor_id,requested_enabled,changed_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),scope.tenantId,scope.locationId,scope.actorId,Number(enabled),now);
+  }
+  const result=featureState(db,scope,entitlement,disabled());
+  db.exec('COMMIT');return result;
+ }catch(e){db.exec('ROLLBACK');throw e;}
+}
+function requireEnabled(db,scope,entitlement,disabled){
+ if(disabled())fail(503,'Intelligence is temporarily disabled.');
+ if(!featureState(db,scope,entitlement).enabled)fail(403,'Kitchen Intelligence is disabled for this restaurant.');
+}
+function shiftListParams(url){
+ for(const [key] of url.searchParams)if(!['limit','before'].includes(key)||url.searchParams.getAll(key).length!==1)fail(400,'Invalid shift list parameter.');
+ const raw=url.searchParams.get('limit'),before=url.searchParams.get('before');
+ if(raw!==null&&(!/^(?:[1-9]|[1-9][0-9]|100)$/.test(raw)))fail(400,'Choose up to 100 shifts.');
+ if(before!==null&&!/^[A-Za-z0-9._-]{1,128}$/.test(before))fail(400,'Invalid shift page cursor.');
+ return {limit:raw===null?100:Number(raw),...(before===null?{}:{before})};
+}
 function verifyProvider(provider){
  if(provider?.id!=='deterministic'||provider.paidCostMinor!==0)throw new Error('Provider not approved.');
 }
@@ -98,24 +142,42 @@ function verifyBriefing(result){
  if(typeof result?.summary!=='string'||!Array.isArray(result.alerts)||!Array.isArray(result.recommendations))throw new Error('Invalid briefing.');
  return result;
 }
-export function createIntelligenceHandler({db,tenantId,locationId,send,settlementReader,load=loadModules,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1',limits={perMinute:20,perDay:200}}){
+export function createIntelligenceHandler({db,tenantId,locationId,send,settlementReader,load=loadModules,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1',entitlement=configuredIntelligenceEntitlement,limits={perMinute:20,perDay:200}}){
  if(!Number.isInteger(limits.perMinute)||limits.perMinute<1||limits.perMinute>60||!Number.isInteger(limits.perDay)||limits.perDay<1||limits.perDay>1000)throw new Error('Invalid intelligence quota.');
  let loaded;
  return async function handleIntelligence({p,url,method,b,user,res}){
   let scope,id;
   try{
-   if(!['/intelligence/briefing','/intelligence/ask'].includes(p))return send(res,404,{message:'Not found.'});
+   if(!['/intelligence/briefing','/intelligence/ask','/intelligence/feature','/intelligence/shifts'].includes(p))return send(res,404,{message:'Not found.'});
+   scope=permittedScope(user,tenantId,locationId);
+   if(p==='/intelligence/feature'){
+    if(!['GET','POST'].includes(method))return send(res,405,{message:'This action uses a different request method.'});
+    if(url.searchParams.size)fail(400,'Unsupported request parameter.');
+    if(method==='GET')return send(res,200,featureState(db,scope,entitlement,disabled()));
+    if(!b||typeof b!=='object'||Array.isArray(b)||Object.keys(b).length!==1||typeof b.enabled!=='boolean')fail(400,'Choose whether Kitchen Intelligence is enabled.');
+    return send(res,200,setFeaturePreference(db,scope,b.enabled,entitlement,disabled,now()));
+   }
    const action=p.endsWith('/ask')?'ask':'briefing';
    if(method!==(action==='ask'?'POST':'GET'))return send(res,405,{message:'This action uses a different request method.'});
-   scope=permittedScope(user,tenantId,locationId);
-   if(disabled())fail(503,'Intelligence is temporarily disabled.');
+   requireEnabled(db,scope,entitlement,disabled);
+   if(p==='/intelligence/shifts'){
+    const params=shiftListParams(url);
+    const {listIntelligenceShifts}=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
+    requireEnabled(db,scope,entitlement,disabled);
+    if(typeof listIntelligenceShifts!=='function')throw new Error('Shift list unavailable.');
+    const result=await listIntelligenceShifts({db,user,tenantId,locationId,...params});
+    requireEnabled(db,scope,entitlement,disabled);
+    return send(res,200,result);
+   }
    if(action==='ask'&&url.searchParams.size)fail(400,'Send question parameters in the request body.');
    const request=parseIntelligenceRequest({url,method,body:b}),started=now();
    id=reserve(db,scope,action,request.period,started,limits);
    const {buildIntelligenceSnapshot,provider}=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
+   requireEnabled(db,scope,entitlement,disabled);
    verifyProvider(provider);
    const {question,...params}=request;
    const snapshot={...await buildIntelligenceSnapshot({db,user,tenantId,locationId,...params,settlementReader,now:new Date(started)}),tenantId,locationId};
+   requireEnabled(db,scope,entitlement,disabled);
    const status=snapshotStatus(snapshot);
    const {period,currency,metrics,comparisons=[],channels=[],paymentVariances=[],menu=[],stock=[],purchasing=[],missing,sources}=snapshot;
    const initial=period.shiftId?db.prepare('SELECT generated_at,outcome FROM intelligence_shift_briefings WHERE tenant_id=? AND location_id=? AND shift_id=?').get(tenantId,locationId,period.shiftId):null;
@@ -132,6 +194,7 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
     if(unsupported)outcome='unsupported';
     response={...base,answer:result.answer,evidence:result.evidence,unsupported};
    }
+   requireEnabled(db,scope,entitlement,disabled);
    finish(db,scope,id,200,outcome,now());
    return send(res,200,response);
   }catch(e){
@@ -145,11 +208,13 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
 // Opt-in post-close worker. Scoped, idempotent, bounded, no paid calls or
 // changes to business records. Initial briefing persisted once per closed
 // shift; owner endpoints always calculate fresh data for later amendments.
-export function createIntelligenceClosureWorker({db,tenantId,locationId,settlementReader,load=loadModules,hasOpenShift=()=>true,closureMarker=()=>undefined,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1'||process.env.V5_INTELLIGENCE_AUTO_BRIEFING!=='1'}){
+export function createIntelligenceClosureWorker({db,tenantId,locationId,settlementReader,load=loadModules,hasOpenShift=()=>true,closureMarker=()=>undefined,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1'||process.env.V5_INTELLIGENCE_AUTO_BRIEFING!=='1',entitlement=configuredIntelligenceEntitlement}){
  let busy=false,loaded,lastMarker,finishedMarker,preClaimFailures=0,retryAfter=0;
  const serviceUser=Object.freeze({id:'intelligence-system',tenantId,role:'Owner',intelligenceLocationVerified:true});
+ const scope={tenantId,locationId};
+ const enabled=()=>{try{return !!tenantId&&!!locationId&&!disabled()&&featureState(db,scope,entitlement).enabled;}catch{return false;}};
  const run=async()=>{
-  if(busy||!tenantId||!locationId||disabled())return {status:'skipped'};
+  if(busy||!enabled())return {status:'skipped'};
   busy=true;
   let shiftId,started,claimed=false,marker;
   try{
@@ -162,12 +227,14 @@ export function createIntelligenceClosureWorker({db,tenantId,locationId,settleme
    if(marker!==undefined&&marker===finishedMarker)return {status:'unchanged'};
    if(preClaimFailures>=3||now()<retryAfter)return {status:'skipped'};
    const modules=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
+   if(!enabled())return {status:'skipped'};
    if(typeof modules.resolveIntelligencePeriod!=='function')return {status:'unavailable'};
    started=now();
-   const base={db,user:serviceUser,tenantId,locationId,period:'latest-shift',settlementReader,now:new Date(started)};
+   // This worker is exclusively post-close even though the owner report can read open shifts.
+   const base={db,user:serviceUser,tenantId,locationId,period:'latest-shift',closedOnly:true,settlementReader,now:new Date(started)};
    const period=await modules.resolveIntelligencePeriod(base);
    shiftId=period?.shiftId;
-   if(!shiftId||hasOpenShift())return {status:'skipped'};
+   if(!shiftId||hasOpenShift()||!enabled())return {status:'skipped'};
    const result=db.prepare(`INSERT INTO intelligence_shift_briefings(tenant_id,location_id,shift_id,outcome,attempts,attempted_at) VALUES(?,?,?,'running',1,?)
     ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET outcome='running',attempts=attempts+1,attempted_at=excluded.attempted_at
     WHERE intelligence_shift_briefings.outcome!='ready' AND intelligence_shift_briefings.attempts<3 AND intelligence_shift_briefings.attempted_at<=?`).run(tenantId,locationId,shiftId,started,started-5*MINUTE);
@@ -179,8 +246,10 @@ export function createIntelligenceClosureWorker({db,tenantId,locationId,settleme
    claimed=true;
    verifyProvider(modules.provider);
    const snapshot={...await modules.buildIntelligenceSnapshot({...base,shiftId}),tenantId,locationId};
+   if(!enabled())throw new Error('Intelligence was disabled during generation.');
    if(snapshot?.period?.shiftId!==shiftId)throw new Error('Briefing shift mismatch.');
    const status=snapshotStatus(snapshot),briefing=verifyBriefing(await modules.provider.briefing(snapshot));
+   if(!enabled())throw new Error('Intelligence was disabled during generation.');
    const payload=JSON.stringify({period:snapshot.period,currency:snapshot.currency,status,metrics:snapshot.metrics,summary:briefing.summary,alerts:briefing.alerts,recommendations:briefing.recommendations,missing:snapshot.missing,sources:snapshot.sources,mode:'deterministic'});
    db.prepare(`UPDATE intelligence_shift_briefings SET outcome='ready',generated_at=?,payload_json=? WHERE tenant_id=? AND location_id=? AND shift_id=? AND outcome='running' AND attempted_at=?`).run(now(),payload,tenantId,locationId,shiftId,started);
    if(marker!==undefined)finishedMarker=marker;
