@@ -240,3 +240,36 @@ test('v3 customer thermal receipt uses visible section gaps, suppresses only red
   assert.deepEqual([...bytes.subarray(0,2)],[27,64]);assert(bytes.length>1000);
  }
 });
+
+test('v3 wide glyphs wrap without clipping or overlapping printed amounts',async()=>{
+ const order=fixtureOrder();
+ for(const width of [58,80])for(const fontSize of [16,24]){
+  const o={...order,items:[{...order.items[0],name:'Double Burger / ดับเบิลเบอร์เกอร์',modifiers:[{name:'m'.repeat(36),priceMinor:1500,quantity:1},{name:'w'.repeat(36),priceMinor:0,quantity:1}],instructions:'w'.repeat(45)},{...order.items[1]}]};
+  const t={...defaults('customer'),width,fontSize,receiptLayoutVersion:3,checkboxes:true,signoff:true,footer:'Thank you'};
+  const r=await renderDocument(createDocuments(o,t,simplePacking(o),{batchId:'QA'})[0]);
+  const texts=[...r.svg.matchAll(/<text x="[^"]+" y="([^"]+)"[^>]*>([^<]*)<\/text>/g)].map(m=>({node:m[0],y:Number(m[1]),label:m[2]}));
+  const long=texts.filter(x=>/^(?:Note: )?[mw]+$/.test(x.label));
+  assert(long.length>=3);
+  assert.equal(long.map(x=>x.label).join('').match(/m/g)?.length,36);
+  assert.equal(long.map(x=>x.label).join('').match(/w/g)?.length,81);
+  // Render each line on a canvas three times wider. A clipped line on the
+  // normal receipt can still be fully measured here, using the same font,
+  // x/y and text-anchor. Check margin fit and separation from the amount.
+  const margin=width===58?14:18;
+  async function bounds(textNode){
+   const canvasWidth=r.width*3;
+   const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+canvasWidth+'" height="'+r.height+'"><rect width="100%" height="100%" fill="white"/><g fill="black" font-family="Noto Sans Thai,DejaVu Sans,sans-serif">'+textNode+'</g></svg>';
+   const {data,info}=await sharp(Buffer.from(svg)).flatten({background:'#fff'}).greyscale().threshold(160).raw().toBuffer({resolveWithObject:true});
+   let left=info.width,right=-1;
+   for(let i=0;i<data.length;i++)if(data[i]<128){const x=i%info.width;left=Math.min(left,x);right=Math.max(right,x);}
+   assert(right>=left,'Regression must inspect rendered ink');
+   return {left,right};
+  }
+  for(const line of long){
+   const measured=await bounds(line.node);
+   assert(measured.right<=r.width-margin,width+'mm '+fontSize+'pt wide text crossed the right margin: '+line.label);
+   const amount=texts.find(x=>x.y===line.y&&/^THB /.test(x.label));
+   if(amount){const price=await bounds(amount.node);assert(price.left-measured.right>=8,'Wide modifier overlaps the price column');}
+  }
+ }
+});

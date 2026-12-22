@@ -63,7 +63,7 @@ export async function renderDocument(document,assets={}){
   // short names fit on 58 mm without shrinking or touching the price column.
   // Thai and other scripts retain the older wider bound; saved V2 is unchanged.
   const nameLines=value=>{
-   const widthOf=s=>{if(/^[ilI.,:;!|']$/.test(s))return font*.34;if(/^[MW@%&]$/.test(s))return font*.95;if(/^[A-Z0-9]$/.test(s))return font*.76;if(/^[a-z]$/.test(s))return font*.64;if(s===' ')return font*.38;return font*.92;};
+   const widthOf=s=>{if(/^[ilI.,:;!|']$/.test(s))return font*.34;if(/^[MWmw@%&]$/.test(s))return font*1.12;if(/^[A-Z0-9]$/.test(s))return font*.76;if(/^[a-z]$/.test(s))return font*.67;if(s===' ')return font*.38;if(s==='/'||s==='-'||s==='('||s===')')return font*.6;if(/^[\u0e00-\u0e7f]+$/.test(s))return font*.92;return font*1.12;};
    const output=[];
    for(const part of String(value??'').split('\n')){
     const units=Array.from(segmenter.segment(part),e=>e.segment);
