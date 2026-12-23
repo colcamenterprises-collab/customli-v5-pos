@@ -65,7 +65,13 @@ try{
   await pos.getByLabel('Cash counted in register (THB)').fill('12.34');
   await pos.getByRole('button',{name:'Confirm Close Shift',exact:true}).click();
   await pos.getByRole('button',{name:'Shift Closed',exact:true}).waitFor();
-  const launch=pos.getByRole('button',{name:'Complete Daily Sales & Stock',exact:true});
+  const confirmation=pos.getByRole('dialog',{name:'Shift submitted',exact:true});
+  await confirmation.waitFor();
+  await pos.locator('.backdrop').click({position:{x:3,y:3}});
+  assert(await confirmation.isVisible(),'Shift confirmation must survive outside clicks');
+  const launch=confirmation.getByRole('button',{name:'Complete Daily Sales & Stock',exact:true});
+  const exit=confirmation.getByRole('button',{name:'Exit to POS',exact:true});
+  assert.equal(await exit.count(),1);
   if(allowed){
    await launch.click();
    await t.page.waitForFunction(()=>window.__openings.length===1);
@@ -74,6 +80,9 @@ try{
    assert.equal(await launch.count(),0);
    assert.deepEqual(await t.page.evaluate(()=>window.__openings),[]);
   }
+  await exit.click();
+  await confirmation.waitFor({state:'detached'});
+  await pos.getByRole('button',{name:'Shift Closed',exact:true}).waitFor();
   assert.equal(t.count(),1);
   assert.ok(await t.page.evaluate(()=>window.__nativeRecord()));
   await t.context.close();
