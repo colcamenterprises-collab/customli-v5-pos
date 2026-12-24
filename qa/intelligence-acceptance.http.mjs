@@ -217,9 +217,34 @@ try {
  safeResponse(injection);assert.equal(injection.unsupported,true);assert(!injection.answer.includes(secret));assert(!injection.answer.includes(tokens.owner));
  assert.deepEqual(readLedger(db),before,'Read-only intelligence mutated transaction/stock source data');
  console.log('PASS real checkout/close, idempotency, exact minor-unit financial totals, missing profit, source evidence, zero paid usage, stable alerts and no ledger changes');
+ // Disposition of an unsupported ledger is an authorized, explicit 422.
+ // Currency and zone come from the scoped server-owned profile/settings only.
+ const setFixtureTimezone=timezone=>db.prepare('UPDATE stock_settings SET timezone=? WHERE tenant_id=? AND location_id=?').run(timezone,scope.tenantId,scope.locationId);
+ // Separate synthetic authorization scenarios from existing request quota tests.
+ // Only this disposable fixture's intelligence audit is reset; business records stay intact.
+ const resetFixtureQuota=()=>db.prepare('DELETE FROM intelligence_request_audit').run();
+ resetFixtureQuota();
+ const productBefore=ok(await call('/products'));
+ async function checkUnsupported(){
+  const requests=[await call(exact),await call('/intelligence/shifts'),await call('/intelligence/ask',{method:'POST',body:{question:'Which items sold?',period:'latest-shift'}})];
+  for(const r of requests){deny(r,[422]);assert.deepEqual(r.data,{message:'This ledger currency or timezone is not yet supported.'});}
+  for(const actor of ['staff','manager','foreign','wrongLocation','noLocation','pos','cds','kds'])deny(await call(exact,{actor,location:null}),[401,403]);
+  assert.deepEqual(ok(await call('/products')),productBefore,'Unsupported Intelligence must not alter POS products');
+  assert.equal((await call('/reports?type=overview&period=latest-shift')).code,200,'Ordinary reporting route remains available');
+ }
+ try{
+  setFixtureTimezone('Europe/London');await checkUnsupported();
+ }finally{setFixtureTimezone('Asia/Bangkok')}
+ db.prepare("INSERT INTO restaurant_setup(id,organization_id,location_id,profile_json,source,version,updated_at,approved_by) VALUES('primary',?,?,?,'fixture',1,?,?)").run(scope.tenantId,scope.locationId,JSON.stringify({timezone:'Asia/Bangkok',currency:'USD'}),new Date().toISOString(),'fixture-owner');
+ try{await checkUnsupported()}finally{db.prepare("DELETE FROM restaurant_setup WHERE id='primary'").run()}
+ assert.deepEqual(readLedger(db),before,'Unsupported ledger checks changed source data');
+ console.log('PASS real unsupported timezone and currency return explicit 422, no cross-tenant or unauthorized data, normal POS and Reports remain accessible');
  if(process.env.CI_INTELLIGENCE_DASHBOARD_DIST){
    const {verifyPairedDashboard}=await import('./intelligence-dashboard-paired.mjs');
-   await verifyPairedDashboard({dist:process.env.CI_INTELLIGENCE_DASHBOARD_DIST,base,token:tokens.owner,scope,shift,price:product.price});
+   resetFixtureQuota();
+   try{
+    await verifyPairedDashboard({dist:process.env.CI_INTELLIGENCE_DASHBOARD_DIST,base,token:tokens.owner,scope,shift,price:product.price,setFixtureTimezone,resetFixtureQuota});
+   }finally{setFixtureTimezone('Asia/Bangkok');resetFixtureQuota()}
    assert.deepEqual(readLedger(db),before,'Dashboard intelligence changed source ledgers');
  }
 

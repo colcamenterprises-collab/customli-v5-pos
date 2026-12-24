@@ -47,7 +47,7 @@ app=app.replaceAll('localStorage.getItem(tokenKey)','sessionStorage.getItem(toke
 // Native devices are registered by the authenticated shell. Never show code pairing.
 const loginStart=app.indexOf('function login(){'),loginEnd=app.indexOf('function componentRow(',loginStart);
 if(loginStart<0||loginEnd<0)throw Error('KDS login contract changed; review native integration');
-app=app.slice(0,loginStart)+"function login(){root.textContent='This display needs authorization. Reopen Customli or ask your manager.';}\n"+app.slice(loginEnd);
+app=app.slice(0,loginStart)+"function login(){root.textContent=translate(locale,'This display needs authorization. Reopen Customli or ask your manager.');}\n"+app.slice(loginEnd);
 app=app.replace("if('serviceWorker'in navigator)navigator.serviceWorker.register(basePath+'/public/sw.js').catch(()=>{});",'');
 writeFileSync(appPath,app);
 const kdsIndex=path.join(out,'kds/index.html');let html=readFileSync(kdsIndex,'utf8');html=html.replaceAll('/v5-kds/public/','./').replaceAll('/v5-kds/','./').replaceAll('\"public/','\"./').replaceAll("'public/","'./");html=html.replace('<head>','<head>'+frameBridge+'<style>#disconnect{display:none}</style>');writeFileSync(kdsIndex,html);

@@ -29,8 +29,56 @@ export function normalizeWebsiteAccount(value) {
 
 const existingCustomerRecords = db => {
   const present = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x => x.name));
-  return ['products','orders','shifts'].some(name => present.has(name) && db.prepare('SELECT 1 FROM ' + name + ' LIMIT 1').get());
+  return ['products','orders','shifts','order_items','refunds','shift_cash_movements',
+    'business_expenses','food_ingredients','food_recipes','stock_item_policies','stock_counts',
+    'stock_movements','stock_purchases','stock_requisitions','shift_reconciliations'].some(name => present.has(name) && db.prepare('SELECT 1 FROM ' + name + ' LIMIT 1').get());
 };
+
+// Website snapshots are user input. Only the location verified against the
+// platform identity by the POS gateway may be linked to this dedicated service.
+const setupScopedTables=['products','categories','shifts','orders','order_items','refunds','shift_cash_movements',
+  'business_expenses','food_ingredients','food_recipes','stock_item_policies','stock_counts','stock_movements',
+  'stock_purchases','stock_requisitions','shift_reconciliations','sales_channels','shift_signoffs'];
+function setupScope(db,user){
+  const tenantId=process.env.PLATFORM_TENANT_ID,locationId=process.env.PLATFORM_LOCATION_ID;
+  if(user?.role!=='Owner'||user.device||!tenantId||!locationId||user.tenantId!==tenantId||user.onboardingLocationId!==locationId)
+    fail(403,'Verified restaurant owner and location access is required.');
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_settings'").get())
+    fail(503,'Restaurant provisioning is unavailable. No settings changed.');
+  const marker=db.prepare('SELECT tenant_id,location_id FROM stock_settings LIMIT 2').all();
+  if(marker.length>1||marker.length===1&&(marker[0].tenant_id!==tenantId||marker[0].location_id!==locationId))
+    fail(409,'This restaurant database has ambiguous ownership. No settings changed.');
+  for(const table of setupScopedTables){
+    const columns=new Set(db.prepare('PRAGMA table_info('+table+')').all().map(c=>c.name));
+    for(const [column,value] of [['tenant_id',tenantId],['location_id',locationId]]){
+      if(columns.has(column)&&db.prepare('SELECT 1 FROM '+table+' WHERE '+column+' IS NOT NULL AND '+column+'<>? LIMIT 1').get(value))
+        fail(409,'This restaurant database has ambiguous ownership. No settings changed.');
+    }
+  }
+  const row=db.prepare("SELECT organization_id,location_id,profile_json FROM restaurant_setup WHERE id='primary'").get();
+  if(row){
+    let profile;
+    try{profile=JSON.parse(row.profile_json);}catch{fail(409,'The stored restaurant profile requires review. No settings changed.');}
+    if(row.organization_id!==tenantId||row.location_id!==locationId||profile?.organizationId!==tenantId||profile?.locationId!==locationId)
+      fail(409,'The stored restaurant profile does not match this service. No settings changed.');
+  }
+  if(!marker.length&&existingCustomerRecords(db))
+    fail(409,'Existing restaurant records require verified ownership before setup. No settings changed.');
+  return {tenantId,locationId,hasMarker:marker.length===1};
+}
+function assertProfileScope(profile,scope){
+  if(profile.organizationId!==scope.tenantId||profile.locationId!==scope.locationId)
+    fail(403,'The imported account is not this restaurant location. No settings changed.');
+}
+function establishNewLocationMarker(db,scope,profile){
+  // No marker is created for an existing restaurant, and none of the optional
+  // stock/closing features are enabled by onboarding. Existing no-settings
+  // shift requirement defaults already use disabled and all zero stages.
+  db.prepare(`INSERT INTO stock_settings
+    (tenant_id,location_id,model,sales_enabled,cleaning_enabled,counts_enabled,requisitions_enabled,approval_required,receiving_required,timezone,updated_at)
+    VALUES(?,?,'disabled',0,0,0,0,0,1,?,?)`)
+    .run(scope.tenantId,scope.locationId,profile.timezone,new Date().toISOString());
+}
 
 export function setupPreview(profile, db = null) {
   const products = db ? db.prepare('SELECT COUNT(*) AS n FROM products WHERE active=1').get().n : 0;
@@ -111,28 +159,36 @@ function updateBlankReceiptTemplates(db, profile, actor) {
 
 export function handleOnboarding({ db, p, method, b, user, res, send }) {
   if (!p.startsWith('/onboarding')) return null;
-  if (user.role !== 'Owner') fail(403, 'Only the restaurant owner can configure setup.');
+  const scope=setupScope(db,user);
   if (p === '/onboarding' && method === 'GET')
     return send(res, 200, setupPreview(savedProfile(db), db));
   if (p === '/onboarding/preview' && method === 'POST') {
     const profile = normalizeWebsiteAccount(b);
+    assertProfileScope(profile,scope);
     return send(res, 200, setupPreview(profile, db));
   }
   if (p === '/onboarding/apply' && method === 'POST') {
     const profile = normalizeWebsiteAccount(b);
+    assertProfileScope(profile,scope);
     // V5 is presently single-location and THB/Bangkok-specific.
-    // Never allow the customer to be incorrectly provisioned into another restaurant.
     if (profile.currency !== 'THB' || profile.timezone !== 'Asia/Bangkok')
       fail(409, 'This V5 location currently supports THB and Asia/Bangkok only. No settings changed.');
-    const before = savedProfile(db);
-    if (before && (before.organizationId !== profile.organizationId || before.locationId !== profile.locationId))
-      fail(409, 'This V5 location is already linked to a different restaurant. No settings changed.');
-    if (!before && existingCustomerRecords(db))
-      fail(409, 'Existing V5 sales, shifts or menu need a reviewed migration before linking a new website restaurant. No settings changed.');
-    const changed = !before || JSON.stringify(before) !== JSON.stringify(profile);
-    if (changed) {
-      db.exec('BEGIN IMMEDIATE');
-      try {
+    let changed=false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Verify scope, marker, identity and no prior ledger again INSIDE the
+      // write transaction. A competing connection cannot claim the DB
+      // between validation and initialization, or make this import adopt data.
+      const current=setupScope(db,user);
+      assertProfileScope(profile,current);
+      const before = savedProfile(db);
+      if (before && (before.organizationId !== profile.organizationId || before.locationId !== profile.locationId))
+        fail(409, 'This V5 location is already linked to a different restaurant. No settings changed.');
+      if (!before && existingCustomerRecords(db))
+        fail(409, 'Existing V5 sales, shifts or menu need a reviewed migration before linking a new website restaurant. No settings changed.');
+      if(!before&&!current.hasMarker)establishNewLocationMarker(db,current,profile);
+      changed = !before || JSON.stringify(before) !== JSON.stringify(profile);
+      if(changed){
         db.prepare(`INSERT INTO restaurant_setup(id,organization_id,location_id,profile_json,source,updated_at,approved_by)
           VALUES('primary',?,?,?,?,?,?)
           ON CONFLICT(id) DO UPDATE SET profile_json=excluded.profile_json,updated_at=excluded.updated_at,approved_by=excluded.approved_by`)
@@ -141,9 +197,9 @@ export function handleOnboarding({ db, p, method, b, user, res, send }) {
         db.prepare('INSERT INTO restaurant_setup_events VALUES(?,?,?,?,?,?)')
           .run(randomUUID(), profile.organizationId, user.id, 'website_intake_approved', new Date().toISOString(),
             JSON.stringify({ sourceVersion: profile.sourceVersion, templatesUpdated: templates }));
-        db.exec('COMMIT');
-      } catch (err) { db.exec('ROLLBACK'); throw err; }
-    }
+      }
+      db.exec('COMMIT');
+    } catch (err) { db.exec('ROLLBACK'); throw err; }
     return send(res, 200, { ...setupPreview(savedProfile(db), db), changed });
   }
   fail(404, 'Setup action not found.');
