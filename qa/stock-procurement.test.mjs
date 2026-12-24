@@ -13,8 +13,8 @@ const owner={id:'owner',role:'Owner',tenantId:tenant,device:{locationId:location
 const staff={id:'staff',role:'Cashier',tenantId:tenant,device:{locationId:location},permissions:new Set(['operations.stock.requisition','operations.stock.count','operations.stock.receive'])};
 const map={sourceItemId:'coke-offer',inventoryItemId:'coke-stock',kind:'offer',conversion:'retail-each',confirmedItemsPerPack:6,reviewed:true,evidence:'Verified supplier SKU and six retail cans',expectedVersion:0};
 function fixture(fn){
- const oldTen=process.env.PLATFORM_TENANT_ID,oldLoc=process.env.PLATFORM_LOCATION_ID;
- process.env.PLATFORM_TENANT_ID=tenant;process.env.PLATFORM_LOCATION_ID=location;
+ const oldTen=process.env.PLATFORM_TENANT_ID,oldLoc=process.env.PLATFORM_LOCATION_ID,oldArm=process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;
+ process.env.PLATFORM_TENANT_ID=tenant;process.env.PLATFORM_LOCATION_ID=location;process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([tenant,location]);
  const db=new DatabaseSync(':memory:');
  try{
   db.exec("PRAGMA foreign_keys=ON;CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);CREATE TABLE categories(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_groups(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_options(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE shifts(id TEXT PRIMARY KEY,opened_at TEXT,closed_at TEXT,opening_cash INTEGER);CREATE TABLE orders(id TEXT PRIMARY KEY,created_at TEXT,status TEXT);CREATE TABLE order_items(id TEXT PRIMARY KEY,order_id TEXT);");
@@ -33,7 +33,7 @@ function fixture(fn){
   db.exec("INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,updated_at) VALUES('recipe','Drink',1,0,0,'2026-12-24'),('bunrecipe','Burger',1,0,0,'2026-12-24');INSERT INTO recipe_cost_lines(id,recipe_id,item_id,line_type,quantity,unit_used,waste_percent) VALUES('r1','recipe','coke-stock','ingredient',1,'each',0),('r2','bunrecipe','bun-recipe','ingredient',1,'each',0);");
   const call=(method,path,user=owner,body={})=>{let output;const res={writeHead(status){output={status}},end(data){output.body=JSON.parse(data)}};handleStockControl(new URL('https://example.test/stock-control'+path),method,res,db,user,body);return output;};
   return fn(db,call,add);
- }finally{db.close();if(oldTen===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTen;if(oldLoc===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLoc}
+ }finally{db.close();if(oldTen===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTen;if(oldLoc===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLoc;if(oldArm===undefined)delete process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;else process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=oldArm}
 }
 const endpoint='/procurement-links/coke-offer';
 const activate=call=>{const r=call('PUT',endpoint,owner,map);assert.equal(r.status,200,JSON.stringify(r));return r.body.link};
@@ -173,4 +173,20 @@ test('PAR eligibility is independent from manual requisitions and mapped offers'
  const req=reqNew(call);
  const result=call('PUT','/requisitions/'+req+'/items',staff,{items:[{itemId:'coke-stock',quantity:1,unit:'purchase',expectedProcurementVersion:1},{itemId:'milk',quantity:1,unit:'purchase'}]});
  assert.equal(result.status,200,JSON.stringify(result));
+}));
+
+test('unarmed or differently scoped release cannot create/edit links; existing mapped reads and safe disable survive',()=>fixture((db,call)=>{
+ delete process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;
+ assert.equal(call('GET','/procurement-links').body.activationAllowed,false);
+ assert.equal(call('PUT',endpoint,owner,map).status,409);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM stock_procurement_links').get().n,0);
+ process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([tenant,'other-location']);
+ assert.equal(call('PUT',endpoint,owner,map).status,409);
+ process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([tenant,location]);
+ assert.equal(call('GET','/procurement-links').body.activationAllowed,true);
+ activate(call);
+ delete process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;
+ assert.equal(call('GET','/items',staff).body.items.find(i=>i.id==='coke-stock').requisition_offer.version,1);
+ assert.equal(call('PUT',endpoint,owner,{...map,expectedVersion:1}).status,409);
+ assert.equal(call('PUT',endpoint,owner,{sourceItemId:'coke-offer',expectedVersion:1,active:false}).status,200);
 }));

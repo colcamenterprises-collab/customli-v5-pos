@@ -57,6 +57,7 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
   const opening=before.get(row.itemId);
   if(!row.unit||startUnits.get(row.itemId)?.base_unit!==row.unit||!valid(opening)||row.closing==null)return incomplete(row,'Opening and closing need the same verified stock item and unit');
   row={...row,opening,openingAt:from,closingAt:to};
+  if(sales.some(sale=>!sale.complete))return incomplete(row,'Some sales lack complete ingredient records');
   const usage=futureStockConsumption(sales,row.itemId,s,{intervalFrom:from,intervalTo:to,activations:events});
   if(usage.quantity==null)return incomplete(row,usage.missing?.[0]?.reason||'Recipe quantities cannot be verified');
   const target=projected.flatMap(sale=>sale.components?.filter(c=>c.ingredient_id===row.itemId)||[]);

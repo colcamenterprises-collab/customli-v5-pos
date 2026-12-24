@@ -13,7 +13,7 @@ const raw={sourceItemId:'bun-recipe',inventoryItemId:'bun-count',kind:'requisiti
 const iso=()=>new Date().toISOString();
 const tick=async()=>{await wait(8);return iso()};
 async function fixture(fn){
- const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;process.env.PLATFORM_TENANT_ID=scope.tenant;process.env.PLATFORM_LOCATION_ID=scope.location;
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID,oldArm=process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;process.env.PLATFORM_TENANT_ID=scope.tenant;process.env.PLATFORM_LOCATION_ID=scope.location;process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([scope.tenant,scope.location]);
  const db=new DatabaseSync(':memory:');
  try{
   db.exec("PRAGMA foreign_keys=ON;CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);CREATE TABLE categories(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_groups(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_options(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE shifts(id TEXT PRIMARY KEY,opened_at TEXT,closed_at TEXT,opening_cash INTEGER,tenant_id TEXT);CREATE TABLE orders(id TEXT PRIMARY KEY,shift_id TEXT,created_at TEXT,status TEXT,tenant_id TEXT);CREATE TABLE order_items(id TEXT PRIMARY KEY,order_id TEXT,quantity INTEGER);CREATE TABLE order_item_modifiers(order_item_id TEXT REFERENCES order_items(id),option_id TEXT REFERENCES modifier_options(id),option_name TEXT,quantity INTEGER);");
@@ -27,7 +27,7 @@ async function fixture(fn){
   const createSale=(id,shiftId,at,qty,noBun=false)=>{db.prepare("INSERT INTO orders VALUES(?,?,?,'paid',?)").run('order-'+id,shiftId,at,scope.tenant);db.prepare('INSERT INTO order_items VALUES(?,?,?)').run(id,'order-'+id,qty);if(noBun)db.prepare("INSERT INTO order_item_modifiers VALUES(?,'no-bun','No Bun',1)").run(id);snapshotSaleCost(db,id,'burger',qty);return db.prepare('SELECT * FROM order_item_cost_snapshots WHERE order_item_id=?').get(id)};
   const count=(id,shiftId,at,amount)=>{db.prepare("INSERT INTO stock_counts(id,tenant_id,location_id,shift_id,status,actor_id,created_at,submitted_at,nightly_snapshot_json) VALUES(?,?,?,?,'submitted','owner',?,?,?)").run(id,scope.tenant,scope.location,shiftId,at,at,JSON.stringify([{id:'bun-count',name:'Burger Buns',base_unit:'each',count_unit:'each',factor:1,unit_label:'each'}]));db.prepare("INSERT INTO stock_count_entries VALUES(?,'bun-count',?,'each','',?,'owner')").run(id,amount,at)};
   return await fn(db,call,createShift,createSale,count);
- }finally{db.close();if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation}
+ }finally{db.close();if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;if(oldArm===undefined)delete process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;else process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=oldArm}
 }
 const policy=(call)=>call('PUT','/items/bun-count',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'each'});
 test('owner must explicitly verify forward same-unit alias; real sale-time snapshots preserve costs and exact count review respects cutover',async()=>fixture(async(db,call,createShift,sell,count)=>{

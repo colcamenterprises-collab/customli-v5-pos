@@ -11,7 +11,7 @@ import {migrateMenuTranslations} from '../menu-translations.mjs';
 const tenant='procurement-qa',location='qa-location';
 export async function startProcurementBrowserFixture(port=0){
  if(process.env.PLATFORM_TENANT_ID&&process.env.PLATFORM_TENANT_ID!==tenant)throw Error('Refusing to run fixture with configured tenant');
- process.env.PLATFORM_TENANT_ID=tenant;process.env.PLATFORM_LOCATION_ID=location;
+ process.env.PLATFORM_TENANT_ID=tenant;process.env.PLATFORM_LOCATION_ID=location;process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([tenant,location]);
  const db=new DatabaseSync(':memory:');
  const owner={id:'owner',role:'Owner',tenantId:tenant,device:{locationId:location},permissions:new Set(['operations.stock.configure','operations.purchasing','operations.stock.requisition','operations.stock.count','operations.stock.purchase','operations.stock.receive','operations.stock.history','operations.stock.approve'])};
  const staff={id:'staff',role:'Cashier',tenantId:tenant,device:{locationId:location},permissions:new Set(['operations.stock.requisition','operations.stock.count','operations.stock.receive'])};
@@ -39,6 +39,7 @@ export async function startProcurementBrowserFixture(port=0){
   try{
    const url=new URL(req.url,'http://127.0.0.1');
    if(url.pathname==='/__fixture/status')return json(res,200,summary());
+   if(url.pathname==='/__fixture/arm'&&req.method==='POST'){if(url.searchParams.get('enabled')==='1')process.env.V5_PROCUREMENT_ACTIVATION_SCOPE=JSON.stringify([tenant,location]);else delete process.env.V5_PROCUREMENT_ACTIVATION_SCOPE;return json(res,200,{ok:true})}
    if(url.pathname==='/__fixture/change-price'&&req.method==='POST'){db.prepare("UPDATE food_ingredients SET pack_cost_minor=9900 WHERE id='coke-offer'").run();return json(res,200,{ok:true})}
    if(url.pathname==='/__fixture/change-pack'&&req.method==='POST'){db.prepare("UPDATE food_ingredients SET pack_quantity=? WHERE id='coke-offer'").run(Number(url.searchParams.get('n')||12));return json(res,200,{ok:true})}
    if(url.pathname==='/__fixture/archive-canonical'&&req.method==='POST'){db.prepare("UPDATE food_ingredients SET active=0 WHERE id='coke-stock'").run();return json(res,200,{ok:true})}

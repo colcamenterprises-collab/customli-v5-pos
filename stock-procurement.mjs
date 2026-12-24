@@ -86,8 +86,12 @@ const publicLink=(db,s,l)=>{
 export function listProcurementLinks(db,s,user){
  guardOwner(user,s);return db.prepare('SELECT * FROM stock_procurement_links WHERE tenant_id=? AND location_id=? ORDER BY updated_at DESC,source_item_id').all(s.tenant,s.location).map(l=>publicLink(db,s,l));
 }
+// Explicit release-controller/operator arm after compatible rollback and exact Test preflight.
+// Missing/mismatched scope denies creation and edits; historical reads and disable remain available.
+export const procurementActivationAllowed=s=>process.env.V5_PROCUREMENT_ACTIVATION_SCOPE===JSON.stringify([s.tenant,s.location]);
 export function saveProcurementLink(db,s,user,body,{disable=false}={}){
  guardOwner(user,s);
+ if(!disable&&!procurementActivationAllowed(s))bad(409,'Procurement link activation is not enabled for this location.');
  const id=body.sourceItemId;
  if(typeof id!=='string'||!id.length||id.length>128)bad(400,'Choose a source item.');
  if(!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<0)bad(400,'Reload the procurement link before saving.');

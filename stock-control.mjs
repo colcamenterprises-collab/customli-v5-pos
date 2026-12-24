@@ -4,7 +4,7 @@ import {migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {toBase,purchasePackBase,variance,suggestPurchase} from './stock-math.mjs';
 import {readStockAttributionEvents,futureStockConsumption} from './stock-attribution.mjs';
-import {migrateStockProcurement,listProcurementLinks,saveProcurementLink,newRequisitionTerms,decorateRequisitionCatalogue,requisitionToBase,assertMappedTerms,savePurchaseLineTerms,purchaseLineTerms,assertCountTarget,requireProcurementVersion} from './stock-procurement.mjs';
+import {migrateStockProcurement,listProcurementLinks,procurementActivationAllowed,saveProcurementLink,newRequisitionTerms,decorateRequisitionCatalogue,requisitionToBase,assertMappedTerms,savePurchaseLineTerms,purchaseLineTerms,assertCountTarget,requireProcurementVersion} from './stock-procurement.mjs';
 
 const now=()=>new Date().toISOString();
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -158,7 +158,7 @@ export function handleStockControl(url,method,res,db,user,body){
   if(p[0]==='procurement-links'){
    if(method==='GET'&&p.length===1){const managed=listProcurementLinks(db,s,user),scope=catalogueScope(db,s,'i.');
     const items=db.prepare('SELECT i.id,i.name,i.brand,i.base_unit,i.pack_quantity,i.pack_unit,i.each_quantity,i.each_unit,i.pack_type,i.supplier_sku,i.pack_cost_minor,i.currency,i.active,s.name supplier FROM food_ingredients i LEFT JOIN purchasing_suppliers s ON s.id=i.supplier_id WHERE i.active=1 AND '+scope.sql+' ORDER BY i.name COLLATE NOCASE,i.id').all(...scope.args);
-    return respond(res,200,{links:managed,items:localizedStockItems(db,user,items)})}
+    return respond(res,200,{links:managed,items:localizedStockItems(db,user,items),activationAllowed:procurementActivationAllowed(s)})}
    if(method==='PUT'&&p.length===2){if(b.sourceItemId!==p[1])fail(400,'Choose the matching source item.');return respond(res,200,{link:saveProcurementLink(db,s,user,b,{disable:b.active===false})})}
    fail(405,'This procurement link action is unavailable.');
   }
