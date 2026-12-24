@@ -44,7 +44,11 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  with tempfile.TemporaryDirectory(prefix='v5-offline-close-') as native_dist:
   run('node','node_modules/vite/bin/vite.js','build','--base=./','--outDir',native_dist,env={**os.environ,'VITE_API_BASE':'/v5-test/api','VITE_NATIVE_APP':'1'})
   run('node','qa/offline-shift-close.e2e.mjs',env={**os.environ,'OFFLINE_QA_DIST':native_dist})
- for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})
+ visual_gate_failures=[]
+ for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
+  try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})
+  except subprocess.CalledProcessError:visual_gate_failures.append(base)
+ if visual_gate_failures:sys.exit('BLOCKED: UI release gate failed for '+', '.join(visual_gate_failures)+'. Review artifacts before changing baselines.')
  if state()!=tested:sys.exit('BLOCKED: source or built artifacts changed while tests were running.')
  result.write_text(json.dumps({'status':'PASS','testedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'state':state()},indent=2)+'\n')
  print('PASS: release gate; attestation saved for exact source and build bytes')
