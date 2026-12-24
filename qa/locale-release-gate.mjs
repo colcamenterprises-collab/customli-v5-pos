@@ -10,6 +10,6 @@ try{
  server=spawn(process.execPath,['node_modules/vite/bin/vite.js','--host','127.0.0.1','--port','4173','--strictPort'],{cwd:root,env,stdio:'inherit'});
  let ready=false;for(let i=0;i<80;i++){if(server.exitCode!==null)throw Error('Locale POS server stopped');try{if((await fetch(env.LOCALE_QA_BASE)).ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,250))}
  if(!ready)throw Error('Locale POS server did not start');
- for(const file of ['native-auth-print-language.test.mjs','locale-pos.test.mjs','menu-translations.e2e.mjs','discount-language.e2e.mjs'])run('qa/'+file);
+ for(const file of ['native-auth-print-language.test.mjs','native-printer-language.test.mjs','locale-pos.test.mjs','menu-translations.e2e.mjs','discount-language.e2e.mjs'])run('qa/'+file);
  console.log('PASS POS locale release checks');
 }finally{if(server&&server.exitCode===null){server.kill('SIGTERM');await once(server,'close')}rmSync(temp,{recursive:true,force:true})}
