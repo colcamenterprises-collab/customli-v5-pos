@@ -37,7 +37,15 @@ export function migratePurchasing(db){
  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS purchasing_supplier_sku ON food_ingredients(supplier_id,supplier_sku) WHERE supplier_id IS NOT NULL AND supplier_sku<>'';
  CREATE UNIQUE INDEX IF NOT EXISTS purchasing_supplier_product ON food_ingredients(supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE supplier_id IS NOT NULL;
  CREATE INDEX IF NOT EXISTS purchasing_category ON food_ingredients(category_id,active);`);
- for(const value of defaults)db.prepare('INSERT OR IGNORE INTO purchasing_categories(id,name,recipe_eligible) VALUES(?,?,?)').run(randomUUID(),value,['Admin','Cleaning'].includes(value)?0:1);
+ // Seed once, never on every restart. Renamed/deleted categories, even an intentionally
+ // empty catalogue, must remain the tenant's choice. Existing catalogues are left intact.
+ db.exec('CREATE TABLE IF NOT EXISTS purchasing_catalogue_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+ if(!db.prepare("SELECT 1 FROM purchasing_catalogue_meta WHERE key='defaults_seeded'").get()){
+  db.exec('BEGIN IMMEDIATE');try{
+   if(!db.prepare('SELECT 1 FROM purchasing_categories LIMIT 1').get())for(const value of defaults)db.prepare('INSERT OR IGNORE INTO purchasing_categories(id,name,recipe_eligible) VALUES(?,?,?)').run(randomUUID(),value,['Admin','Cleaning'].includes(value)?0:1);
+   db.prepare("INSERT INTO purchasing_catalogue_meta VALUES('defaults_seeded','1')").run();db.exec('COMMIT');
+  }catch(e){db.exec('ROLLBACK');throw e}
+ }
  db.prepare("UPDATE food_ingredients SET last_updated=substr(updated_at,1,10) WHERE last_updated IS NULL").run();
 }
 
@@ -54,6 +62,15 @@ function tenantCurrency(db){
  return process.env.V5_CURRENCY||'THB';
 }
 const getItem=(db,id)=>db.prepare(itemQuery+' WHERE i.id=?').get(id);
+function getAvailabilityItem(db,user,id){
+ const hasTenant=db.prepare('PRAGMA table_info(food_ingredients)').all().some(column=>column.name==='tenant_id');
+ if(!hasTenant)return getItem(db,id); // dedicated pre-tenant database
+ const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID;
+ if(!tenant)error(403,'Restaurant identity required.');
+ const ownsLegacy=process.env.PLATFORM_TENANT_ID===tenant;
+ const condition=ownsLegacy?'(i.tenant_id=? OR i.tenant_id IS NULL)':'i.tenant_id=?';
+ return db.prepare(itemQuery+' WHERE i.id=? AND '+condition).get(id,tenant);
+}
 const norm=value=>String(value??'').trim().toLocaleLowerCase();
 function match(db,row){
  let found=null;
@@ -96,20 +113,31 @@ export function handlePurchasing(url,method,res,db,user,body){
   if(user.permissions?!user.permissions.has('operations.purchasing'):user.role!=='Owner')error(403,'Purchasing access is required.');
   if(user.tenantId&&process.env.PLATFORM_TENANT_ID&&user.tenantId!==process.env.PLATFORM_TENANT_ID)error(403,'This restaurant is unavailable.');
   const p=path.slice('/purchasing'.length).split('/').filter(Boolean),b=body||{};
-  if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db)});return true}
+  if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db),canManageCategories:user.role==='Owner'});return true}
   if(p[0]==='categories'||p[0]==='suppliers'){
    const categories=p[0]==='categories',table=categories?'purchasing_categories':'purchasing_suppliers';
    if(method==='GET'){send(res,200,{[p[0]]:db.prepare(`SELECT * FROM ${table} ORDER BY name COLLATE NOCASE`).all()});return true}
+   if(categories&&user.role!=='Owner')error(403,'Owner access is required to manage purchasing categories.');
+   if(categories&&method==='DELETE'&&p[1]&&p.length===2){
+    db.exec('BEGIN IMMEDIATE');try{
+     if(!db.prepare('SELECT id FROM purchasing_categories WHERE id=?').get(p[1]))error(404,'Record not found.');
+     if(db.prepare('SELECT 1 FROM food_ingredients WHERE category_id=? LIMIT 1').get(p[1]))error(409,'Reassign all purchasing items in this category before deleting it.');
+     db.prepare('DELETE FROM purchasing_categories WHERE id=?').run(p[1]);audit(db,user,'categories',p[1],'deleted');db.exec('COMMIT');
+    }catch(e){db.exec('ROLLBACK');throw e}
+    send(res,200,{ok:true});return true;
+   }
    if(!['POST','PATCH'].includes(method))error(405,'This action is unavailable.');
    const value=name(b.name,categories?'category name':'supplier name');let id=p[1]||randomUUID();
-   if(method==='PATCH'&&!db.prepare(`SELECT id FROM ${table} WHERE id=?`).get(id))error(404,'Record not found.');
-   const active=b.active===false||b.active===0?0:1;
+   const before=method==='PATCH'?db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id):null;
+   if(method==='PATCH'&&!before)error(404,'Record not found.');
+   const activeInput=categories?b.active??before?.active:b.active;
+   const active=activeInput===false||activeInput===0?0:1;
    if(categories){
-    const eligible=b.recipeEligible===false||b.recipeEligible===0?0:1;
+    const eligibleInput=b.recipeEligible??before?.recipe_eligible;
+    const eligible=eligibleInput===false||eligibleInput===0?0:1;
     if(method==='POST')db.prepare('INSERT INTO purchasing_categories(id,name,active,recipe_eligible) VALUES(?,?,?,?)').run(id,value,active,eligible);
     else db.prepare('UPDATE purchasing_categories SET name=?,active=?,recipe_eligible=? WHERE id=?').run(value,active,eligible,id);
    }else{
-    const before=method==='PATCH'?db.prepare('SELECT * FROM purchasing_suppliers WHERE id=?').get(id):null;
     const details=[value,optional(b.contactName??before?.contact_name,120),optional(b.email??before?.email,200),optional(b.phone??before?.phone,80),optional(b.website??before?.website,500),active];
     if(details[2]&&!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(details[2]))error(400,'Enter a valid supplier email.');
     if(details[4]){try{const url=new URL(details[4]);if(!['http:','https:'].includes(url.protocol))throw Error()}catch{error(400,'Enter a valid supplier website URL.')}}
@@ -179,6 +207,18 @@ export function handlePurchasing(url,method,res,db,user,body){
   }
   if(p[0]==='items'&&method==='POST'&&!p[1]){const item=atomicSave(db,user,b);send(res,201,{item});return true}
   if(p[0]==='items'&&p[1]){
+   // Availability is a catalogue flag, not a price or recipe edit. Permit exact status-only
+   // updates even when a legacy item has a retired category or other obsolete metadata.
+   // Resolve ownership inside the write lock; NULL legacy rows belong only to this process's tenant.
+   if(method==='PATCH'&&Object.keys(b).length===1&&Object.hasOwn(b,'active')){
+    if(![true,false,0,1].includes(b.active))error(400,'Choose a valid active status.');
+    const active=Number(!!b.active);let item;db.exec('BEGIN IMMEDIATE');try{
+     const existing=getAvailabilityItem(db,user,p[1]);if(!existing)error(404,'Item not found.');
+     if(active!==existing.active){db.prepare('UPDATE food_ingredients SET active=?,updated_at=? WHERE id=?').run(active,stamp(),existing.id);audit(db,user,'purchasing_item',existing.id,active?'activated':'deactivated')}
+     item=getAvailabilityItem(db,user,existing.id);db.exec('COMMIT');
+    }catch(e){db.exec('ROLLBACK');throw e}
+    send(res,200,{item});return true;
+   }
    const existing=getItem(db,p[1]);if(!existing)error(404,'Item not found.');
    if(method==='PATCH'){
     const merged={...existing,name:b.name??existing.name,brand:b.brand??existing.brand,supplierId:b.supplierId??existing.supplier_id,supplierSku:b.supplierSku??existing.supplier_sku,supplierProductName:b.supplierProductName??existing.supplier_product_name,supplierUrl:b.supplierUrl??existing.supplier_url,currency:b.currency??existing.currency,categoryId:b.categoryId??existing.category_id,packType:b.packType??existing.pack_type,unitsPerPack:b.unitsPerPack??existing.units_per_pack,eachQuantity:b.eachQuantity??existing.each_quantity,eachUnit:b.eachUnit??existing.each_unit,packQuantity:b.packQuantity??existing.pack_quantity,packUnit:b.packUnit??existing.pack_unit,purchaseCostMinor:b.purchaseCostMinor!==undefined?b.purchaseCostMinor:b.purchaseCost!==undefined?undefined:existing.pack_cost_minor,purchaseCost:b.purchaseCost,lastUpdated:b.lastUpdated??existing.last_updated,notes:b.notes??existing.notes,promotion:b.promotion??existing.promotion,externalId:b.externalId??existing.external_id,sourceBaseUnit:b.sourceBaseUnit??existing.source_base_unit,sourceUnitCost:b.sourceUnitCost??existing.source_unit_cost,equivalenceKey:b.equivalenceKey??existing.equivalence_key,active:b.active??existing.active};
