@@ -163,3 +163,14 @@ test('mapped supplier offer cannot be linked to a new recipe or modifier; canoni
  assert(!db.prepare('SELECT 1 FROM recipe_cost_lines WHERE item_id=?').get('coke-offer'));
  assert(!db.prepare('SELECT 1 FROM food_modifier_ingredients WHERE ingredient_id=?').get('coke-offer'));
 }));
+
+test('PAR eligibility is independent from manual requisitions and mapped offers',()=>fixture((db,call)=>{
+ assert.equal(call('PUT','/items/coke-stock',owner,{countEnabled:false,countUnit:'each',requisitionEnabled:false,frequency:'weekly',par:10,tolerance:2,storage:''}).status,200);
+ assert.equal(call('PUT','/items/milk',owner,{countEnabled:false,countUnit:'ml',requisitionEnabled:false,frequency:'weekly',par:10,tolerance:2,storage:''}).status,200);
+ activate(call);
+ const items=call('GET','/items',staff).body.items;
+ for(const id of ['coke-stock','milk'])assert.equal(items.find(i=>i.id===id).requisition_available,true);
+ const req=reqNew(call);
+ const result=call('PUT','/requisitions/'+req+'/items',staff,{items:[{itemId:'coke-stock',quantity:1,unit:'purchase',expectedProcurementVersion:1},{itemId:'milk',quantity:1,unit:'purchase'}]});
+ assert.equal(result.status,200,JSON.stringify(result));
+}));

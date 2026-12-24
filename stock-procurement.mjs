@@ -110,7 +110,6 @@ export function saveProcurementLink(db,s,user,body,{disable=false}={}){
    const active=links(db,s).filter(l=>l.source_item_id!==id);
    if(active.some(l=>l.inventory_item_id===source.id||l.source_item_id===inventory.id))bad(409,'Chained or cyclic procurement links are not allowed.');
    if(kind==='offer'&&active.some(l=>l.kind==='offer'&&l.inventory_item_id===inventory.id))bad(409,'An active preferred supplier offer is already linked to this inventory item.');
-   if(db.prepare('SELECT 1 FROM stock_item_policies WHERE tenant_id=? AND location_id=? AND item_id=? AND requisition_enabled=0').get(s.tenant,s.location,inventory.id))bad(409,'The target inventory item is disabled for requisitions.');
    sourceRefCheck(db,s,source.id,kind);
    const confirmed=body.confirmedItemsPerPack??null;
    if(kind==='offer'){
@@ -144,7 +143,7 @@ const state=(db,s,id,index)=>{const lookup=index||catalogueLinks(db,s);return {h
 export function newRequisitionTerms(db,s,inventory,legacySnapshot,{directPurchase=false,index}={}){
  const {hidden,offer}=state(db,s,inventory.id,index);
  if(hidden)bad(409,'This item is linked to another purchasing entry. Choose the inventory entry.');
- if(!directPurchase&&db.prepare('SELECT 1 FROM stock_item_policies WHERE tenant_id=? AND location_id=? AND item_id=? AND requisition_enabled=0').get(s.tenant,s.location,inventory.id))bad(409,'This item is disabled for requisitions.');
+ // requisition_enabled controls automatic PAR suggestions, never the manual picker.
  if(!offer)return directPurchase?null:legacySnapshot(db,inventory);
  const source=scoped(db,s,offer.source_item_id),owned=scoped(db,s,inventory.id);
  verifySupplier(db,source.supplier_id);sourceRefCheck(db,s,source.id,'offer');
@@ -161,7 +160,6 @@ export function assertCountTarget(db,s,id){if(state(db,s,id).hidden)bad(409,'Thi
 export function requisitionDisplay(db,s,row,legacySnapshot,index){
  const blocked={requisition_available:false};
  try{
-  if(row.requisition_enabled===0)return blocked;
   const mapped=state(db,s,row.id,index);if(mapped.hidden)return {...blocked,procurement_source_hidden:true};
   if(!mapped.offer)return {requisition_available:true};
   const snap=newRequisitionTerms(db,s,scoped(db,s,row.id),legacySnapshot,{index});
