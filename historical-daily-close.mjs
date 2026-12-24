@@ -1,5 +1,6 @@
 import {readFileSync,statSync} from 'node:fs';
 import {join} from 'node:path';
+import {createHash} from 'node:crypto';
 
 const ROOT='/historical-daily-close';
 const FILE='historical-daily-close-v1.json';
@@ -28,6 +29,48 @@ export function validateHistoricalClose(archive){
   stockIds.add(row.id);stock.set(row.salesId,row);
  }
  return {manifest:archive,sales,stock,sorted:[...sales.values()].sort((a,b)=>sourceDay(b.shiftDate).localeCompare(sourceDay(a.shiftDate))||String(b.submittedAtISO).localeCompare(String(a.submittedAtISO))||a.id.localeCompare(b.id))};
+}
+
+
+// This is a detached view of original form evidence, never a ledger or a total.
+function canonical(value){
+ if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';
+ if(obj(value))return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical(value[k])).join(',')+'}';
+ return JSON.stringify(value);
+}
+const fingerprint=value=>createHash('sha256').update(canonical(value)).digest('hex');
+const scalar=x=>typeof x==='number'&&Number.isFinite(x)||typeof x==='string'?String(x):null;
+function minorFromTHB(value){
+ const text=scalar(value)?.trim(),m=text?.match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);
+ if(!m)return null;
+ if(m[2].length>24)return null;
+ const n=BigInt(m[2])*100n+BigInt((m[3]||'').padEnd(2,'0'));
+ return n<=BigInt(Number.MAX_SAFE_INTEGER)?Number(m[1]?-n:n):null;
+}
+export function historicalExpenseRows(a){
+ const activePerDay=new Map();
+ const day=row=>row.shift_date||sourceDay(row.shiftDate);
+ for(const row of a.sorted)if(row.deletedAt==null)activePerDay.set(day(row),(activePerDay.get(day(row))||0)+1);
+ const rows=[];
+ for(const form of a.sorted){
+  const p=form.payload, revision=fingerprint(p),date=day(form);
+  for(const [kind,group] of [['expenses','expense'],['shiftExpenses','expense'],['wages','wage'],['staffWages','wage'],['otherPayments','other']]){
+   const entries=p[kind];if(!Array.isArray(entries))continue;
+   const aliases=group==='expense'?['expenses','shiftExpenses']:group==='wage'?['wages','staffWages']:[kind];
+   const aliasAmbiguous=aliases.filter(k=>Array.isArray(p[k])&&p[k].length).length>1;
+   entries.forEach((raw,i)=>{
+    const e=obj(raw)?raw:{},rowHash=fingerprint(raw),amount=e.cost??e.amount;
+    const conflict=e.cost!=null&&e.amount!=null&&(minorFromTHB(e.cost)===null||minorFromTHB(e.amount)===null||minorFromTHB(e.cost)!==minorFromTHB(e.amount));
+    rows.push({source_key:[form.id,kind,i+1,rowHash].join(':'),source_form:form.id,source_array:kind,source_ordinal:i+1,source_revision:revision,source_row_sha256:rowHash,
+     receipt_date:date,form_archived:form.deletedAt!=null,alias_ambiguous:aliasAmbiguous,multiple_active_forms:(activePerDay.get(date)||0)>1,date_conflict:!!form.shift_date&&form.shift_date!==sourceDay(form.shiftDate),
+     category:group==='wage'?'Wages':scalar(e.category??e.type)??(group==='other'?'Other payment':'Expense'),
+     supplier:scalar(group==='wage'?(e.person??e.staff??e.employee??e.name):(e.shop??e.supplier))??'',
+     description:scalar(group==='wage'?(e.type??e.description??e.name):(e.item??e.description??e.name))??'',
+     amount_minor:conflict?null:minorFromTHB(amount),amount_source:scalar(amount),amount_conflict:conflict});
+   });
+  }
+ }
+ return rows.sort((x,y)=>y.receipt_date.localeCompare(x.receipt_date)||x.source_form.localeCompare(y.source_form)||x.source_array.localeCompare(y.source_array)||x.source_ordinal-y.source_ordinal);
 }
 
 const summarize=(row,stock)=>({
@@ -67,6 +110,14 @@ export function createHistoricalCloseHandler({dir,scope}){
    // Use authenticated tenant and configured location only, never query parameters.
    if(!tenant||!location||user.tenantId!==tenant)throw missing('Historical forms are not installed at this location.');
    const a=load(tenant,location);
+
+   if(path===ROOT+'/expenses'){
+    const from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'',page=Number(url.searchParams.get('page')||'1'),size=100;
+    const archived=url.searchParams.get('archived')||'0';
+    if(!validDay(from)||!validDay(to)||from>to||!['0','1'].includes(archived)||!Number.isSafeInteger(page)||page<1||page>10000)return send(res,400,{message:'Choose valid historical expense filters.'});
+    const all=historicalExpenseRows(a),filtered=all.filter(row=>row.receipt_date>=from&&row.receipt_date<=to&&(archived==='1'||!row.form_archived));
+    return send(res,200,{source:a.manifest.source,first_date:all.at(-1)?.receipt_date??null,last_date:all[0]?.receipt_date??null,results:filtered.length,page,pageSize:size,rows:filtered.slice((page-1)*size,page*size)});
+   }
    if(path!==ROOT){
     const id=path.slice(ROOT.length+1);
     if(!ID.test(id)||!a.sales.has(id))throw missing('Historical form not found.');

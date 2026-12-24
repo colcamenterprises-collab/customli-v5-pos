@@ -1,3 +1,4 @@
+import {localizedStockItems} from './menu-translations.mjs';
 import {randomUUID} from 'node:crypto';
 
 const defaults=['Fresh Food','Frozen Food','Shelf Items','Beverages','Packaging','Admin','Cleaning'];
@@ -171,7 +172,7 @@ export function handlePurchasing(url,method,res,db,user,body){
    send(res,200,{ok:true,created:proposals.filter(p=>p.action==='create').length,updated:proposals.filter(p=>p.action==='update').length,atomic:true});return true;
   }
   if(p[0]==='items'&&p.length===1&&method==='GET'){
-   const items=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all();send(res,200,{items});return true;
+   const items=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all();send(res,200,{items:localizedStockItems(db,user,items)});return true;
   }
   if(p[0]==='items'&&p[1]&&p[2]==='history'&&method==='GET'){
    if(!getItem(db,p[1]))error(404,'Item not found.');send(res,200,{history:db.prepare('SELECT * FROM purchasing_price_history WHERE item_id=? ORDER BY recorded_at DESC').all(p[1])});return true;

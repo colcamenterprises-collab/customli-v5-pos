@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';import {chromium} from '@playwright/test';
+const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH,args:['--no-sandbox','--disable-dev-shm-usage']});
+try{
+ const page=await browser.newPage({viewport:{width:1280,height:900}}),errors=[],mutations=[];
+ page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(()=>sessionStorage.setItem('customli-platform-session','fixture'));
+ const translations=[['product','p1','Burger Special','เบอร์เกอร์พิเศษ'],['category','c1','Burgers','เบอร์เกอร์'],['group','g1','Extras','เพิ่มเติม'],['option','o1','Cheese','ชีส']].map(([kind,id,sourceName,label])=>({kind,id,locale:'th',sourceName,label,revision:1}));
+ await page.route('**/api/**',route=>{
+ const req=route.request(),path=new URL(req.url()).pathname;
+ const json=data=>route.fulfill({json:data});if(req.method()!=='GET')mutations.push({path,body:req.postDataJSON()});
+ if(path.endsWith('/me'))return json({id:'staff',tenantId:'fixture-a',role:'Cashier',username:'Test cashier'});
+ if(path.endsWith('/menu-translations'))return json({translations});
+ if(path.endsWith('/shift'))return json({shift:{id:'shift-a',opening_cash:0,opened_at:'2026-12-23T11:00:00Z'}});
+ if(path.endsWith('/products'))return json([{id:'p1',available:true,active:true,name:'Burger Special',category:'Burgers',price:15000}]);
+ if(path.endsWith('/categories'))return json([{id:'c1',name:'Burgers'}]);
+ if(path.endsWith('/sales-channels'))return json([{id:'in-store',name:'In-store',kind:'direct',active:true}]);
+ if(path.endsWith('/sales-channels/prices'))return json({prices:[]});
+ if(path.endsWith('/food-model/recipes'))return json({recipes:[]});
+ if(path.endsWith('/modifier-groups'))return json([{id:'g1',name:'Extras',min_select:0,max_select:2,options:[{id:'o1',name:'Cheese',price_minor:1000,default_quantity:1}]}]);
+ if(path.endsWith('/discount-catalog'))return json([]);
+ if(path.endsWith('/orders')&&req.method()==='POST')return json({id:'r1',receipt_number:'1',total:16000,items:[]});
+ return json([]);
+ });
+ await page.goto((process.env.LOCALE_QA_BASE||'http://127.0.0.1:4173')+'/');
+ await page.getByText('Burger Special',{exact:true}).first().waitFor();
+ await page.getByLabel('Language').selectOption('th');
+ await page.getByRole('heading',{name:'เบอร์เกอร์พิเศษ',exact:true}).waitFor();
+ await page.getByRole('heading',{name:'เบอร์เกอร์',exact:true}).waitFor();
+ await page.locator('article.product button').last().click();
+ const dialog=page.getByRole('dialog');await dialog.getByText('ชีส',{exact:true}).waitFor();
+ await dialog.getByRole('button',{name:'Add Cheese'}).click();
+ await dialog.locator('textarea').fill('Keep original notes');
+ await dialog.locator('footer button').click();
+ await page.getByPlaceholder('เงินสดที่รับ (THB)').fill('200');
+ assert.equal(await page.getByText('ชีส',{exact:false}).count()>0,true);
+ await page.getByLabel('ภาษา').selectOption('en');
+ await page.getByText('Burger Special',{exact:true}).first().waitFor();
+ assert.equal(await page.getByPlaceholder('Cash received (THB)').inputValue(),'200');
+ assert.equal(await page.locator('input[aria-label="Notes for Burger Special"]').inputValue(),'Keep original notes');
+ assert.deepEqual(mutations,[]);
+ assert.deepEqual(errors,[]);
+ console.log('PASS real POS menu/category/modifier translations; checkout cart, notes and cash draft preserved across languages, no write.');
+}finally{await browser.close()}

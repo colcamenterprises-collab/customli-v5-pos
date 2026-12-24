@@ -8,7 +8,7 @@ const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=
  '.json':'application/json','.png':'image/png','.webp':'image/webp','.jpg':'image/jpeg','.svg':'image/svg+xml',
  '.woff2':'font/woff2','.woff':'font/woff','.ico':'image/x-icon'};
 const normalize=s=>s.replace(/\s+/g,' ').trim();
-export async function verifyPairedDashboard({dist,base,token,scope,shift,price,openLatest=false}){
+export async function verifyPairedDashboard({dist,base,token,scope,shift,price,openLatest=false,setFixtureTimezone,resetFixtureQuota}){
  const root=path.resolve(dist);assert(existsSync(path.join(root,'index.html')),'Dashboard production build missing');
  const {chromium}=await import(process.env.CI_INTELLIGENCE_PLAYWRIGHT_MODULE||'@playwright/test');
  const calls=[],pnlCalls=[],errors=[];
@@ -198,6 +198,52 @@ export async function verifyPairedDashboard({dist,base,token,scope,shift,price,o
   assert(pnlCalls.some(c=>c.status===200&&(c.response.data||c.response)?.scope?.shift_id===shift.id),'No actual exact-shift P&L response');
   await page.setViewportSize({width:390,height:844});
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+  assert.deepEqual(pageErrors,[]);assert.deepEqual(errors,[]);
+  if(setFixtureTimezone){
+   // Start with an actual unsupported ledger on a cold Ask page. The same
+   // notice must appear on Briefing, with no new data calls or retry controls.
+   resetFixtureQuota?.();setFixtureTimezone('Europe/London');
+   await page.goto(origin+'/v5-dashboard/#intelligence-ask');await page.reload();
+   const notice=page.locator('[aria-label="Kitchen Intelligence ledger status"]');
+   const assertNotice=async()=>{
+    await notice.getByRole('alert').waitFor();
+    assert(await notice.getByText('Kitchen Intelligence is not yet supported for this restaurant',{exact:true}).isVisible());
+    assert(await notice.getByText(/Thai baht \(THB\) and Bangkok time/).isVisible());
+    assert.equal(await page.getByRole('button',{name:'Refresh Intelligence'}).count(),0);
+    assert.equal(await page.getByRole('region',{name:'Key figures'}).count(),0);
+    assert.equal(await page.getByRole('region',{name:'Business assistant'}).count(),0);
+   };
+   await assertNotice();assert(calls.some(c=>c.relative==='/intelligence/briefing'&&c.status===422));
+   let baseline=noDataCalls();
+   await navigate('Kitchen Intelligence','Briefing');await assertNotice();
+   await navigate('Kitchen Intelligence','Ask My Business');await assertNotice();
+   await page.waitForTimeout(250);
+   assert.equal(noDataCalls(),baseline,'Unsupported intelligence must not loop when switching views');
+   // Ordinary pages must still load (the Home remains read-free).
+   const expandHome=page.getByRole('button',{name:'Expand sidebar'});if(await expandHome.isVisible())await expandHome.click();await page.getByRole('button',{name:'Home',exact:true}).click();await page.getByRole('heading',{name:'Home',exact:true}).waitFor();
+   assert.equal(await notice.count(),0);assert.equal(noDataCalls(),baseline);
+   await navigate('Reporting','Profit & loss');await page.getByRole('heading',{name:'Provisional operating profit'}).waitFor();
+   assert.equal(await notice.count(),0);assert.equal(noDataCalls(),baseline);
+   // Restore the supported fixture and test a later scope change separately
+   // through shift-list 422, then through actual Ask 422 after a valid answer.
+   setFixtureTimezone('Asia/Bangkok');await page.goto(origin+'/v5-dashboard/#intelligence-briefing');await page.reload();await figures.waitFor();
+   setFixtureTimezone('Europe/London');await period('Choose a shift');await assertNotice();
+   assert(calls.some(c=>c.relative==='/intelligence/shifts'&&c.status===422));
+   baseline=noDataCalls();await navigate('Kitchen Intelligence','Ask My Business');await assertNotice();assert.equal(noDataCalls(),baseline);
+   setFixtureTimezone('Asia/Bangkok');await page.goto(origin+'/v5-dashboard/#intelligence-ask');await page.reload();
+   const chat=page.getByRole('region',{name:'Business assistant'});
+   await chat.getByRole('textbox',{name:'Your question'}).fill('How many orders and what were net sales?');
+   await chat.getByRole('button',{name:'Ask',exact:true}).click();
+   await chat.getByText(/Orders: 1/).waitFor({timeout:15000});
+   setFixtureTimezone('Europe/London');
+   await chat.getByRole('textbox',{name:'Your question'}).fill('How did sales perform?');await chat.getByRole('button',{name:'Ask',exact:true}).click();
+   await assertNotice();assert(calls.some(c=>c.relative==='/intelligence/ask'&&c.status===422));
+   baseline=noDataCalls();await navigate('Kitchen Intelligence','Briefing');await assertNotice();assert.equal(noDataCalls(),baseline);
+   assert.equal(await page.getByText(/Orders: 1/).count(),0,'Prior answer must not persist after unsupported scope is found');
+   await overflow();
+   setFixtureTimezone('Asia/Bangkok');
+   console.log('PASS real browser/API unsupported-ledger notice on briefing, shift-list and Ask; no retry or stale data, view changes and ordinary reporting remain available');
+  }
   assert.deepEqual(pageErrors,[]);assert.deepEqual(errors,[]);
   await page.close();
   console.log('PASS paired actual monthly P&L through real POS API: custom two months, exact period/current-month sales and zero in prior month CSV, actual single shift, provisional costs, chart and phone overflow');

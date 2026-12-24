@@ -30,6 +30,7 @@ try{
  // No third-party fonts or network content in reference screenshots.
  await context.route('**/*',r=>r.request().url().startsWith(origin)||r.request().url().startsWith('data:')?r.continue():r.abort());
  const page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+ const visualFailures=[];
  const snapshot=async(name)=>{
   await page.evaluate(async()=>{await document.fonts.ready;await Promise.all([...document.images].map(i=>i.decode().catch(()=>{})))});
   const current=await page.screenshot({animations:'disabled',caret:'hide',path:path.join(output,name+'.png')});const reference=path.join(refs,name+'.png');
@@ -37,7 +38,7 @@ try{
   assert(existsSync(reference),'Missing reviewed reference '+name);
   const a=await sharp(current).ensureAlpha().raw().toBuffer({resolveWithObject:true}),b=await sharp(reference).ensureAlpha().raw().toBuffer({resolveWithObject:true});assert.deepEqual(a.info,b.info,'Screenshot dimensions changed: '+name);
   let changed=0;const diff=Buffer.alloc(a.data.length);for(let i=0;i<a.data.length;i+=4){const bad=Math.max(...[0,1,2].map(c=>Math.abs(a.data[i+c]-b.data[i+c])))>24;if(bad)changed++;diff[i]=bad?255:0;diff[i+3]=255}
-  const ratio=changed/(a.info.width*a.info.height);if(ratio>0.001){await sharp(diff,{raw:a.info}).png().toFile(path.join(output,name+'-diff.png'));throw Error(name+': visual change '+(ratio*100).toFixed(3)+'% exceeds 0.1%; inspect actual/reference/diff, do not auto-update baselines')}
+  const ratio=changed/(a.info.width*a.info.height);if(ratio>0.001){await sharp(diff,{raw:a.info}).png().toFile(path.join(output,name+'-diff.png'));visualFailures.push(name+': visual change '+(ratio*100).toFixed(3)+'% exceeds 0.1%; inspect actual/reference/diff, do not auto-update baselines')}
  };
  const bounds=async()=>{
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Page overflows horizontally');
@@ -206,5 +207,5 @@ try{
  assert.equal(delivery.partner_item_discount,2000);
  assert.equal(delivery.total-delivery.discount_total,10000);
  console.log('PASS item notes, identical items, quantity, removal, Clear All, Cash/QR/partner receipt history, reconciliation, and tablet orientations');
- assert.deepEqual(errors,[]);console.log(JSON.stringify({status:'PASS',base,snapshots:7,isolatedDatabase:true,hardwareValidated:false}));
+ assert.deepEqual(errors,[]);if(visualFailures.length)throw Error('Visual baseline review required:\n'+visualFailures.join('\n'));console.log(JSON.stringify({status:'PASS',base,snapshots:7,isolatedDatabase:true,hardwareValidated:false}));
 }finally{await browser?.close();await new Promise(r=>web.close(r));if(api.exitCode===null){api.kill();await new Promise(r=>api.once('exit',r))}await fixture.close();rmSync(data,{recursive:true,force:true})}

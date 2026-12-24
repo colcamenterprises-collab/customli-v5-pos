@@ -16,13 +16,15 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   const has = key => permissions.has(key);
   const read = method === 'GET' || method === 'HEAD';
   if (mode === 'CDS') {
-    return has('applications.cds') && read && ['/me', '/display', '/display/terminals'].includes(path);
+    return has('applications.cds') && read && ['/me', '/display', '/display/terminals', '/language-policy'].includes(path);
   }
   const pos = has('applications.pos');
   const dashboard = mode !== 'POS' && has('applications.dashboard');
   if (read && path.startsWith('/stock-control/shift/') && has('operations.closing.checklist')) return true;
   if (!pos && !dashboard) return false;
   if (path === '/me' || path === '/logout') return true;
+  if (path === '/menu-translations') return read && pos;
+  if (path === '/menu-translations/editor') return false;
 
   if (path === '/display' || path === '/display/revision') {
     return pos && (read || method === 'POST') &&

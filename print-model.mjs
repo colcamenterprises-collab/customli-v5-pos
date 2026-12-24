@@ -1,4 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
+import {receiptLanguagePacks} from './receipt-language.mjs';
 export const purposes=['cashier','customer','payment','kitchen','packing','delivery','summary_label','package_label'];
 export const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 export const hash=x=>createHash('sha256').update(typeof x==='string'?x:JSON.stringify(x)).digest('hex');
@@ -17,6 +18,13 @@ export function validateTemplate(t){
  for(const k of ['name','businessName','address','phone','taxId','header','footer','marketingUrl','marketingCaption','logoAsset','paymentAsset','timezone','logoPosition','campaignStart','campaignEnd']){out[k]=String(t[k]??out[k]).trim();if(out[k].length>(['header','footer','address'].includes(k)?500:250))fail(400,'Shorten '+k+'.');if(/[\x00-\x08\x0b-\x1f]/.test(out[k]))fail(400,'Remove control characters.');}
  try{new Intl.DateTimeFormat('en',{timeZone:out.timezone})}catch{fail(400,'Choose a valid time zone.');}
  if(t.purpose==='customer'&&[2,3].includes(t.receiptLayoutVersion))out.receiptLayoutVersion=t.receiptLayoutVersion;
+ // Receipt output language is independent of the operator UI, and belongs to
+ // the immutable customer template version, never the printer policy or order.
+ if(t.receiptLocale!==undefined&&t.receiptLocale!==null&&t.receiptLocale!==''){
+  if(t.purpose!=='customer'||t.receiptLayoutVersion!==3||!(t.receiptLocale==='en'||(typeof t.receiptLocale==='string'&&Object.hasOwn(receiptLanguagePacks,t.receiptLocale))))fail(400,'Choose a supported customer receipt language.');
+  if(t.receiptLocale!=='en')out.receiptLocale=t.receiptLocale;
+ }
+
  out.stylePreset=['promotional','minimalist','editorial'].includes(t.stylePreset)?t.stylePreset:'editorial';
  out.logoSize=['small','medium','large'].includes(t.logoSize)?t.logoSize:'small';
  out.marketingUrl=normalizeMarketingUrl(out.marketingUrl);

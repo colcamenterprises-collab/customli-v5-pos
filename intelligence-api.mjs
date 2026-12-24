@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 
 const PERIODS=new Set(['latest-shift','today','yesterday','7d','month','lastMonth','custom']);
-const INPUT_FIELDS=new Set(['period','fromTime','toTime','shiftId']);
+const INPUT_FIELDS=new Set(['period','fromTime','toTime','shiftId','locale']);
 const MINUTE=60_000,DAY=86_400_000,MAX_RANGE=366*DAY;
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status});};
 function timestamp(v){
@@ -25,6 +25,7 @@ export function parseIntelligenceRequest({url,method,body}){
  const period=input.period??'latest-shift';
  if(typeof period!=='string'||!PERIODS.has(period))fail(400,'Choose a supported reporting period.');
  const result={period};
+ if(input.locale!==undefined){if(typeof input.locale!=='string'||!['en','th'].includes(input.locale))fail(400,'Choose a supported reporting language.');result.locale=input.locale;}
  if(input.shiftId!==undefined){
   if(typeof input.shiftId!=='string'||!/^[A-Za-z0-9._-]{1,128}$/.test(input.shiftId)||period!=='latest-shift')fail(400,'Choose a valid exact shift.');
   result.shiftId=input.shiftId;
@@ -76,7 +77,7 @@ function finish(db,scope,id,status,outcome,now){
 // is registered. Adding a paid provider requires actual approved spend limits.
 export function deterministicProvider({buildBriefing,answerQuestion}){
  if(typeof buildBriefing!=='function'||typeof answerQuestion!=='function')throw new Error('Intelligence engine is unavailable.');
- return Object.freeze({id:'deterministic',paidCostMinor:0,briefing:s=>buildBriefing(s),ask:(s,q)=>answerQuestion(s,q)});
+ return Object.freeze({id:'deterministic',paidCostMinor:0,briefing:(s,locale)=>buildBriefing(s,locale),ask:(s,q,locale)=>answerQuestion(s,q,locale)});
 }
 async function loadModules(){
  const [data,insights]=await Promise.all([import('./intelligence-data.mjs'),import('./intelligence-insights.mjs')]);
@@ -175,7 +176,7 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
    const {buildIntelligenceSnapshot,provider}=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
    requireEnabled(db,scope,entitlement,disabled);
    verifyProvider(provider);
-   const {question,...params}=request;
+   const {question,locale,...params}=request;
    const snapshot={...await buildIntelligenceSnapshot({db,user,tenantId,locationId,...params,settlementReader,now:new Date(started)}),tenantId,locationId};
    requireEnabled(db,scope,entitlement,disabled);
    const status=snapshotStatus(snapshot);
@@ -185,10 +186,10 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
    const base={period,currency,sources,mode:provider.id,status,initialBriefing:initial?{status:initial.outcome,generatedAt:initial.generated_at?new Date(initial.generated_at).toISOString():null}:null,cost:{currency:'USD',paidUsageMinor:0,paidEnabled:false},requestId:id};
    let response,outcome=status;
    if(action==='briefing'){
-    const result=verifyBriefing(await provider.briefing(snapshot));
+    const result=verifyBriefing(await provider.briefing(snapshot,locale));
     response={...base,metrics,comparisons,channels,paymentVariances,menu,stock,purchasing,missing,summary:result.summary,alerts:result.alerts,recommendations:result.recommendations};
    }else{
-    const result=await provider.ask(snapshot,question);
+    const result=await provider.ask(snapshot,question,locale);
     if(typeof result?.answer!=='string'||!Array.isArray(result.evidence))throw new Error('Invalid answer.');
     const unsupported=result.unsupported===true;
     if(unsupported)outcome='unsupported';

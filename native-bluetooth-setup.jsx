@@ -1,8 +1,9 @@
+import {LocaleText,useLocale} from './locale-ui.jsx';
 import React,{useEffect,useState} from 'react';
 import {bluetoothAvailable,readPrinter,savePrinter,scanPrinters,listPairedPrinters,pairPrinter,sendTestPrint,nativePrintJobs,syncPrinter} from './native-bluetooth.mjs';
 import styles from './native-bluetooth.module.css';
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-export default function NativeBluetoothSetup({onClose,request}){
+export default function NativeBluetoothSetup({onClose,request}){const {t}=useLocale();
  const [syncing,setSyncing]=useState(false);
  const [devices,setDevices]=useState([]),[saved,setSaved]=useState(readPrinter),[chosen,setChosen]=useState(readPrinter()?.address||''),[width,setWidth]=useState(readPrinter()?.width||80),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[error,setError]=useState(''),[draft,setDraft]=useState(null),[tested,setTested]=useState(false),[paperConfirmed,setPaperConfirmed]=useState(false),[attentionJobs,setAttentionJobs]=useState([]);
  const native=bluetoothAvailable();
@@ -22,16 +23,16 @@ export default function NativeBluetoothSetup({onClose,request}){
   else setMessage('Printer saved.');
  }catch(e){setError(e.message)}};
  useEffect(()=>{if(saved&&request){syncPrinter(request,saved).catch(()=>{})}},[]);
- return <div className={styles.backdrop} onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><section className={styles.modal} role="dialog" aria-modal="true" aria-label="Bluetooth printer"><header><div><h2>Connect Bluetooth printer</h2></div><button type="button" onClick={onClose} aria-label="Close Bluetooth setup">×</button></header>
- {!native?<div className={styles.notice}><strong>Open the Customli V5 POS Android app on the tablet.</strong><p>Chrome cannot connect to a standard Bluetooth Classic receipt printer. Install the V5 Android app to search and connect directly. There is no gateway or pairing code to enter.</p></div>:<>
-  {attentionJobs.length>0&&<div className={styles.notice}><strong>Check previous prints</strong>{attentionJobs.slice(-3).map(j=><span key={j.id}>{j.receiptNumber?'Receipt #'+j.receiptNumber:j.purpose==='test'?'Test print':'Receipt'} · output uncertain. Check the paper before printing again.</span>)}</div>}
-  {saved&&<div className={styles.saved}><strong>Saved printer</strong><span>{saved.name} · {saved.width} mm</span></div>}
-  <div className={styles.step}><strong>Printer</strong><button type="button" onClick={find} disabled={busy} className={styles.secondary}>{busy?'Searching / connecting…':'Find printers'}</button></div>
+ return <div className={styles.backdrop} onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><section className={styles.modal} role="dialog" aria-modal="true" aria-label={t("Bluetooth printer")}><header><div><h2><LocaleText text={"Connect Bluetooth printer"}/></h2></div><button type="button" onClick={onClose} aria-label={t("Close Bluetooth setup")}>×</button></header>
+ {!native?<div className={styles.notice}><strong><LocaleText text={"Open the Customli V5 POS Android app on the tablet."}/></strong><p><LocaleText text={"Chrome cannot connect to a standard Bluetooth Classic receipt printer. Install the V5 Android app to search and connect directly. There is no gateway or pairing code to enter."}/></p></div>:<>
+  {attentionJobs.length>0&&<div className={styles.notice}><strong><LocaleText text={"Check previous prints"}/></strong>{attentionJobs.slice(-3).map(j=><span key={j.id}>{j.receiptNumber?'Receipt #'+j.receiptNumber:j.purpose==='test'?'Test print':'Receipt'} · output uncertain. Check the paper before printing again.</span>)}</div>}
+  {saved&&<div className={styles.saved}><strong><LocaleText text={"Saved printer"}/></strong><span>{saved.name} · {saved.width} mm</span></div>}
+  <div className={styles.step}><strong><LocaleText text={"Printer"}/></strong><button type="button" onClick={find} disabled={busy} className={styles.secondary}>{busy?'Searching / connecting…':'Find printers'}</button></div>
   <div className={styles.devices}>{devices.map(device=><button type="button" key={device.address} className={chosen===device.address?styles.selected:styles.device} onClick={()=>{setChosen(device.address);setDraft(null);setTested(false);setPaperConfirmed(false)}} disabled={busy}><span><strong>{device.name||'Bluetooth printer'}</strong><small>{device.bonded?'Paired with Android':'Tap to pair'} · {device.address}</small></span><span aria-hidden="true">{chosen===device.address?'●':'○'}</span></button>)}</div>
-  <div className={styles.step}><strong>Paper width</strong><div className={styles.widths}>{[58,80].map(n=><button type="button" key={n} aria-pressed={width===n} className={width===n?styles.active:''} disabled={busy} onClick={()=>{setWidth(n);setDraft(null);setTested(false);setPaperConfirmed(false)}}>{n} mm</button>)}</div></div>
-  <div className={styles.step}><strong>Test printer</strong><div className={styles.actions}><button type="button" className={styles.primary} disabled={busy||!chosen} onClick={connect}>Connect and test</button></div></div>
-  {tested&&<div className={styles.step}><strong>Confirm test</strong><label><input type="checkbox" checked={paperConfirmed} onChange={e=>setPaperConfirmed(e.target.checked)}/> Paper printed correctly</label><button type="button" className={styles.primary} disabled={busy||syncing||!paperConfirmed||!tested||!draft} onClick={save}>Save printer</button></div>}
+  <div className={styles.step}><strong><LocaleText text={"Paper width"}/></strong><div className={styles.widths}>{[58,80].map(n=><button type="button" key={n} aria-pressed={width===n} className={width===n?styles.active:''} disabled={busy} onClick={()=>{setWidth(n);setDraft(null);setTested(false);setPaperConfirmed(false)}}>{n} mm</button>)}</div></div>
+  <div className={styles.step}><strong><LocaleText text={"Test printer"}/></strong><div className={styles.actions}><button type="button" className={styles.primary} disabled={busy||!chosen} onClick={connect}><LocaleText text={"Connect and test"}/></button></div></div>
+  {tested&&<div className={styles.step}><strong><LocaleText text={"Confirm test"}/></strong><label><input type="checkbox" checked={paperConfirmed} onChange={e=>setPaperConfirmed(e.target.checked)}/> <LocaleText text={"Paper printed correctly"}/></label><button type="button" className={styles.primary} disabled={busy||syncing||!paperConfirmed||!tested||!draft} onClick={save}><LocaleText text={"Save printer"}/></button></div>}
  </>}
- {message&&<p className={styles.message} role="status">{message}</p>}{error&&<p className={styles.error} role="alert">{error}</p>}<button type="button" className={styles.done} onClick={onClose}>Done</button>
+ {message&&<p className={styles.message} role="status">{message}</p>}{error&&<p className={styles.error} role="alert">{error}</p>}<button type="button" className={styles.done} onClick={onClose}><LocaleText text={"Done"}/></button>
  </section></div>;
 }

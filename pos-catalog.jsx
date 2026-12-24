@@ -1,14 +1,16 @@
 import React,{useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react';
+import {useLocale} from './locale-ui.jsx';
 import styles from './pos-catalog.module.css';
 
-export default function PosCatalog({categories,products,search,renderProduct}){
+export default function PosCatalog({categories,products,search,renderProduct,displayProduct=p=>p.name,displayCategory=name=>name}){
+ const {t,language}=useLocale();
  const [active,setActive]=useState('All'),[height,setHeight]=useState(500);
  const viewport=useRef(null),navigation=useRef(null),sectionRefs=useRef(new Map()),topSelection=useRef('All');
  const sections=useMemo(()=>{
   const names=[...new Set([...categories.map(c=>c.name),...products.map(p=>p.category||'Uncategorised')])];
   const query=search.trim().toLocaleLowerCase();
-  return names.map(name=>({name,items:products.filter(p=>(p.category||'Uncategorised')===name&&p.name.toLocaleLowerCase().includes(query))})).filter(s=>s.items.length);
- },[categories,products,search]);
+  return names.map(name=>({name,items:products.filter(p=>(p.category||'Uncategorised')===name&&(p.name.toLocaleLowerCase().includes(query)||displayProduct(p).toLocaleLowerCase().includes(query)))})).filter(s=>s.items.length);
+ },[categories,products,search,language,displayProduct]);
  const sectionKey=sections.map(s=>s.name+':'+s.items.map(p=>p.id).join(',')).join('|');
  useLayoutEffect(()=>{
   const size=()=>{if(viewport.current)setHeight(Math.max(180,Math.floor(innerHeight-viewport.current.getBoundingClientRect().top-(matchMedia('(max-width:600px)').matches?80:24))))};
@@ -50,15 +52,15 @@ export default function PosCatalog({categories,products,search,renderProduct}){
   scroller.scrollTo({top,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
  };
  return <div className={styles.catalog}>
-  <nav className={styles.navigation} ref={navigation} aria-label="Menu categories">
-   {['All',...sections.map(s=>s.name)].map(name=><button key={name} type="button" className={styles.category+(active===name?' '+styles.active:'')} aria-current={active===name?'location':undefined} onClick={()=>go(name)}>{name}</button>)}
+  <nav className={styles.navigation} ref={navigation} aria-label={t("Menu categories")}>
+   {['All',...sections.map(s=>s.name)].map(name=><button key={name} type="button" className={styles.category+(active===name?' '+styles.active:'')} aria-current={active===name?'location':undefined} onClick={()=>go(name)}>{name==="All"?t("All"):displayCategory(name)}</button>)}
   </nav>
-  <div className={styles.viewport} ref={viewport} style={{height}} aria-label="Menu items" tabIndex={0}>
-   {sections.map(section=><section className={styles.section} aria-label={section.name} key={section.name} ref={el=>{if(el)sectionRefs.current.set(section.name,el);else sectionRefs.current.delete(section.name)}}>
-    <h2 className={styles.heading}>{section.name}</h2>
+  <div className={styles.viewport} ref={viewport} style={{height}} aria-label={t("Menu items")} tabIndex={0}>
+   {sections.map(section=><section className={styles.section} aria-label={displayCategory(section.name)} key={section.name} ref={el=>{if(el)sectionRefs.current.set(section.name,el);else sectionRefs.current.delete(section.name)}}>
+    <h2 className={styles.heading}>{displayCategory(section.name)}</h2>
     <div className="grid">{section.items.map(renderProduct)}</div>
    </section>)}
-   {!sections.length&&<p className={styles.empty}>No items found.</p>}
+   {!sections.length&&<p className={styles.empty}>{t("No items found.")}</p>}
   </div>
  </div>
 }

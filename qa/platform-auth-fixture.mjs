@@ -3,8 +3,8 @@ import {randomBytes,randomUUID} from 'node:crypto';
 
 export async function startPlatformAuthFixture({locationId=null}={}){
  const accountId=randomUUID(),tenantId=randomUUID(),secret='qa-platform-auth-secret-0123456789',email='qa-owner@example.test',password='QaOnlyPass123',token=randomBytes(32).toString('base64url');
- let active=true,role='Owner',staffAccess=null,verifiedLocationId=locationId;
- const locations=()=>verifiedLocationId?[{id:verifiedLocationId,tenantId}]:undefined;
+ let active=true,role='Owner',staffAccess=null,verifiedLocations=locationId?[{id:locationId,tenantId}]:undefined;
+ const locations=()=>verifiedLocations;
  const json=(res,status,value)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
  const server=http.createServer(async(req,res)=>{
   let body={};try{if(req.method==='POST'){let raw='';for await(const part of req)raw+=part;body=JSON.parse(raw||'{}');}}catch{return json(res,400,{message:'Invalid request'});}
@@ -24,5 +24,5 @@ export async function startPlatformAuthFixture({locationId=null}={}){
  });
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const url='http://127.0.0.1:'+server.address().port+'/api/auth';
- return {url,email,password,token,secret,accountId,tenantId,locationId,setLocation:next=>{verifiedLocationId=next},setRole:next=>{role=next},setStaffAccess:next=>{staffAccess=next},close:()=>new Promise(resolve=>server.close(resolve))};
+ return {url,email,password,token,secret,accountId,tenantId,locationId,setLocation:next=>{verifiedLocations=next?[{id:next,tenantId}]:undefined},setLocations:next=>{verifiedLocations=next??undefined},setRole:next=>{role=next},setStaffAccess:next=>{staffAccess=next},close:()=>new Promise(resolve=>server.close(resolve))};
 }

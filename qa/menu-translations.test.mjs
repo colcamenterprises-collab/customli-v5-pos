@@ -1,0 +1,55 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {migrateLanguagePolicy,saveLanguagePolicy} from '../language-policy.mjs';
+import {migrateMenuTranslations,readMenuTranslations,saveMenuTranslation} from '../menu-translations.mjs';
+import {translatedName} from '../menu-display.mjs';
+import {permitsStaffRequest} from '../staff-app-access.mjs';
+const A={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'l'},B={PLATFORM_TENANT_ID:'b',PLATFORM_LOCATION_ID:'m'};
+const owner=e=>({id:'own',role:'Owner',tenantId:e.PLATFORM_TENANT_ID,onboardingLocationId:e.PLATFORM_LOCATION_ID});
+test('translation is display only, scope, current source, enabled language, revisions and owner writes enforced',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  db.exec("CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);CREATE TABLE categories(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_groups(id TEXT PRIMARY KEY,name TEXT,active INTEGER);CREATE TABLE modifier_options(id TEXT PRIMARY KEY,name TEXT,active INTEGER);INSERT INTO products VALUES('p','Burger',1,19900);INSERT INTO categories VALUES('c','Food',1);INSERT INTO modifier_groups VALUES('g','Extras',1);INSERT INTO modifier_options VALUES('o','Cheese',1);CREATE TABLE orders(id TEXT,name TEXT);INSERT INTO orders VALUES('r','Burger')");
+  migrateLanguagePolicy(db);migrateMenuTranslations(db);migrateMenuTranslations(db);
+  const a=owner(A),b=owner(B),staff={id:'staff',role:'Cashier',tenantId:'a',intelligenceLocationVerified:true};
+  const input={kind:'product',id:'p',locale:'th',sourceName:'Burger',label:'เบอร์เกอร์',revision:0};
+  assert.equal(readMenuTranslations(db,a,A,true).entities.length,4);
+  assert.throws(()=>saveMenuTranslation(db,staff,input,A),{status:403});
+  assert.throws(()=>saveMenuTranslation(db,b,input,A),{status:403});
+  assert.throws(()=>saveMenuTranslation(db,a,{...input,tenantId:'b'},A),{status:400});
+  assert.throws(()=>saveMenuTranslation(db,a,{...input,label:'a\u0000'},A),{status:400});
+  assert.throws(()=>saveMenuTranslation(db,a,{...input,id:'bogus'},A),{status:404});
+  assert.equal(saveMenuTranslation(db,a,input,A).revision,1);
+  assert.throws(()=>saveMenuTranslation(db,a,input,A),{status:409});
+  assert.throws(()=>readMenuTranslations(db,staff,A,true),{status:403});
+  let rows=readMenuTranslations(db,staff,A).translations;
+  assert.equal(translatedName(rows,'th','product','p','Burger'),'เบอร์เกอร์');
+  assert.equal(translatedName(rows,'en','product','p','Burger'),'Burger');
+  assert.equal(translatedName(rows,'th','product','p','Changed'),'Changed');
+  assert.equal(readMenuTranslations(db,b,B).translations.length,0);
+  assert.throws(()=>readMenuTranslations(db,{...staff,device:{mode:'CDS',tenantId:'a',locationId:'l'}},A),{status:403});
+  assert.throws(()=>readMenuTranslations(db,{...staff,device:{mode:'POS',tenantId:'a',locationId:'wrong'}},A),{status:403});
+  assert.equal(readMenuTranslations(db,{...staff,device:{mode:'POS',tenantId:'a',locationId:'l'}},A).translations.length,1);
+  assert.deepEqual({...db.prepare('SELECT * FROM products').get()},{id:'p',name:'Burger',active:1,price:19900});
+  assert.equal(db.prepare('SELECT name FROM orders').get().name,'Burger');
+  db.exec("UPDATE products SET name='New Burger' WHERE id='p'");
+  assert.equal(readMenuTranslations(db,staff,A).translations.length,0);
+  assert.equal(readMenuTranslations(db,a,A,true).edits[0].stale,true);
+  assert.throws(()=>saveMenuTranslation(db,a,{...input,revision:1},A),{status:409});
+  assert.equal(saveMenuTranslation(db,a,{...input,sourceName:'New Burger',revision:1,label:''},A).revision,2);
+  assert.equal(readMenuTranslations(db,staff,A).translations.length,0);
+  saveMenuTranslation(db,a,{kind:'option',id:'o',locale:'th',sourceName:'Cheese',label:'ชีส',revision:0},A);
+  assert.equal(readMenuTranslations(db,staff,A).translations.length,1);
+  saveLanguagePolicy(db,a,{defaultLocale:'en',enabledLocales:['en'],revision:0},A);
+  assert.equal(readMenuTranslations(db,staff,A).translations.length,0);
+ }finally{db.close()}
+});
+test('POS read only, other staff and CDS cannot read or edit',()=>{
+ const p=(permissions,path,method='GET',mode)=>permitsStaffRequest({permissions:new Set(permissions),path,method,mode,query:new URLSearchParams()});
+ assert.equal(p(['applications.pos'],'/menu-translations'),true);
+ assert.equal(p(['applications.pos'],'/menu-translations','POST'),false);
+ assert.equal(p(['applications.dashboard'],'/menu-translations'),false);
+ assert.equal(p(['applications.pos'],'/menu-translations/editor'),false);
+ assert.equal(p(['applications.cds'],'/menu-translations','GET','CDS'),false);
+});
