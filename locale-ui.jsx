@@ -24,12 +24,12 @@ export function useLocaleScope(tenantId,userId,tenantPolicy){
 }
 export function LanguageControl(){
  const {language,options,t}=useLocale();
- return <label style={{display:'inline-flex',alignItems:'center',gap:6,maxWidth:'100%',fontSize:12,fontWeight:600}}><span aria-hidden="true">🌐</span><select aria-label={t('Language')} title={t('Language')} value={language} onChange={event=>{
+ return <label className="locale-control" style={{display:'inline-flex',alignItems:'center',gap:6,maxWidth:'100%',fontSize:12,fontWeight:600,flexShrink:0}}><span aria-hidden="true">🌐</span><select aria-label={t('Language')} title={t('Language')} value={language} onChange={event=>{
   const next=event.target.value;
   if(next==='__default'){selectedOverride=null;try{localStorage.removeItem(key)}catch{}}
   else if(options.some(x=>x.code===next)){selectedOverride=next;try{localStorage.setItem(key,next)}catch{}}
   emit();
- }} style={{maxWidth:'100%',minHeight:36,border:'1px solid #aeb7bf',borderRadius:6,background:'#fff',color:'#20272e',padding:'4px 6px',font:'inherit'}}>{options.map(option=><option key={option.code} value={option.code}>{option.label}</option>)}<option value="__default">{t('Use restaurant default')}</option></select></label>;
+ }} style={{width:104,maxWidth:'100%',minHeight:36,border:'1px solid #aeb7bf',borderRadius:6,background:'#fff',color:'#20272e',padding:'4px 6px',font:'inherit'}}>{options.map(option=><option key={option.code} value={option.code}>{option.label}</option>)}<option value="__default">{t('Use restaurant default')}</option></select></label>;
 }
 export function LanguageSettings({policy,save}){
  const {t}=useLocale();const [checked,setChecked]=useState(policy?.enabledLocales||[]),[chosen,setChosen]=useState(policy?.defaultLocale||'en'),[status,setStatus]=useState(''),[busy,setBusy]=useState(false);

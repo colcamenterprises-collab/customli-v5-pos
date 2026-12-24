@@ -21,6 +21,14 @@ try{
  });
  await page.goto((process.env.LOCALE_QA_BASE||'http://127.0.0.1:4173')+'/');
  await page.getByText('Burger Special',{exact:true}).first().waitFor();
+ await page.setViewportSize({width:390,height:844});
+ const mobileSearch=page.locator('.search input');
+ await page.waitForFunction(()=>document.querySelector('.search input')?.getBoundingClientRect().width>=74);
+ assert((await mobileSearch.boundingBox()).width>=74,'Mobile menu search remains readable beside the language switch');
+ await page.getByLabel('Language').selectOption('th');
+ await page.waitForFunction(()=>document.querySelector('.search input')?.getBoundingClientRect().width>=74);
+ await page.getByLabel('ภาษา').selectOption('en');
+ await page.setViewportSize({width:1280,height:900});
  await page.getByPlaceholder('Cash received (THB)').fill('200');
  await page.getByLabel('Language').selectOption('th');
  await page.getByRole('heading',{name:'รายละเอียดออเดอร์'}).waitFor();

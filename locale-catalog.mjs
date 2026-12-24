@@ -1787,7 +1787,14 @@ export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
   "Development reference": "ราคาอ้างอิงเพื่อพัฒนา",
   "Menu and stock translations": "คำแปลเมนูและสต๊อก",
   "Purchasing / stock item": "รายการจัดซื้อ / สต๊อก",
-  "Translate display names without changing original items, prices or historical records.": "แปลชื่อที่แสดงโดยไม่เปลี่ยนรายการเดิม ราคา หรือประวัติข้อมูล"
+  "Translate display names without changing original items, prices or historical records.": "แปลชื่อที่แสดงโดยไม่เปลี่ยนรายการเดิม ราคา หรือประวัติข้อมูล",
+  "Recipe cost of goods sold": "ต้นทุนขายตามสูตร",
+  "Profit after recorded costs only": "กำไรหลังหักเฉพาะต้นทุนที่บันทึกไว้",
+  "Gross margin": "อัตรากำไรขั้นต้น",
+  "Cash discrepancy": "ส่วนต่างเงินสด",
+  "Receipt count discrepancy": "ส่วนต่างจำนวนใบเสร็จ",
+  "Marketplace fees": "ค่าธรรมเนียมแพลตฟอร์ม",
+  "Normal POS and reports remain available.": "POS และรายงานปกติยังใช้งานได้"
 })});
 export const languageOptions=Object.freeze([{code:'en',label:'English',dir:'ltr'},{code:'th',label:'ไทย',dir:'ltr'}]);
 export function allowedLanguages(list){
