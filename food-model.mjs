@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {recordLegacyPriceChange} from './purchasing.mjs';
 import {costRecipe} from './recipe-costing.mjs';
+import {procurementOfferOnly,procurementOfferOnlyIds} from './stock-procurement.mjs';
 // Adapted from the V3 recipe/yield/packaging/waste model; V5 data stays isolated.
 const out=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status});};
@@ -47,7 +48,7 @@ export function handleFoodModel(url,method,res,db,user,body){
  try{
  const p=path.slice('/food-model'.length).split('/').filter(Boolean);
  if(method==='GET'&&p.join('/')==='ingredients'){
-  out(res,200,{ingredients:db.prepare('SELECT * FROM food_ingredients ORDER BY name COLLATE NOCASE').all()});return true;
+  const offerOnly=procurementOfferOnlyIds(db);out(res,200,{ingredients:db.prepare('SELECT * FROM food_ingredients ORDER BY name COLLATE NOCASE').all().map(row=>offerOnly.has(row.id)?{...row,procurement_offer_only:true}:row)});return true;
  }
  if(method==='GET'&&p.join('/')==='recipes'){
   out(res,200,{recipes:db.prepare('SELECT * FROM food_recipes ORDER BY name COLLATE NOCASE').all().map(r=>costed(db,r))});return true;
@@ -64,6 +65,7 @@ export function handleFoodModel(url,method,res,db,user,body){
   const optionId=String(body?.optionId||''),ingredientId=String(body?.ingredientId||''),amount=Number(body?.quantity);
   if(!db.prepare('SELECT id FROM modifier_options WHERE id=?').get(optionId))fail(404,'Modifier option not found.');
   if(!db.prepare('SELECT id FROM food_ingredients WHERE id=?').get(ingredientId))fail(404,'Ingredient not found.');
+  if(procurementOfferOnly(db,ingredientId)&&!db.prepare('SELECT 1 FROM food_modifier_ingredients WHERE option_id=? AND ingredient_id=?').get(optionId,ingredientId))fail(409,'This is a linked supplier offer. Use the inventory item for recipe costing.');
   if(!Number.isFinite(amount)||!amount||Math.abs(amount)>100000)fail(400,'Enter a non-zero ingredient quantity.');
   db.prepare('INSERT INTO food_modifier_ingredients(option_id,ingredient_id,quantity) VALUES(?,?,?) ON CONFLICT(option_id,ingredient_id) DO UPDATE SET quantity=excluded.quantity').run(optionId,ingredientId,amount);
   audit(db,user,'modifier_option',optionId,'ingredient_cost_mapping_updated');out(res,200,{ok:true});return true;
@@ -115,6 +117,7 @@ export function handleFoodModel(url,method,res,db,user,body){
  for(const line of lines){
   const ingredient=db.prepare('SELECT id FROM food_ingredients WHERE id=?').get(String(line.ingredientId||''));
   if(!ingredient)fail(400,'An ingredient could not be found.');
+  if(procurementOfferOnly(db,ingredient.id)&&!(existingRecipe&&db.prepare('SELECT 1 FROM food_recipe_components WHERE recipe_id=? AND ingredient_id=?').get(existingRecipe.id,ingredient.id)))fail(409,'This is a linked supplier offer. Use the inventory item for recipe costing.');
   if(ids.has(ingredient.id))fail(400,'Each ingredient may appear once.');
   ids.add(ingredient.id);resolved.push([ingredient.id,quantity(line.quantity,'ingredient quantity')]);
  }

@@ -1,4 +1,6 @@
 import {costRecipe} from './recipe-costing.mjs';
+import {annotateSaleAttribution} from './stock-attribution.mjs';
+import {procurementAttributionSignature} from './stock-procurement.mjs';
 const baseUnit=u=>({mg:'g',g:'g',kg:'g',ml:'ml',L:'ml',each:'each'}[String(u||'')]||String(u||''));
 // Immutable recipe and modifier ingredient cost snapshots at point of sale.
 // All monetary values are integer THB satang. Unknown costs are never treated as zero.
@@ -124,8 +126,10 @@ export function snapshotSaleCost(db,lineId,productId,qty){
    }
  }
  if(complete&&unitCost<0){complete=false;reason='Modifier deductions exceed recipe cost';}
+ const recordedAt=new Date().toISOString();
+ const stockTagged=annotateSaleAttribution(db,lineId,components,recordedAt,{signatureFor:procurementAttributionSignature});
  db.prepare('INSERT INTO order_item_cost_snapshots(order_item_id,recipe_id,recipe_name,per_item_cost_minor,total_cost_minor,quantity,complete,reason,components_json,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
- .run(lineId,recipe?.id||null,recipe?.name||null,complete?unitCost:null,complete?unitCost*qty:null,qty,complete?1:0,reason,JSON.stringify(components),new Date().toISOString());
+ .run(lineId,recipe?.id||null,recipe?.name||null,complete?unitCost:null,complete?unitCost*qty:null,qty,complete?1:0,reason,JSON.stringify(stockTagged),recordedAt);
 }
 export function shiftCostSummary(db,shiftId){
  if(!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='order_item_cost_snapshots'").get())return {costs_available:false,costed_lines:0,items_to_cost:db.prepare('SELECT COUNT(*) n FROM order_items oi JOIN orders o ON o.id=oi.order_id WHERE o.shift_id=?').get(shiftId).n,known_cogs_minor:0,cogs_minor:null};

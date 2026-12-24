@@ -1,4 +1,5 @@
-import { consumptionFromSnapshots, variance } from './stock-math.mjs';
+import { variance } from './stock-math.mjs';
+import {projectForStock,readStockAttributionEvents,futureStockConsumption} from './stock-attribution.mjs';
 const valid=n=>Number.isFinite(n)&&n>=0;
 const time=t=>typeof t==='string'&&Number.isFinite(Date.parse(t));
 const units=new Set(['each','g','ml']);
@@ -40,7 +41,7 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
  const from=baseline.submitted_at,to=closing.submitted_at;
  const outOfWindow=db.prepare(`SELECT 1 FROM orders o WHERE o.status IN ('paid','refunded') AND ${owns('o')} AND ((o.shift_id=? AND (o.created_at IS NULL OR o.created_at<=? OR o.created_at>?)) OR (o.created_at>? AND o.created_at<=? AND o.shift_id IS NOT ?)) LIMIT 1`).get(s.tenant,shiftId,from,to,from,to,shiftId);
  if(outOfWindow)return stop('Sales overlap another count window');
- const sales=db.prepare(`SELECT i.id order_item_id,i.quantity sold_quantity,c.quantity,c.complete,c.components_json FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=i.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') AND ${owns('o')}`).all(shiftId,s.tenant).map(row=>{
+ const sales=db.prepare(`SELECT i.id order_item_id,i.quantity sold_quantity,c.quantity,c.complete,c.components_json,o.created_at sale_created_at FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=i.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') AND ${owns('o')}`).all(shiftId,s.tenant).map(row=>{
   if(!row.complete||row.quantity!==row.sold_quantity||!Number.isSafeInteger(row.quantity)||row.quantity<=0)return {...row,complete:0};
   try{
    const parts=JSON.parse(row.components_json);
@@ -48,6 +49,7 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
    return {...row,components:parts};
   }catch{return {...row,complete:0}}
  });
+ const events=readStockAttributionEvents(db,s),projected=projectForStock(sales,s).map(row=>{if(!row.complete)return row;try{return {...row,components:JSON.parse(row.components_json)}}catch{return {...row,complete:0}}});
  const before=new Map(entries(db,baseline.id).map(x=>[x.item_id,x.quantity_base]));
  const movements=db.prepare('SELECT item_id,kind,quantity_base FROM stock_movements WHERE tenant_id=? AND location_id=? AND created_at>? AND created_at<=?').all(s.tenant,s.location,from,to);
  const policies=new Map(db.prepare('SELECT item_id,tolerance_base FROM stock_item_policies WHERE tenant_id=? AND location_id=?').all(s.tenant,s.location).map(r=>[r.item_id,r.tolerance_base]));
@@ -55,11 +57,11 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
   const opening=before.get(row.itemId);
   if(!row.unit||startUnits.get(row.itemId)?.base_unit!==row.unit||!valid(opening)||row.closing==null)return incomplete(row,'Opening and closing need the same verified stock item and unit');
   row={...row,opening,openingAt:from,closingAt:to};
-  const target=sales.flatMap(sale=>sale.components?.filter(c=>c.ingredient_id===row.itemId)||[]);
-  if(sales.some(sale=>!sale.complete))return incomplete(row,'Some sales lack complete ingredient records');
-  if(sales.length&&(!target.length||target.some(c=>c.stock_unit!==row.unit)))return incomplete(row,'No matching recipe stock record in the count unit');
-  const usage=consumptionFromSnapshots(sales,row.itemId);
-  if(usage.quantity==null)return incomplete(row,'Recipe quantities cannot be verified');
+  const usage=futureStockConsumption(sales,row.itemId,s,{intervalFrom:from,intervalTo:to,activations:events});
+  if(usage.quantity==null)return incomplete(row,usage.missing?.[0]?.reason||'Recipe quantities cannot be verified');
+  const target=projected.flatMap(sale=>sale.components?.filter(c=>c.ingredient_id===row.itemId)||[]);
+  if(projected.some(sale=>!sale.complete))return incomplete(row,'Some sales lack complete ingredient records');
+  if(projected.length&&(!target.length||target.some(c=>c.stock_unit!==row.unit)))return incomplete(row,'No matching recipe stock record in the count unit');
   const changes={receipt:0,addition:0,waste:0,reduction:0};
   for(const m of movements.filter(m=>m.item_id===row.itemId)){
    if(!Object.hasOwn(changes,m.kind)||!valid(m.quantity_base))return incomplete(row,'Recorded stock movement needs review');
