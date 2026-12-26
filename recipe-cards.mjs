@@ -25,11 +25,28 @@ export function migrateRecipeCards(db){
  published_at TEXT,updated_by TEXT NOT NULL,updated_at TEXT NOT NULL,
  PRIMARY KEY(recipe_id,tenant_id,location_id));`);
 }
-function rows(db,tenant,id){
+function legacyScope(db,s,dataDir){
+ // Operator must independently establish ownership of the exact dedicated runtime
+ // database before enabling this narrowly scoped compatibility read. No request
+ // parameter, recipe record or inferred tenant can opt in.
+ let a;try{a=JSON.parse(process.env.V5_RECIPE_CARDS_LEGACY_SCOPE||'null');}catch{return false;}
+ if(!object(a)||a.ownership!=='verified-dedicated-location'||a.tenantId!==s.tenant||a.locationId!==s.location||!dataDir||typeof a.databasePath!=='string')return false;
+ const file=db.prepare('PRAGMA database_list').all().find(x=>x.name==='main')?.file;
+ const expected=path.join(path.resolve(dataDir),'pos.sqlite');
+ if(!file||!path.isAbsolute(a.databasePath)||path.resolve(a.databasePath)!==expected||path.resolve(file)!==expected)return false;
+ // Even an attested runtime must fail closed if evidence of another tenant exists.
+ for(const {name} of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()){
+  const quoted='"'+name.replaceAll('"','""')+'"';
+  if(!db.prepare('PRAGMA table_info('+quoted+')').all().some(c=>c.name==='tenant_id'))continue;
+  if(db.prepare('SELECT 1 FROM '+quoted+' WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(s.tenant))return false;
+ }
+ return true;
+}
+function rows(db,s,id){
  const projection='id,name,category,image_url,status,yield_quantity,yield_unit,preparation_instructions,cooking_instructions,instructions';
- // No safe attribution exists for NULL recipes or ingredients in this module; fail closed.
- return id?db.prepare(`SELECT ${projection} FROM food_recipes WHERE id=? AND active=1 AND tenant_id=?`).all(id,tenant):
- db.prepare(`SELECT ${projection} FROM food_recipes WHERE active=1 AND tenant_id=? ORDER BY name COLLATE NOCASE,id`).all(tenant);
+ const tenantCondition=s.legacy?'(tenant_id=? OR tenant_id IS NULL)':'tenant_id=?';
+ return id?db.prepare(`SELECT ${projection} FROM food_recipes WHERE id=? AND active=1 AND ${tenantCondition}`).all(id,s.tenant):
+ db.prepare(`SELECT ${projection} FROM food_recipes WHERE active=1 AND ${tenantCondition} ORDER BY name COLLATE NOCASE,id`).all(s.tenant);
 }
 function record(db,r,s){
  return db.prepare('SELECT * FROM recipe_card_publications WHERE recipe_id=? AND tenant_id=? AND location_id=?').get(r.id,s.tenant,s.location);
@@ -50,7 +67,7 @@ function card(db,r,s,m=record(db,r,s)){
  const manualScope=hasTenant('manual_recipe_cost_lines')?' AND (tenant_id=? OR tenant_id IS NULL)':'';
  const lines=db.prepare(`SELECT i.name,l.quantity,l.unit_used AS unit,l.sort_order,l.rowid AS position,0 AS source
  FROM recipe_cost_lines l JOIN food_ingredients i ON i.id=l.item_id
- WHERE l.recipe_id=? AND l.line_type='ingredient' AND i.tenant_id=?${lineScope}`).all(r.id,s.tenant,...(lineScope?[s.tenant]:[]));
+ WHERE l.recipe_id=? AND l.line_type='ingredient' AND ${s.legacy?'(i.tenant_id=? OR i.tenant_id IS NULL)':'i.tenant_id=?'}${lineScope}`).all(r.id,s.tenant,...(lineScope?[s.tenant]:[]));
  const manual=db.prepare("SELECT name,quantity,unit_used AS unit,sort_order,rowid AS position,1 AS source FROM manual_recipe_cost_lines WHERE recipe_id=? AND line_type='ingredient'"+manualScope).all(r.id,...(manualScope?[s.tenant]:[]));
  const expected=db.prepare("SELECT count(*) n FROM recipe_cost_lines WHERE recipe_id=? AND line_type='ingredient'").get(r.id).n+
  db.prepare("SELECT count(*) n FROM manual_recipe_cost_lines WHERE recipe_id=? AND line_type='ingredient'").get(r.id).n;
@@ -84,12 +101,12 @@ function normalizeMetadata(body,old){
 export function handleRecipeCards({db,p,method,b,user,res,dataDir}){
  if(p!=='/recipe-cards'&&!p.startsWith('/recipe-cards/'))return false;
  try{
-  const s=scope(user),match=p.match(/^\/recipe-cards\/([a-f0-9-]{36})(\/(?:metadata|image))?$/i);
-  if(p==='/recipe-cards'&&method==='GET'){const result={cards:rows(db,s.tenant).map(r=>card(db,r,s))};
-   if(user.role==='Owner')result.excludedLegacyCount=db.prepare('SELECT count(*) n FROM food_recipes WHERE active=1 AND tenant_id IS NULL').get().n;
+  const s=scope(user);s.legacy=legacyScope(db,s,dataDir);const match=p.match(/^\/recipe-cards\/([a-f0-9-]{36})(\/(?:metadata|image))?$/i);
+  if(p==='/recipe-cards'&&method==='GET'){const result={cards:rows(db,s).map(r=>card(db,r,s))};
+   if(user.role==='Owner')result.excludedLegacyCount=s.legacy?0:db.prepare('SELECT count(*) n FROM food_recipes WHERE active=1 AND tenant_id IS NULL').get().n;
    send(res,200,result);return true;}
   if(!match||!idOk(match[1]))fail(404,'Recipe card not found.');
-  const r=rows(db,s.tenant,match[1])[0];if(!r)fail(404,'Recipe card not found.');
+  const r=rows(db,s,match[1])[0];if(!r)fail(404,'Recipe card not found.');
   if(!match[2]&&method==='GET'){send(res,200,{card:card(db,r,s)});return true;}
   if(match[2]==='/image'&&method==='GET'){
    const file=imageFile(r.image_url),full=file&&dataDir&&path.join(dataDir,'images',file);
@@ -102,7 +119,7 @@ export function handleRecipeCards({db,p,method,b,user,res,dataDir}){
    if(method==='PUT'){
     db.exec('BEGIN IMMEDIATE');
     try{
-     const fresh=rows(db,s.tenant,r.id)[0];if(!fresh)fail(404,'Recipe card not found.');
+     const fresh=rows(db,s,r.id)[0];if(!fresh)fail(404,'Recipe card not found.');
      const old=record(db,fresh,s), draft=normalizeMetadata(b,old),revision=(old?.revision??0)+1,now=new Date().toISOString(),json=JSON.stringify(draft);
      const pub=b.publish?json:old?.published_json??null,pubRevision=b.publish?revision:old?.published_revision??null,pubAt=b.publish?now:old?.published_at??null;
      db.prepare(`INSERT INTO recipe_card_publications(recipe_id,tenant_id,location_id,draft_json,revision,published_json,published_revision,published_at,updated_by,updated_at)
