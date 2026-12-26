@@ -1,3 +1,4 @@
+import {readClearedTickets} from './cleared-tickets.mjs';
 // V5 shift analytics — Manager/Owner reconciliation, no transaction mutations.
 import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import {randomUUID} from 'node:crypto';
@@ -139,7 +140,7 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
    const adjustments=db.prepare("SELECT r.created_at,r.amount,r.quantity,r.reason,r.payment_method,o.receipt_number,oi.name AS item_name FROM refunds r JOIN orders o ON r.order_id=o.id JOIN order_items oi ON oi.id=r.item_id WHERE o.shift_id=? ORDER BY r.created_at").all(id);
    adjustments.push(...ledger.refundRows('o.shift_id=?',[id]));adjustments.sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at)));
    const items=db.prepare("SELECT oi.name, sum(oi.quantity) quantity, sum(oi.quantity*oi.price) gross_sales FROM order_items oi JOIN orders o ON oi.order_id=o.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY oi.name ORDER BY quantity DESC,oi.name").all(id);
-   json(res,200,{timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
+   json(res,200,{timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,...(user.role==='Owner'?{cleared_tickets:readClearedTickets(db,{tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID},{shiftId:id,limit:200})}:{}),costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
   }
   json(res,404,{message:'Shift report not found.'});return true;
  }catch(e){json(res,500,{message:'Shift report could not be loaded.'});return true;}

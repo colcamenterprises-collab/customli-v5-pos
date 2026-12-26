@@ -23,7 +23,7 @@ export default function ModifierPicker({product,groups,onCancel,onAdd,displayNam
    const amount=g.options.reduce((n,o)=>n+(chosen[o.id]||0),0);
    if(amount<g.min_select||(!g.max_unlimited&&amount>g.max_select)){setError(g.name+': select '+g.min_select+'–'+g.max_select+' options.');return}
   }
-  onAdd({product,modifiers:selected.map(({optionId,quantity})=>({optionId,quantity})),instructions:notes.trim(),price:total});
+  onAdd({product,auditModifiers:selected.map(({optionId,quantity,name,priceMinor})=>({optionId,quantity,name,priceMinor})),modifiers:selected.map(({optionId,quantity})=>({optionId,quantity})),instructions:notes.trim(),price:total});
  };
  return <div className="modifier-modal-backdrop" onMouseDown={e=>{if(e.currentTarget===e.target)onCancel()}}>
   <section className="modifier-modal" role="dialog" aria-modal="true" aria-label={'Customise '+product.name}>

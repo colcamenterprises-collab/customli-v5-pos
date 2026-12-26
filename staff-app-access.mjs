@@ -34,6 +34,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   }
   if (['/partners/intake/checkout','/partners/intake/claim','/partners/intake/release'].includes(path)) return pos && mode==='POS' && salePermissions.every(has) && (path.endsWith('/checkout') ? read : method==='POST');
   if (path==='/delivery-charge-refunds'||path==='/delivery-charge-refunds/status') return pos && mode==='POS' && has('pos.refund.process') && (path.endsWith('/status')?read:method==='POST');
+  if (path === '/cleared-tickets') return method === 'POST' && pos && has('pos.order.create');
   if (path === '/orders' && method === 'POST') {
     if (!pos || !salePermissions.every(has)) return false;
     const discounted = body?.discountId || body?.membership?.offerId || body?.partnerOrderDiscountMinor ||

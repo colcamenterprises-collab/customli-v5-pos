@@ -1,5 +1,18 @@
 // Presentation-only language catalog. Original system values remain unchanged.
 export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
+  "Cleared unpaid tickets": "รายการที่ล้างโดยยังไม่ชำระเงิน",
+  "Ticket kept — audit capture failed. Retry Clear All.": "เก็บรายการไว้แล้ว — บันทึกการตรวจสอบไม่สำเร็จ กรุณาลองล้างทั้งหมดอีกครั้ง",
+  "Audit shift": "กะที่ตรวจสอบ",
+  "Clear All selections only. These are review flags, not confirmed losses.": "เฉพาะการกดล้างทั้งหมด ใช้เพื่อตรวจสอบ ไม่ใช่การยืนยันความสูญเสีย",
+  "Tickets": "จำนวนรายการ",
+  "Ticket value": "มูลค่ารายการ",
+  "Unpriced tickets": "รายการที่ไม่มีราคา",
+  "No cleared tickets.": "ไม่มีรายการที่ถูกล้าง",
+  "Ticket": "รายการ",
+  "No open shift": "ไม่มีกะที่เปิดอยู่",
+  "Browser reference": "รหัสเบราว์เซอร์",
+  "each": "ต่อชิ้น",
+
   "Card version": "รุ่นบัตรสูตรอาหาร",
   "Recipe Cards": "บัตรสูตรอาหาร",
   "Find recipe card": "ค้นหาบัตรสูตรอาหาร",
