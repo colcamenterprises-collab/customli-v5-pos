@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {manageDailyClose,migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {definedRevenueSources,revenueActuals} from './close-revenue.mjs';
+const deliveryFeeRefunds=(db,shiftId,s)=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_delivery_charge_refunds'").get()?db.prepare('SELECT r.order_id,r.payment_method,r.amount_minor AS amount,o.channel_id FROM order_delivery_charge_refunds r JOIN order_delivery_charges c ON c.order_id=r.order_id AND c.tenant_id=r.tenant_id AND c.location_id=r.location_id JOIN orders o ON o.id=r.order_id AND o.tenant_id=r.tenant_id WHERE o.shift_id=? AND r.tenant_id=? AND r.location_id=?').all(shiftId,s.tenant,s.location):[];
 
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
@@ -8,10 +9,10 @@ const permitted=(user,key)=>user.permissions?user.permissions.has(key):['Owner',
 const scope=user=>{const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID,location=user.device?.locationId||process.env.PLATFORM_LOCATION_ID;if(!tenant||!location||process.env.PLATFORM_TENANT_ID&&tenant!==process.env.PLATFORM_TENANT_ID||process.env.PLATFORM_LOCATION_ID&&location!==process.env.PLATFORM_LOCATION_ID)fail(403,'A restaurant location is required.');return {tenant,location}};
 const integer=(value,label)=>{if(!Number.isSafeInteger(value)||value<0||value>1e11)fail(400,'Enter a valid '+label+'.');return value};
 const count=value=>{if(!Number.isSafeInteger(value)||value<0||value>1e7)fail(400,'Enter a valid receipt count.');return value};
-const summary=(db,shiftId,sources)=>{
+const summary=(db,shiftId,sources,s)=>{
  const shift=db.prepare('SELECT * FROM shifts WHERE id=?').get(shiftId);
  const orders=db.prepare("SELECT id,channel_id,payment_method,total,discount_total FROM orders WHERE shift_id=? AND status IN ('paid','refunded')").all(shiftId);
- const refunds=db.prepare('SELECT r.order_id,r.payment_method,r.amount,o.channel_id FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?').all(shiftId);
+ const refunds=[...db.prepare('SELECT r.order_id,r.payment_method,r.amount,o.channel_id FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?').all(shiftId),...deliveryFeeRefunds(db,shiftId,s)];
  const channels={},methods={};
  for(const o of orders){const channel=o.channel_id||'in-store',method=o.payment_method;channels[channel]??={count:0,minor:0};methods[method]??={count:0,minor:0};channels[channel].count++;methods[method].count++;channels[channel].minor+=o.total-o.discount_total;methods[method].minor+=o.total-o.discount_total}
  for(const r of refunds){const channel=channels[r.channel_id||'in-store'];if(!channel)continue;channel.minor-=r.amount;methods[r.payment_method]??={count:0,minor:0};methods[r.payment_method].minor-=r.amount}
@@ -45,7 +46,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    const record=existing();
    return send(res,200,manageDailyClose(db,s,user,shift,record,parts.length===3?'DELETE':method==='PATCH'?'PATCH':'',body,(action,previous,next)=>audit(db,s,user,record.id,action,previous,next)));
   }
-  const available=()=>({timezone,openingCashMinor:shift.opening_cash,shiftClosed:Boolean(shift.closed_at),channels:db.prepare('SELECT id,name FROM sales_channels WHERE active=1 ORDER BY is_default DESC,name').all(),methods:db.prepare('SELECT DISTINCT name FROM (SELECT payment_method AS name FROM orders WHERE shift_id=? UNION SELECT r.payment_method AS name FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?) ORDER BY name').all(shiftId,shiftId),revenueSources:definedRevenueSources(db,shiftId)});
+  const available=()=>({timezone,openingCashMinor:shift.opening_cash,shiftClosed:Boolean(shift.closed_at),channels:db.prepare('SELECT id,name FROM sales_channels WHERE active=1 ORDER BY is_default DESC,name').all(),methods:[...new Set([...db.prepare('SELECT DISTINCT name FROM (SELECT payment_method AS name FROM orders WHERE shift_id=? UNION SELECT r.payment_method AS name FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=?) ORDER BY name').all(shiftId,shiftId).map(x=>x.name),...deliveryFeeRefunds(db,shiftId,s).map(x=>x.payment_method)])].sort().map(name=>({name})),revenueSources:definedRevenueSources(db,shiftId)});
   const differences=(actual,input)=>Object.fromEntries([...new Set([...Object.keys(actual),...Object.keys(input)])].map(id=>[id,{receipts:(input[id]?.count??0)-(actual[id]?.count??0),minor:(input[id]?.minor??0)-(actual[id]?.minor??0)}]));
   if(method==='GET'&&!parts[1]){
    const row=existing(),payload=row?JSON.parse(row.payload_json):null;
@@ -58,7 +59,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    const staff=JSON.parse(row.payload_json);
    const sourceDefinitions=staff.sources?definedRevenueSources(db,shiftId):null;
    if(sourceDefinitions){const current=new Set(sourceDefinitions.map(x=>x.id));for(const [id,entry] of Object.entries(staff.sources))if(!current.has(id))sourceDefinitions.push({id,label:entry.label})}
-   const system=summary(db,shiftId,sourceDefinitions);
+   const system=summary(db,shiftId,sourceDefinitions,s);
    const comparison=staff.sources?{sourceDifference:differences(system.sources,staff.sources)}:{channelDifference:differences(system.channels,staff.channels),paymentDifference:differences(system.methods,staff.methods)};
    return send(res,200,{staff,system,...comparison,shift:{id:shift.id,opened_at:shift.opened_at,closed_at:shift.closed_at,timezone},cashDifferenceMinor:(staff.cashMinor??0)+(staff.sources?0:(staff.bankMinor||0))-system.expectedCashBeforeBankingMinor,actorId:row.actor_id,submittedAt:row.submitted_at,updatedAt:row.updated_at});
   }
