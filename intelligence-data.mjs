@@ -1,3 +1,4 @@
+import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import { buildProfitLoss } from './profit-loss.mjs';
 import { purchasePackBase, suggestPurchase, consumptionFromSnapshots } from './stock-math.mjs';
 import { definedRevenueSources, revenueActuals } from './close-revenue.mjs';
@@ -186,7 +187,7 @@ function financial(input,p){
     metric('netMarginRatio',safeRatio(profit,net),'profit-loss'),metric('discountMinor',sales.discount_minor,'profit-loss'),
     metric('refundMinor',sales.refund_minor,'profit-loss'),metric('marketplaceFeesMinor',cost.marketplace_fee_minor,'profit-loss')
   ];
-  return {metrics,channels:sales.channels.map(c=>({id:c.id,label:c.name,revenueMinor:c.net_minor,source:'profit-loss'})),issues:pl.issues,orders};
+  return {metrics,channels:sales.channels.map(c=>({id:c.id,label:c.name,revenueMinor:c.net_minor,source:'profit-loss'})),issues:pl.issues,orders,deliveryFeeMinor:sales.delivery_fee_minor,deliveryFeeRefundMinor:sales.delivery_fee_refund_minor,deliveryFeeNetMinor:(sales.delivery_fee_minor||0)-(sales.delivery_fee_refund_minor||0)};
 }
 function previousPeriod(input,p){
   if(p.empty)return null;
@@ -209,7 +210,8 @@ function compare(current,previous){
 }
 function refundRows(db,t,l,p){
   const a=scopeFor(db,t,l,'shifts','s'),b=scopeFor(db,t,l,'orders','o'),c=scopeFor(db,t,l,'refunds','r'),f=shiftFilter(p);
-  return db.prepare("SELECT r.order_id,r.item_id,r.quantity,r.amount,r.payment_method,o.channel_id FROM refunds r JOIN orders o ON o.id=r.order_id JOIN shifts s ON s.id=o.shift_id WHERE "+a.sql+' AND '+b.sql+' AND '+c.sql+' AND '+f.sql+" AND o.status IN ('paid','refunded')").all(...a.args,...b.args,...c.args,...f.args);
+  const itemRefunds=db.prepare("SELECT r.order_id,r.item_id,r.quantity,r.amount,r.payment_method,o.channel_id FROM refunds r JOIN orders o ON o.id=r.order_id JOIN shifts s ON s.id=o.shift_id WHERE "+a.sql+' AND '+b.sql+' AND '+c.sql+' AND '+f.sql+" AND o.status IN ('paid','refunded')").all(...a.args,...b.args,...c.args,...f.args);
+  return [...itemRefunds,...deliveryLedger(db,t,l).refundRows(a.sql+' AND '+b.sql+' AND '+f.sql,[...a.args,...b.args,...f.args])];
 }
 function lines(db,t,l,p){
   const a=scopeFor(db,t,l,'shifts','s'),b=scopeFor(db,t,l,'orders','o'),c=scopeFor(db,t,l,'order_items','i'),d=scopeFor(db,t,l,'order_item_cost_snapshots','k'),f=shiftFilter(p);
@@ -391,9 +393,10 @@ export function buildIntelligenceSnapshot(input){
     return missingItem('finance:'+i.code,i.code.replaceAll('_',' '),'profit-loss','Recorded financial report flags '+i.count+' affected record(s).');
   });
   if(!comparisons.length&&!p.empty)missing.push(missingItem('comparison','Previous comparison unavailable','profit-loss','No paid or refunded receipts were found in the comparable previous closed shift or period.'));
-  if(p.empty)return {period:p,currency:'THB',metrics:[...current.metrics,metric('cashVarianceMinor',null,'shift-review'),metric('receiptVariance',null,'shift-review'),metric('incompleteReports',null,'shift-review')],comparisons,channels:[],menu:[],stock:[],purchasing:[],paymentVariances:[],incompleteReports:[],failures:[],missing,sources};
+  if(p.empty)return {period:p,currency:'THB',deliveryFeeMinor:null,deliveryFeeRefundMinor:null,metrics:[...current.metrics,metric('cashVarianceMinor',null,'shift-review'),metric('receiptVariance',null,'shift-review'),metric('incompleteReports',null,'shift-review')],comparisons,channels:[],menu:[],stock:[],purchasing:[],paymentVariances:[],incompleteReports:[],failures:[],missing,sources};
   const shifts=selectedShifts(db,t,l,p),refunds=refundRows(db,t,l,p),saleLines=lines(db,t,l,p);
-  const menu=menuFor(saleLines,refunds,statusOf(current.metrics,'revenueMinor')?.value);
+  const revenue=statusOf(current.metrics,'revenueMinor')?.value;
+  const menu=menuFor(saleLines,refunds.filter(r=>r.refund_kind!=='delivery_fee'),revenue==null?revenue:revenue-(current.deliveryFeeNetMinor||0));
   if(!menu.balanced)missing.push(missingItem('menu-balance','Menu revenue does not reconcile','menu','Item revenue has been withheld because allocated discounts/refunds do not equal reported sales.'));
   const payment=paymentReview(db,t,l,shifts,current.orders,refunds,settings);
   const stock=stockFor(db,t,l,shifts,settings);
@@ -404,6 +407,6 @@ export function buildIntelligenceSnapshot(input){
   const vals=(key)=>payment.results.length&&payment.results.every(r=>r[key]!==null)?payment.results.reduce((sum,r)=>sum+Math.abs(r[key]),0):null;
   const metrics=[...current.metrics,metric('cashVarianceMinor',vals('cashVarianceMinor'),'shift-review'),metric('receiptVariance',vals('receiptVariance'),'shift-review'),
     metric('incompleteReports',shifts.some(s=>s.closed_at)?payment.missing.filter(x=>x.id.startsWith('sales-form:')).length+stock.missing.filter(x=>x.id.startsWith('stock-form:')).length:null,'shift-review')];
-  return {period:p,currency:'THB',metrics,comparisons,channels:current.channels,menu:menu.items,stock:stock.result,purchasing:purchasing.rows,
+  return {period:p,currency:'THB',deliveryFeeMinor:current.deliveryFeeMinor??null,deliveryFeeRefundMinor:current.deliveryFeeRefundMinor??null,metrics,comparisons,channels:current.channels,menu:menu.items,stock:stock.result,purchasing:purchasing.rows,
     paymentVariances:payment.results,incompleteReports:missing.filter(x=>x.id.startsWith('sales-form:')||x.id.startsWith('stock-form:')),failures:delivery.failures,missing,sources};
 }
