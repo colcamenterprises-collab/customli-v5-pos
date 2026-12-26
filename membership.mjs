@@ -45,15 +45,17 @@ function offerView(o){return {id:o.id,name:o.name,type:o.type,value:o.value,acti
 function createMember(db,tenant,b,publicRoute=false){
  if(b.consent!==true)bad(400,'Consent is required');
  const c=contact(b),id=randomUUID(),code=cardCode(),stamp=now();
+ db.exec('BEGIN IMMEDIATE');try{
  if(db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND (mobile=? OR email=?)').get(tenant,c.mobile,c.email)) {
-  if(publicRoute)return {accepted:true};
+  if(publicRoute){db.exec('COMMIT');return {accepted:true}}
   bad(409,'Contact details already registered');
  }
  db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,email,registered_at,consent_at) VALUES(?,?,?,?,?,?,?,?)').run(id,tenant,code,c.firstName,c.mobile,c.email,stamp,stamp);
  const m=db.prepare('SELECT * FROM membership_members WHERE id=?').get(id);
  let businessName='';
  if(publicRoute){try{const p=db.prepare("SELECT profile_json FROM restaurant_setup WHERE id='primary'").get();businessName=text(JSON.parse(p?.profile_json||'{}').restaurantName,120)}catch{}}
- return {member:publicRoute?{...memberView(m),cardQr:qr(code),...(businessName?{businessName}:{})}:memberView(m,true)};
+ const response={member:publicRoute?{...memberView(m),cardQr:qr(code),...(businessName?{businessName}:{})}:memberView(m,true)};db.exec('COMMIT');return response;
+ }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
 }
 const buckets=new Map();
 function rate(key,max=30){
