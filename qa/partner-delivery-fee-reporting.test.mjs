@@ -57,7 +57,7 @@ const db=mk();
 const snapshot=()=>buildIntelligenceSnapshot(make(db,{shiftId:'s2'}));
 const pl=()=>buildProfitLoss({...make(db),filter:{shiftId:'s2'}});
 const initial=pl();assert.equal(initial.sales.net_minor,11000);assert.equal(initial.costs.cogs_minor,4500);
-assert.equal(val(snapshot(),'revenueMinor'),11000);
+assert.equal(val(snapshot(),'revenueMinor'),11000);assert.equal(snapshot().deliveryFeeMinor,0);assert.equal(snapshot().deliveryFeeRefundMinor,0);
 db.exec(`
 ALTER TABLE orders ADD COLUMN receipt_number TEXT;
 CREATE TABLE order_delivery_charges(order_id TEXT PRIMARY KEY,tenant_id TEXT,location_id TEXT,currency TEXT,charged_minor INTEGER,tax_minor INTEGER);
@@ -69,7 +69,7 @@ const check=(total,feeRefunds,cashNet,qrNet,itemRevenue)=>{
  const report=pl();assert.equal(report.sales.net_minor,total);assert.equal(report.sales.delivery_fee_minor,500);assert.equal(report.sales.delivery_fee_refund_minor,feeRefunds);
  assert.equal(report.costs.cogs_minor,4500);assert.equal(report.sales.tenders.find(x=>x.name==='Cash').net_minor,cashNet);
  assert.equal(report.sales.tenders.find(x=>x.name==='QR').net_minor,qrNet);
- const intel=snapshot();assert.equal(val(intel,'revenueMinor'),total);assert.equal(val(intel,'cogsMinor'),4500);
+ const intel=snapshot();assert.equal(val(intel,'revenueMinor'),total);assert.equal(intel.deliveryFeeMinor,500);assert.equal(intel.deliveryFeeRefundMinor,feeRefunds);assert.equal(val(intel,'cogsMinor'),4500);
  assert.equal(intel.menu.find(x=>x.id==='p').revenueMinor,itemRevenue);assert.ok(!intel.missing.some(x=>x.id==='menu-balance'));
 };
 check(11500,0,11500,-2000,11000);
