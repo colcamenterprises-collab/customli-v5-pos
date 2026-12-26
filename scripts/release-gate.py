@@ -74,6 +74,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  with tempfile.TemporaryDirectory(prefix='v5-offline-close-') as native_dist:
   run('node','node_modules/vite/bin/vite.js','build','--base=./','--outDir',native_dist,env={**os.environ,'VITE_API_BASE':'/v5-test/api','VITE_NATIVE_APP':'1'})
   run('node','qa/offline-shift-close.e2e.mjs',env={**os.environ,'OFFLINE_QA_DIST':native_dist})
+  run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
  visual_gate_failures=[]
  for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
   try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})

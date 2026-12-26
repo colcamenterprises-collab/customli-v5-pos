@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto';
 import {chromium} from 'playwright';
 import {expect} from '@playwright/test';
 import sharp from 'sharp';
@@ -12,9 +13,10 @@ import {startPlatformAuthFixture} from './platform-auth-fixture.mjs';
 const root=process.cwd(), dist=path.resolve(process.env.UI_DIST||'dist'), base=process.env.UI_BASE||'/v5/', update=process.argv.includes('--update-baselines');
 if(update && process.env.ALLOW_VISUAL_BASELINE_UPDATE!=='reviewed') throw Error('Baseline replacement requires ALLOW_VISUAL_BASELINE_UPDATE=reviewed and a reviewed baseline diff.');
 const refs=path.join(root,'qa/visual-baselines'),output=path.join(root,'qa/release-results',base.includes('test')?'test':'production');mkdirSync(output,{recursive:true});
+const auditLocation=randomUUID();
 const data=mkdtempSync(path.join(tmpdir(),'v5-ui-gate-')),password='isolated-ui-release-test',fixture=await startPlatformAuthFixture();
 const portServer=http.createServer();await new Promise(r=>portServer.listen(0,'127.0.0.1',r));const apiPort=portServer.address().port;await new Promise(r=>portServer.close(r));
-const api=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(apiPort),V5_DATA_DIR:data,V5_BOOTSTRAP_PASSWORD:password,V5_DEMO_SEED:'1',V5_API_PREFIX:base+'api',V5_PRINT_KDS_DB:'',PLATFORM_AUTH_INTROSPECT_URL:fixture.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:fixture.secret,PLATFORM_TENANT_ID:fixture.tenantId},stdio:['ignore','pipe','pipe']});let apiLog='';api.stderr.on('data',c=>apiLog+=c);
+const api=spawn(process.execPath,['server.mjs'],{cwd:root,env:{...process.env,PORT:String(apiPort),V5_DATA_DIR:data,V5_BOOTSTRAP_PASSWORD:password,V5_DEMO_SEED:'1',V5_API_PREFIX:base+'api',V5_PRINT_KDS_DB:'',PLATFORM_AUTH_INTROSPECT_URL:fixture.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:fixture.secret,PLATFORM_TENANT_ID:fixture.tenantId,PLATFORM_LOCATION_ID:auditLocation},stdio:['ignore','pipe','pipe']});let apiLog='';api.stderr.on('data',c=>apiLog+=c);
 const web=http.createServer(async(req,res)=>{try{
  if(req.url.startsWith('/v5-auth/api/auth/')||req.url.startsWith('/v5-auth-test/api/auth/')){const prefix=req.url.startsWith('/v5-auth-test/')?'/v5-auth-test/api/auth':'/v5-auth/api/auth',chunks=[];for await(const c of req)chunks.push(c);const r=await fetch(fixture.url+req.url.slice(prefix.length),{method:req.method,headers:{'Content-Type':req.headers['content-type']||'application/json'},body:['GET','HEAD'].includes(req.method)?undefined:Buffer.concat(chunks)});res.writeHead(r.status,{'Content-Type':'application/json'});res.end(await r.text());return}
  if(req.url.startsWith(base+'api/')){const chunks=[];for await(const c of req)chunks.push(c);const headers={...req.headers};delete headers.host;delete headers.origin;const r=await fetch('http://127.0.0.1:'+apiPort+req.url,{method:req.method,headers,...(['GET','HEAD'].includes(req.method)?{}:{body:Buffer.concat(chunks)})});res.writeHead(r.status,{'Content-Type':r.headers.get('content-type')||'application/json'});res.end(Buffer.from(await r.arrayBuffer()));return}
@@ -147,6 +149,7 @@ try{
  console.log('PASS real API modifier picker: optional over 30, configured quantity, required choice, upper bound and tablet layout');
  const notes=page.getByRole('textbox',{name:/^Notes for /});
  await notes.fill('Less salt with Coke');
+ fixture.setLocation(auditLocation);
  await page.getByRole('button',{name:'Clear All',exact:true}).click();
  await expect(notes).toHaveCount(0);
  const plain=(await request('/products')).find(p=>p.id!==product.id&&p.available);

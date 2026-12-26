@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import {readFileSync,existsSync,statSync,mkdirSync} from 'node:fs';
 import {chromium} from '@playwright/test';
-const dist=path.resolve('test-dist');
+const dist=path.resolve(process.env.CLEARED_TICKET_QA_DIST||'test-dist');
 const server=http.createServer((req,res)=>{const p=new URL(req.url,'http://localhost').pathname.replace(/^\/v5-test(?=\/)/,'');const file=path.resolve(dist,'.'+(p==='/'?'/index.html':p));if(!file.startsWith(dist+path.sep)||!existsSync(file)||!statSync(file).isFile()){res.writeHead(404);res.end();return}res.setHeader('Content-Type',({'.html':'text/html','.js':'text/javascript','.css':'text/css','.svg':'image/svg+xml'})[path.extname(file)]||'application/octet-stream');res.end(readFileSync(file))});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+server.address().port+'/v5-test/';
 const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH||undefined,args:['--no-sandbox','--disable-dev-shm-usage']});

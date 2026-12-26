@@ -11,6 +11,7 @@ async function verify(width,enabled,scan){
  const c=await browser.newContext({viewport:{width,height:900}});let orders=[],lookups=[];const errors=[];
  try{await c.addInitScript(()=>sessionStorage.setItem('customli-platform-session','fixture'));
  await c.route('**/api/**',r=>{const p=new URL(r.request().url()).pathname, b=()=>r.request().postDataJSON(),json=(data,status=200)=>r.fulfill({status,json:data});
+ if(p.endsWith('/cleared-tickets')&&r.request().method()==='POST')return json({id:'membership-clear-fixture',recorded:true});
  if(p.endsWith('/me'))return json({id:'cashier-1',tenantId:'fixture-tenant',username:'Fixture',role:'Cashier'});
  if(p.endsWith('/membership/availability'))return json({enabled});
  if(p.endsWith('/membership/lookup')){lookups.push(b().query);return json({member:{id:'member-one',firstName:'Test Member',active:true},offers:[{id:'member-offer',name:'Membership ten',type:'percent',value:1000,active:true}]})}
