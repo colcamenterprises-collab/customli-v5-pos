@@ -271,3 +271,52 @@ test('multiple verified removals reconcile to the rounded batch parent and prese
  assert.equal(read('one').total_cost_minor,51);
  assert.equal(consumptionFromSnapshots([read('one')],'b').quantity,0.5);
 });
+
+test('shared removal option: fully identified parent absence is an explicit zero, present target reduces exact ID, unlinked and ambiguous parents remain unknown',()=>{
+ const d=db();d.exec("CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO modifier_options VALUES('no-lettuce');INSERT INTO products VALUES('absent','Single',1,10000),('present','Double',1,10000),('unknown','Manual',1,10000),('ambiguous','Duplicate ID',1,10000);INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('meat','Meat','g',1,'kg',20000,'2026-12-18'),('lettuce','Lettuce','g',1,'kg',8000,'2026-12-18'),('other-lettuce','Lettuce','g',1,'kg',9000,'2026-12-18')");
+ migrateSaleCosts(d);d.exec("INSERT INTO food_modifier_removal_ingredients VALUES('no-lettuce','lettuce')");
+ const meat={itemId:'meat',lineType:'ingredient',quantity:90,unitUsed:'g'},lettuce={itemId:'lettuce',lineType:'ingredient',quantity:20,unitUsed:'g'};
+ const manual={manual:true,manualName:'Unknown ingredient',lineType:'ingredient',quantity:10,unitUsed:'g',manualPackQuantity:1,manualPackUnit:'kg',manualPackCostMinor:1000};
+ for(const [id,lines] of [['absent',[meat]],['present',[meat,lettuce]],['unknown',[meat,manual]],['ambiguous',[meat,{...lettuce,itemId:'other-lettuce'}]]]){
+  const created=call(d,'','POST',{name:id+' recipe',yieldQuantity:1,status:'Approved',lines});assert.equal(created.status,201);
+  d.prepare('INSERT INTO recipe_menu_links VALUES(?,?)').run(created.data.recipe.id,id);
+  d.prepare('INSERT INTO order_items VALUES(?)').run('sale-'+id);d.prepare("INSERT INTO order_item_modifiers VALUES(?,'no-lettuce','No Lettuce',1)").run('sale-'+id);
+  snapshotSaleCost(d,'sale-'+id,id,1);
+ }
+ const snap=id=>d.prepare('SELECT * FROM order_item_cost_snapshots WHERE order_item_id=?').get('sale-'+id);
+ const removal=id=>JSON.parse(snap(id).components_json).find(c=>c.component_source==='remove_parent');
+ assert.equal(snap('absent').complete,1);assert.equal(snap('absent').per_item_cost_minor,1800);
+ assert.equal(removal('absent').stock_base_per_item,0);assert.equal(removal('absent').cost_minor,0);
+ assert.equal(removal('absent').removal_outcome,'not_present_in_complete_parent');
+ assert.equal(snap('present').complete,1);assert.equal(snap('present').per_item_cost_minor,1800);
+ assert.equal(removal('present').stock_base_per_item,-20);assert.equal(removal('present').cost_minor,-160);
+ assert.equal(snap('unknown').complete,0);assert.equal(removal('unknown').stock_base_per_item,null);
+ assert.equal(snap('ambiguous').complete,0);assert.equal(removal('ambiguous').stock_base_per_item,null);
+ d.close();
+});
+test('future manual stock link is explicit, not inferred from exact title; mismatch cannot map or reprice old/current recipe',()=>{
+ const d=db();d.exec("CREATE TABLE order_items(id TEXT PRIMARY KEY);CREATE TABLE modifier_options(id TEXT PRIMARY KEY);CREATE TABLE order_item_modifiers(order_item_id TEXT,option_id TEXT,option_name TEXT,quantity INTEGER);INSERT INTO products VALUES('meal','Meal',1,10000);INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('correct','Test ingredient 8mm','g',2,'kg',21000,'2026-12-18'),('wrong-unit','Test ingredient 8mm','each',1,'each',900,'2026-12-18')");
+ migrateSaleCosts(d);
+ const body={name:'Manual fries',yieldQuantity:1,status:'Approved',lines:[{manual:true,manualName:'Test ingredient 8mm',lineType:'ingredient',quantity:125,unitUsed:'g',manualPackQuantity:2,manualPackUnit:'kg',manualPackCostMinor:8000}]};
+ const created=call(d,'','POST',body);assert.equal(created.status,201);
+ const recipeId=created.data.recipe.id,manualId=created.data.recipe.lines[0].id;
+ d.prepare('INSERT INTO recipe_menu_links VALUES(?,?)').run(recipeId,'meal');
+ d.exec("INSERT INTO order_items VALUES('before'),('mismatch'),('after'),('after-edit')");
+ snapshotSaleCost(d,'before','meal',1);
+ const prior=d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='before'").get();
+ assert.equal(JSON.parse(prior.components_json)[0].ingredient_id,null,'no title-matching link');
+ const originalCost=prior.per_item_cost_minor;assert.equal(originalCost,500);
+ d.prepare('INSERT INTO food_manual_recipe_stock_links VALUES(?,?,?)').run(manualId,'wrong-unit','g');snapshotSaleCost(d,'mismatch','meal',1);
+ const mismatch=d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='mismatch'").get();
+ assert.equal(JSON.parse(mismatch.components_json)[0].ingredient_id,null);assert.match(JSON.parse(mismatch.components_json)[0].issue,/unit mismatch/);
+ assert.equal(mismatch.per_item_cost_minor,originalCost);
+ d.prepare('UPDATE food_manual_recipe_stock_links SET ingredient_id=? WHERE manual_line_id=?').run('correct',manualId);
+ snapshotSaleCost(d,'after','meal',1);
+ const after=d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='after'").get();
+ assert.equal(JSON.parse(after.components_json)[0].ingredient_id,'correct');assert.equal(JSON.parse(after.components_json)[0].stock_base_per_item,125);assert.equal(after.per_item_cost_minor,originalCost);
+ assert.equal(call(d,'/'+recipeId).data.recipe.cost_per_serve_minor,originalCost);
+ d.exec("UPDATE food_ingredients SET pack_cost_minor=29999 WHERE id='correct'");snapshotSaleCost(d,'after-edit','meal',1);assert.equal(d.prepare("SELECT per_item_cost_minor FROM order_item_cost_snapshots WHERE order_item_id='after-edit'").get().per_item_cost_minor,originalCost);
+ assert.deepEqual(d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='before'").get(),prior);
+ assert.deepEqual(d.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='mismatch'").get(),mismatch);
+ d.close();
+});
