@@ -23,6 +23,7 @@ export function migrateMembership(db){
  CREATE TABLE IF NOT EXISTS membership_members(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,card_code TEXT NOT NULL UNIQUE,first_name TEXT NOT NULL,mobile TEXT,email TEXT,registered_at TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,consent_at TEXT,source_key TEXT,source_id TEXT,CHECK(mobile IS NOT NULL OR email IS NOT NULL),UNIQUE(tenant_id,source_key,source_id));
  CREATE UNIQUE INDEX IF NOT EXISTS membership_mobile ON membership_members(tenant_id,mobile) WHERE mobile IS NOT NULL;
  CREATE UNIQUE INDEX IF NOT EXISTS membership_email ON membership_members(tenant_id,email) WHERE email IS NOT NULL;
+ CREATE TABLE IF NOT EXISTS membership_imports(tenant_id TEXT NOT NULL,preview_hash TEXT NOT NULL,imported INTEGER NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(tenant_id,preview_hash));
  CREATE TABLE IF NOT EXISTS membership_aliases(tenant_id TEXT NOT NULL,alias TEXT NOT NULL,member_id TEXT NOT NULL REFERENCES membership_members(id),PRIMARY KEY(tenant_id,alias));
  CREATE TABLE IF NOT EXISTS membership_offers(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,name TEXT NOT NULL,type TEXT NOT NULL CHECK(type IN ('percent','fixed')),value INTEGER NOT NULL CHECK(value>0),active INTEGER NOT NULL DEFAULT 1,starts_at TEXT,ends_at TEXT,retired_at TEXT);
  CREATE TABLE IF NOT EXISTS membership_purchases(order_id TEXT PRIMARY KEY REFERENCES orders(id),tenant_id TEXT NOT NULL,member_id TEXT NOT NULL REFERENCES membership_members(id),offer_id TEXT,offer_name TEXT,offer_type TEXT,offer_value INTEGER,discount_minor INTEGER NOT NULL,created_at TEXT NOT NULL);
@@ -34,8 +35,9 @@ const available=(tenant)=>{try{const scopes=JSON.parse(process.env.V5_MEMBERSHIP
 const enabled=(db,tenant)=>available(tenant)&&Boolean(settings(db,tenant)?.enabled);
 function ready(db,tenant){if(!enabled(db,tenant))bad(409,'Membership is not enabled')}
 function contact(b){
- const firstName=text(b.firstName,121),raw=text(b.mobile,100),email=text(b.email,255).toLowerCase(),mobile=raw.replace(/[ .()-]/g,'');
- if(!firstName||firstName.length>120||(!mobile&&!email)||mobile&&!/^\+?[0-9]{7,15}$/.test(mobile)||email&&(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254))bad(400,'Enter a first name and valid mobile or email');
+ if(!b||typeof b!=='object'||typeof b.firstName!=='string'||b.firstName.length>120||b.mobile!=null&&(typeof b.mobile!=='string'||b.mobile.length>100)||b.email!=null&&(typeof b.email!=='string'||b.email.length>254))bad(400,'Enter valid contact details');
+ const firstName=b.firstName.trim(),raw=(b.mobile||'').trim(),email=(b.email||'').trim().toLowerCase(),mobile=raw.replace(/[ .()-]/g,'');
+ if(!firstName||firstName.length>120||/^[=+@-]/.test(firstName)||/^[=+@-]/.test(email)||/[\u0000-\u001f\u007f]/.test(firstName+raw+email)||(!mobile&&!email)||mobile&&!/^\+?[0-9]{7,15}$/.test(mobile)||email&&(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254))bad(400,'Enter a first name and valid mobile or email');
  return {firstName,mobile:mobile||null,email:email||null};
 }
 function memberView(m,full=false){return {id:m.id,cardCode:m.card_code,firstName:m.first_name,registeredAt:m.registered_at,active:Boolean(m.active),...(full?{mobile:m.mobile,email:m.email,cardQr:qr(m.card_code)}:{})}}
@@ -77,6 +79,36 @@ function parseOffer(b){
  const start=date(b.startsAt),end=date(b.endsAt);if(start&&end&&start>=end)bad(400,'End date must follow start date');
  return {name,type,value,start,end,active:b.active!==false?1:0};
 }
+function importPlan(db,tenant,b){
+ const rows=b?.rows;
+ if(!Array.isArray(rows)||!rows.length||rows.length>500||Buffer.byteLength(JSON.stringify(rows))>250000)bad(400,'Import 1–500 rows, up to 250 KB');
+ const previewHash=createHash('sha256').update(JSON.stringify(rows)).digest('hex'),seenMobile=new Set(),seenEmail=new Set();
+ const normalized=[],results=rows.map((row,index)=>{
+  try{
+   if(!row||Object.keys(row).some(k=>!['firstName','mobile','email'].includes(k)))bad(400,'Map first name, mobile and email only');
+   const c=contact(row);
+   if((c.mobile&&seenMobile.has(c.mobile))||(c.email&&seenEmail.has(c.email))||db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND (mobile=? OR email=?)').get(tenant,c.mobile,c.email))return {index,status:'duplicate',message:'Duplicate contact'};
+   if(c.mobile)seenMobile.add(c.mobile);if(c.email)seenEmail.add(c.email);
+   normalized.push(c);return {index,status:'ready',message:'Ready'};
+  }catch{return {index,status:'invalid',message:'Invalid name or contact details'}}
+ });
+ return {previewHash,normalized,rows:results,ready:normalized.length,total:rows.length,canCommit:normalized.length===rows.length};
+}
+function importMembers(db,tenant,b,commit){
+ if(!commit){const {normalized,...response}=importPlan(db,tenant,b);return response}
+ if(!Array.isArray(b?.rows)||!b.rows.length||b.rows.length>500||Buffer.byteLength(JSON.stringify(b.rows))>250000)bad(400,'Invalid import');
+ const hash=createHash('sha256').update(JSON.stringify(b.rows)).digest('hex');
+ if(!equal(hash,b.previewHash))bad(409,'Preview this exact import before committing');
+ db.exec('BEGIN IMMEDIATE');try{
+  const previous=db.prepare('SELECT imported FROM membership_imports WHERE tenant_id=? AND preview_hash=?').get(tenant,hash);
+  if(previous){db.exec('COMMIT');return {imported:previous.imported,replayed:true}}
+  const p=importPlan(db,tenant,b);if(!p.canCommit)bad(409,'Resolve every invalid or duplicate row and preview again');
+  const insert=db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,email,registered_at,consent_at,source_key) VALUES(?,?,?,?,?,?,?,NULL,?)');
+  for(const c of p.normalized)insert.run(randomUUID(),tenant,cardCode(),c.firstName,c.mobile,c.email,now(),'owner-csv');
+  db.prepare('INSERT INTO membership_imports VALUES(?,?,?,?)').run(tenant,hash,p.ready,now());
+  db.exec('COMMIT');return {imported:p.ready,replayed:false}
+ }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
+}
 export function membershipRoute({db,p,method,b,url,user,res,send}){
  const tenant=scope(user);
  if(p==='/membership/availability'&&method==='GET'){pos(user);return send(res,200,{enabled:enabled(db,tenant)})}
@@ -100,6 +132,7 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
   }
  }
  ready(db,tenant);
+ if((p==='/membership/import/preview'||p==='/membership/import/commit')&&method==='POST')return send(res,200,importMembers(db,tenant,b,p.endsWith('/commit')));
  if(p==='/membership/registration-qr'&&method==='POST'){
   let u;try{u=new URL(b.url)}catch{bad(400,'Invalid registration URL')}
   if(!['https://customli.io','https://www.customli.io'].includes(u.origin)||!['/v5-dashboard/','/v5-dashboard-test/'].includes(u.pathname)||u.search||u.hash!=='#member-register='+settings(db,tenant)?.registration_token)bad(400,'Invalid registration URL');

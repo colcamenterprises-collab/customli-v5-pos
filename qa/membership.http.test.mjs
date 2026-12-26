@@ -24,6 +24,13 @@ try{
  const created=await req('/membership/register','POST',contact);assert.equal(created.status,201);const member=created.data.member;assert(member.cardCode.startsWith('V5M-'));assert(member.cardQr.length>10);assert.equal(member.mobile,undefined);
  const duplicate=await req('/membership/register','POST',contact);assert.deepEqual(duplicate.data,{accepted:true});assert.equal((await req('/membership/members')).status,401);
  auth=identity.token;const list=await req('/membership/members?q=Synthetic');assert.equal(list.status,200);assert.equal(list.data.total,1);assert.equal(list.data.members[0].mobile,'0901234567');
+ const rows=[{firstName:'Imported',email:'NEW@example.test'},{firstName:'Imported Two',mobile:'0891234567'}];
+ const preview=await req('/membership/import/preview','POST',{rows});assert.equal(preview.status,200);assert.equal(preview.data.ready,2);assert.equal((await req('/membership/members')).data.total,1);
+ assert.equal((await req('/membership/import/commit','POST',{rows,previewHash:'bad'})).status,409);
+ const imported=await req('/membership/import/commit','POST',{rows,previewHash:preview.data.previewHash});assert.deepEqual(imported.data,{imported:2,replayed:false});
+ const same=await req('/membership/import/commit','POST',{rows,previewHash:preview.data.previewHash});assert.deepEqual(same.data,{imported:2,replayed:true});
+ let rejects=await req('/membership/import/preview','POST',{rows:[{firstName:'Duplicate',email:'new@example.test'},{firstName:'=BAD',email:'formula@example.test'}]});assert.equal(rejects.data.canCommit,false);
+ assert.equal((await req('/membership/import/commit','POST',{rows:[{firstName:'Duplicate',email:'new@example.test'},{firstName:'=BAD',email:'formula@example.test'}],previewHash:rejects.data.previewHash})).status,409);
  const rule=await req('/membership/offers','POST',{name:'Member 10%',type:'percent',value:1000,active:true});assert.equal(rule.status,201);const offer=rule.data.offer;
  const q=await req('/membership/registration-qr','POST',{url:'https://customli.io/v5-dashboard-test/#member-register='+registrationToken});assert.equal(q.status,200);assert(q.data.qr.length>10);
  const db=new DatabaseSync(path.join(dir,'pos.sqlite'));const product=db.prepare('SELECT * FROM products LIMIT 1').get();db.close();
