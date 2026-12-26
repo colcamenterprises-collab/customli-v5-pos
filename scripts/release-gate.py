@@ -31,6 +31,9 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  tested=state()
  if any(started[k]!=tested[k] for k in ['commit','source']):sys.exit('BLOCKED: source changed during build.')
  for test in ['qa/intelligence-api.test.mjs','qa/intelligence-data.test.mjs','qa/intelligence-insights.test.mjs','qa/intelligence-acceptance.http.mjs','qa/universal-api.test.mjs','qa/recipe-financial.e2e.mjs','qa/native-print-queue.test.mjs','qa/platform-auth.test.mjs','qa/native-bluetooth.test.mjs','qa/menu-costs.test.mjs','qa/recipe-costing.test.mjs','qa/stock-control.test.mjs','qa/shift-stock-review.test.mjs','qa/historical-daily-close.test.mjs','qa/historical-expenses-rebase.test.mjs','qa/shift-reconciliation.test.mjs','qa/shift-tasks.test.mjs','qa/shift-food.test.mjs','qa/onboarding.test.mjs','qa/onboarding.http.test.mjs','qa/expenses.test.mjs','qa/expenses.http.test.mjs','qa/phase1.integration.mjs','qa/modifier-migration.test.mjs','qa/print-studio.test.mjs','qa/print-contracts.test.mjs','qa/native-auto.test.mjs','qa/native-receipt-encoding.test.mjs','qa/receipt-layout-regression.test.mjs','qa/sales-channels.test.mjs'] :run('node',test)
+ run('node','--test','qa/cleared-ticket-client.test.mjs')
+ run('node','qa/cleared-tickets.http.test.mjs')
+ run('node','qa/cleared-tickets.e2e.mjs')
  run('node','qa/recipe-cards.test.mjs')
  run('node','qa/recipe-cards.http.test.mjs')
  run('node','qa/pos-recipe-cards.e2e.mjs',env={**os.environ,'RECIPE_QA_DIST':'test-dist'})
@@ -71,6 +74,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  with tempfile.TemporaryDirectory(prefix='v5-offline-close-') as native_dist:
   run('node','node_modules/vite/bin/vite.js','build','--base=./','--outDir',native_dist,env={**os.environ,'VITE_API_BASE':'/v5-test/api','VITE_NATIVE_APP':'1'})
   run('node','qa/offline-shift-close.e2e.mjs',env={**os.environ,'OFFLINE_QA_DIST':native_dist})
+  run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
  visual_gate_failures=[]
  for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
   try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})
