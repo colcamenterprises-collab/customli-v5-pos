@@ -34,6 +34,11 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','--test','qa/cleared-ticket-client.test.mjs')
  run('node','qa/cleared-tickets.http.test.mjs')
  run('node','qa/cleared-tickets.e2e.mjs')
+ run('node','--test','qa/ticket-journal-client.test.mjs')
+ run('node','--test','qa/fraud-audit.test.mjs','qa/fraud-drawer-control.test.mjs','qa/fraud-kitchen-stock.test.mjs','qa/fraud-finance-reconcile.test.mjs','qa/fraud-finance-rollback.test.mjs','qa/manual-stock-link-review.test.mjs','qa/fraud-exceptions.test.mjs','qa/grok-fraud-monitor.test.mjs','qa/native-drawer.test.mjs')
+ run('node','qa/ticket-journal.http.test.mjs')
+ run('node','qa/fraud-finance-portable.http.test.mjs')
+ run('node','qa/ticket-journal.e2e.mjs')
  run('node','qa/recipe-cards.test.mjs')
  run('node','qa/recipe-cards.http.test.mjs')
  run('node','qa/pos-recipe-cards.e2e.mjs',env={**os.environ,'RECIPE_QA_DIST':'test-dist'})
@@ -75,6 +80,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
   run('node','node_modules/vite/bin/vite.js','build','--base=./','--outDir',native_dist,env={**os.environ,'VITE_API_BASE':'/v5-test/api','VITE_NATIVE_APP':'1'})
   run('node','qa/offline-shift-close.e2e.mjs',env={**os.environ,'OFFLINE_QA_DIST':native_dist})
   run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
+  run('node','qa/ticket-journal.e2e.mjs',env={**os.environ,'TICKET_QA_NATIVE':'1','TICKET_QA_DIST':native_dist})
  visual_gate_failures=[]
  for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
   try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})
