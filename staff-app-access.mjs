@@ -18,6 +18,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (mode === 'CDS') {
     return has('applications.cds') && read && ['/me', '/display', '/display/terminals', '/language-policy'].includes(path);
   }
+  if(path==='/recipe-cards'||path.startsWith('/recipe-cards/'))return read&&mode!=='KDS';
   const pos = has('applications.pos');
   const dashboard = mode !== 'POS' && has('applications.dashboard');
   if (read && path.startsWith('/stock-control/shift/') && has('operations.closing.checklist')) return true;
