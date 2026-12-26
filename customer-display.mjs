@@ -1,3 +1,4 @@
+import {resolveMembership} from './membership.mjs';
 import {templates,location} from './print-model.mjs';
 import {readDisplayLanguagePolicy} from './language-policy.mjs';
 // Customer snapshots contain no staff, cash drawer, cost or account fields.
@@ -41,7 +42,8 @@ export function customerDisplay({db,bad,priceOrderLine,channelFor,priceFor,getOr
    const channel=channelFor(db,b.channelId||'in-store');if(!channel)bad(400,'Choose an active sales channel');
    const items=b.items.map(line=>{const product=db.prepare('SELECT * FROM products WHERE id=? AND active=1').get(String(line.productId));if(!product)bad(400,'An item is unavailable');const priced=priceOrderLine(db,line,product);const base=priceFor(db,product.id,channel.id);if(!Number.isSafeInteger(base))bad(400,'Sales channel price is unavailable');return {productId:product.id,name:product.name,quantity:Number(line.quantity),unitPrice:base+priced.price-product.price};});
    const subtotal=items.reduce((sum,x)=>sum+x.unitPrice*x.quantity,0);
-   let discount=0;
+   const membership=resolveMembership(db,user,b,subtotal,channel.kind==='partner');
+   let discount=membership?.discount||0;
    if(b.discountId){const rule=db.prepare('SELECT * FROM discount_catalog WHERE id=? AND active=1').get(String(b.discountId));if(!rule)bad(400,'Discount is unavailable');if(user.role==='Cashier'&&rule.access_mode!=='cashier')bad(403,'This discount requires approval');discount=rule.kind==='percent'?Math.round(subtotal*rule.value/10000):Math.min(subtotal,rule.value);}
    if(channel.kind==='partner'){discount=Number(b.partnerDiscountMinor||0);if(!Number.isSafeInteger(discount)||discount<0||discount>subtotal)bad(400,'Check the delivery discount');}
    snapshot={...snapshot,items,subtotal,discount,total:subtotal-discount,state:'order'};

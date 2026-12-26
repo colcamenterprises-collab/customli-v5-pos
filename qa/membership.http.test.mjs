@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {startPlatformAuthFixture} from './platform-auth-fixture.mjs';
+const dir=mkdtempSync(path.join(tmpdir(),'customli-membership-http-'));
+const probe=net.createServer();await new Promise(ok=>probe.listen(0,'127.0.0.1',ok));const port=probe.address().port;await new Promise(ok=>probe.close(ok));
+const locationId=randomUUID(),identity=await startPlatformAuthFixture({locationId}),api='http://127.0.0.1:'+port+'/v5-test/api';
+const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url).pathname,env:{...process.env,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:identity.tenantId,PLATFORM_LOCATION_ID:locationId,V5_MEMBERSHIP_ACTIVATION_SCOPE:JSON.stringify([{tenantId:identity.tenantId,locationId}]),V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:''},stdio:['ignore','pipe','pipe']});
+let log='';child.stderr.on('data',x=>log+=x);
+let auth=identity.token,device={};
+async function req(p,method='GET',body){const r=await fetch(api+p,{method,headers:{...(auth?{Authorization:'Bearer '+auth}:{}),...device,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()}}
+try{
+ let ready=false;for(let i=0;i<150;i++){try{await fetch(api+'/health');ready=true;break}catch{await new Promise(r=>setTimeout(r,50))}}assert(ready,'Isolated API did not start: '+log);
+ const s=await req('/membership/settings');assert.equal(s.status,200);assert.equal(s.data.enabled,false);assert.equal(s.data.available,true);
+ identity.setLocations([]);assert.equal((await req('/membership/settings','PUT',{enabled:true})).status,403);identity.setLocation(locationId);
+ const set=await req('/membership/settings','PUT',{enabled:true,registrationEnabled:true});assert.equal(set.status,200);const registrationToken=set.data.registrationToken;
+ const contact={registrationToken,firstName:'Synthetic',mobile:'0901234567',consent:true};
+ auth='';assert.equal((await req('/membership/register','POST',{...contact,registrationToken:'invalid'})).status,404);assert.equal((await req('/membership/register','POST',{...contact,consent:false})).status,400);
+ const created=await req('/membership/register','POST',contact);assert.equal(created.status,201);const member=created.data.member;assert(member.cardCode.startsWith('V5M-'));assert(member.cardQr.length>10);assert.equal(member.mobile,undefined);
+ const duplicate=await req('/membership/register','POST',contact);assert.deepEqual(duplicate.data,{accepted:true});assert.equal((await req('/membership/members')).status,401);
+ auth=identity.token;const list=await req('/membership/members?q=Synthetic');assert.equal(list.status,200);assert.equal(list.data.total,1);assert.equal(list.data.members[0].mobile,'0901234567');
+ const rule=await req('/membership/offers','POST',{name:'Member 10%',type:'percent',value:1000,active:true});assert.equal(rule.status,201);const offer=rule.data.offer;
+ const q=await req('/membership/registration-qr','POST',{url:'https://customli.io/v5-dashboard-test/#member-register='+registrationToken});assert.equal(q.status,200);assert(q.data.qr.length>10);
+ const db=new DatabaseSync(path.join(dir,'pos.sqlite'));const product=db.prepare('SELECT * FROM products LIMIT 1').get();db.close();
+ device={'X-Customli-Location':locationId,'X-Customli-Installation':randomUUID(),'X-Customli-Mode':'POS'};
+ assert.equal((await req('/membership/members')).status,403);
+ const lookup=await req('/membership/lookup','POST',{query:member.cardCode});assert.equal(lookup.status,200);assert.equal(lookup.data.member.mobile,undefined);assert.equal(lookup.data.offers[0].id,offer.id);
+ const shift=await req('/shift/open','POST',{openingCash:0});assert.equal(shift.status,201);
+ const payload={idempotencyKey:randomUUID(),expectedShiftId:shift.data.shift.id,expectedTotalMinor:product.price-Math.round(product.price/10),items:[{productId:product.id,quantity:1}],mode:'Takeaway',channelId:'in-store',paymentMethod:'Cash',received:100,membership:{memberId:member.id,offerId:offer.id}};
+ const invalid=await req('/orders','POST',{...payload,membership:{memberId:randomUUID(),offerId:offer.id}});assert.equal(invalid.status,409,JSON.stringify(invalid));
+ const order=await req('/orders','POST',payload);assert.equal(order.status,201,JSON.stringify(order));assert.equal(order.data.discount_total,Math.round(product.price/10));
+ const replay=await req('/orders','POST',payload);assert.equal(replay.status,200);assert.equal(replay.data.id,order.data.id);
+ device={};const history=await req('/membership/members/'+member.id+'/history');assert.equal(history.status,200);assert.equal(history.data.purchases.length,1);assert.equal(history.data.purchases[0].orderId,order.data.id);assert.equal(history.data.purchases[0].offerName,'Member 10%');
+ assert.equal((await req('/membership/offers/'+offer.id,'DELETE')).status,200);const after=await req('/membership/members/'+member.id+'/history');assert.equal(after.data.purchases[0].offerName,'Member 10%');
+ console.log('PASS membership HTTP public register, admin search/QR/offer, POS checkout idempotency, immutable offer history and permissions');
+}finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited;}await identity.close();rmSync(dir,{recursive:true,force:true})}
