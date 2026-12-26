@@ -1,4 +1,5 @@
 // V5 shift analytics — Manager/Owner reconciliation, no transaction mutations.
+import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import {randomUUID} from 'node:crypto';
 import {shiftCostSummary} from './sales-costs.mjs';
 const json=(res,status,body)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(body));};
@@ -30,8 +31,9 @@ function ensureSignoffTables(db){
   BEGIN SELECT RAISE(ABORT,'Shift sign-off audit is immutable'); END;`);
 }
 const summary=(db,shift)=>{
- const o=db.prepare("SELECT o.payment_method, count(*) receipts, coalesce(sum(o.subtotal),0) gross, coalesce(sum(o.discount_total),0) discounts, coalesce(sum(o.total-o.discount_total),0) tender FROM orders o WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY o.payment_method").all(shift.id);
- const r=db.prepare("SELECT r.payment_method, coalesce(sum(r.amount),0) refund_amount FROM refunds r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=? GROUP BY r.payment_method").all(shift.id);
+ const ledger=deliveryLedger(db);
+ const o=db.prepare("SELECT o.payment_method, count(*) receipts, coalesce(sum(o.subtotal+"+ledger.fee('o')+"),0) gross, coalesce(sum("+ledger.fee('o')+"),0) delivery_fee_minor, coalesce(sum(o.discount_total),0) discounts, coalesce(sum(o.total-o.discount_total),0) tender FROM orders o WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY o.payment_method").all(shift.id);
+ const r=db.prepare("SELECT r.payment_method, coalesce(sum(r.amount),0) refund_amount FROM ("+ledger.refundSource+") r JOIN orders o ON o.id=r.order_id WHERE o.shift_id=? GROUP BY r.payment_method").all(shift.id);
  const movements=db.prepare("SELECT direction, coalesce(sum(amount),0) amount FROM shift_cash_movements WHERE shift_id=? GROUP BY direction").all(shift.id);
  const tenders=Object.fromEntries(o.map(x=>[x.payment_method,{orders:x.receipts,gross:num(x.gross),discounts:num(x.discounts),received:num(x.tender),refunds:0,net:num(x.tender)}]));
  for(const x of r){if(!tenders[x.payment_method])tenders[x.payment_method]={orders:0,gross:0,discounts:0,received:0,refunds:0,net:0};tenders[x.payment_method].refunds+=num(x.refund_amount);tenders[x.payment_method].net-=num(x.refund_amount);}
@@ -41,7 +43,7 @@ const summary=(db,shift)=>{
  const variance=shift.closing_cash==null?null:num(shift.closing_cash)-expectedCash;
  const costs=shiftCostSummary(db,shift.id),signoff=db.prepare('SELECT * FROM shift_signoffs WHERE shift_id=?').get(shift.id);
  if(o.length===0&&costs.items_to_cost===0){costs.costs_available=true;costs.cogs_minor=0;}
- return {...shift,gross_sales:gross,discounts,refunds,net_sales:net,order_count:o.reduce((a,x)=>a+x.receipts,0),tenders,money_in:num(moneyIn),money_out:num(moneyOut),expected_cash:expectedCash,variance,status:shift.closed_at==null?'open':variance===0?'balanced':'difference',...costs,signoff:signoff||null,labor_cost_pct:signoff&&net>0?signoff.labor_cost_minor/net*100:null,sales_per_labor_hour:signoff&&signoff.staff_hours>0?net/signoff.staff_hours:null,prime_cost_minor:signoff&&costs.costs_available?signoff.labor_cost_minor+costs.cogs_minor:null,prime_cost_pct:signoff&&costs.costs_available&&net>0?(signoff.labor_cost_minor+costs.cogs_minor)/net*100:null,profitability_available:false};
+ return {...shift,gross_sales:gross,delivery_fee_minor:o.reduce((n,x)=>n+num(x.delivery_fee_minor),0),delivery_fee_refund_minor:ledger.refundRows('o.shift_id=?',[shift.id]).reduce((n,x)=>n+num(x.amount),0),discounts,refunds,net_sales:net,order_count:o.reduce((a,x)=>a+x.receipts,0),tenders,money_in:num(moneyIn),money_out:num(moneyOut),expected_cash:expectedCash,variance,status:shift.closed_at==null?'open':variance===0?'balanced':'difference',...costs,signoff:signoff||null,labor_cost_pct:signoff&&net>0?signoff.labor_cost_minor/net*100:null,sales_per_labor_hour:signoff&&signoff.staff_hours>0?net/signoff.staff_hours:null,prime_cost_minor:signoff&&costs.costs_available?signoff.labor_cost_minor+costs.cogs_minor:null,prime_cost_pct:signoff&&costs.costs_available&&net>0?(signoff.labor_cost_minor+costs.cogs_minor)/net*100:null,profitability_available:false};
 };
 export function handleShiftAnalytics(url,method,res,db,user,b={}){
  const p=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
@@ -103,7 +105,15 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
      if(cogs===null)g.all_costed=false;else g.cogs_minor+=cogs;
     }
    }
-   const pack=map=>[...map.values()].map(x=>({name:x.name,orders:x.orders.size,quantity:x.quantity,gross_sales_minor:x.gross_sales_minor,net_sales_minor:x.net_sales_minor,costs_available:x.all_costed,cogs_minor:x.all_costed?x.cogs_minor:null,gross_margin_minor:x.all_costed?x.net_sales_minor-x.cogs_minor:null,gross_margin_pct:x.all_costed&&x.net_sales_minor>0?(x.net_sales_minor-x.cogs_minor)/x.net_sales_minor*100:null})).sort((a,b)=>b.gross_margin_minor-a.gross_margin_minor);
+   const ledger=deliveryLedger(db);
+   const feeRows=db.prepare("SELECT o.id,o.channel_id,"+ledger.fee('o')+" AS fee FROM orders o WHERE o.created_at>=? AND o.created_at<? AND o.status IN ('paid','refunded')").all(start,end);
+   const feeRefunds=ledger.refundRows('o.created_at>=? AND o.created_at<?',[start,end]);
+   for(const order of feeRows.filter(row=>row.fee>0)){
+    const channel=channels.get(order.channel_id)||'Direct';const group=grouped.channels.get(channel);if(!group)throw Error('Missing item evidence for fee order');
+    const refunded=feeRefunds.filter(r=>r.order_id===order.id).reduce((n,r)=>n+num(r.amount),0);
+    group.delivery_fee_minor=(group.delivery_fee_minor||0)+order.fee;group.delivery_fee_refund_minor=(group.delivery_fee_refund_minor||0)+refunded;group.gross_sales_minor+=order.fee;group.net_sales_minor+=order.fee-refunded;
+   }
+   const pack=map=>[...map.values()].map(x=>({name:x.name,orders:x.orders.size,quantity:x.quantity,delivery_fee_minor:x.delivery_fee_minor||0,delivery_fee_refund_minor:x.delivery_fee_refund_minor||0,gross_sales_minor:x.gross_sales_minor,net_sales_minor:x.net_sales_minor,costs_available:x.all_costed,cogs_minor:x.all_costed?x.cogs_minor:null,gross_margin_minor:x.all_costed?x.net_sales_minor-x.cogs_minor:null,gross_margin_pct:x.all_costed&&x.net_sales_minor>0?(x.net_sales_minor-x.cogs_minor)/x.net_sales_minor*100:null})).sort((a,b)=>b.gross_margin_minor-a.gross_margin_minor);
    const items=pack(grouped.items),channelRows=pack(grouped.channels);
    json(res,200,{from,to,timezone:'Asia/Bangkok',items,channels:channelRows,fee_note:'Gross margin subtracts recipe COGS only; channel commissions, payment fees and operating expenses are not included.'});return true;
   }catch(e){json(res,500,{message:'Gross margin data could not be loaded.'});return true;}
@@ -123,9 +133,11 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
    const s=db.prepare('SELECT * FROM shifts WHERE id=?').get(id);
    if(!s)return json(res,404,{message:'Shift not found.'}),true;
    const shift=summary(db,s);
-   const receipts=db.prepare("SELECT id,receipt_number,created_at,payment_method,mode,subtotal,discount_total,refund_total,total,status FROM orders WHERE shift_id=? AND status IN ('paid','refunded') ORDER BY created_at,receipt_number").all(id);
+   const ledger=deliveryLedger(db);
+   const receipts=db.prepare("SELECT id,receipt_number,created_at,payment_method,mode,subtotal,discount_total,refund_total,total,status,"+ledger.fee('orders')+" AS delivery_fee_minor FROM orders WHERE shift_id=? AND status IN ('paid','refunded') ORDER BY created_at,receipt_number").all(id);
    const movements=db.prepare("SELECT direction,amount,description,place,recorded_by,created_at FROM shift_cash_movements WHERE shift_id=? ORDER BY created_at").all(id);
    const adjustments=db.prepare("SELECT r.created_at,r.amount,r.quantity,r.reason,r.payment_method,o.receipt_number,oi.name AS item_name FROM refunds r JOIN orders o ON r.order_id=o.id JOIN order_items oi ON oi.id=r.item_id WHERE o.shift_id=? ORDER BY r.created_at").all(id);
+   adjustments.push(...ledger.refundRows('o.shift_id=?',[id]));adjustments.sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at)));
    const items=db.prepare("SELECT oi.name, sum(oi.quantity) quantity, sum(oi.quantity*oi.price) gross_sales FROM order_items oi JOIN orders o ON oi.order_id=o.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY oi.name ORDER BY quantity DESC,oi.name").all(id);
    json(res,200,{timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
   }

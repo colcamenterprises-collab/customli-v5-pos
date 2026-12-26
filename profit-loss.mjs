@@ -1,7 +1,8 @@
+import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import {reconcileGrabSettlement} from './grab-settlement.mjs';
 const localDay=t=>new Date(Date.parse(t)+7*3600000).toISOString().slice(0,10);
 const sum=(list,key)=>list.reduce((total,row)=>total+Number(row[key]||0),0);
-const money=()=>({gross_minor:0,discount_minor:0,refund_minor:0,net_minor:0});
+const money=()=>({gross_minor:0,discount_minor:0,refund_minor:0,net_minor:0,delivery_fee_minor:0,delivery_fee_refund_minor:0});
 const bucket=(map,id,base)=>{if(!map.has(id))map.set(id,base);return map.get(id);};
 const holdCategories=new Set(['food & beverage','packaging & disposables','equipment','bank & merchant fees']);
 const clean=v=>String(v||'').trim().toLowerCase();
@@ -40,18 +41,20 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  const shiftBasis=exact||filter.shiftBasis;
  const picked=shiftBasis?shiftBounds:'o.created_at>=? AND o.created_at<?';
  const saleWhere=scope('shifts','s')+' AND '+scope('orders','o')+" AND o.status IN ('paid','refunded') AND "+picked;
- const orders=db.prepare('SELECT o.*,s.closed_at AS shift_closed_at FROM orders o JOIN shifts s ON s.id=o.shift_id WHERE '+saleWhere).all(...range);
+ const ledger=deliveryLedger(db,tenantId,locationId);
+ const orders=db.prepare('SELECT o.*,'+ledger.fee('o')+' AS delivery_fee_minor,s.closed_at AS shift_closed_at FROM orders o JOIN shifts s ON s.id=o.shift_id WHERE '+saleWhere).all(...range);
  const refunds=db.prepare('SELECT r.order_id,r.amount,r.payment_method,o.payment_method AS original_method,o.channel_id FROM refunds r JOIN orders o ON o.id=r.order_id JOIN shifts s ON s.id=o.shift_id WHERE '+scope('refunds','r')+' AND '+scope('orders','o')+' AND '+scope('shifts','s')+" AND o.status IN ('paid','refunded') AND "+(shiftBasis?shiftBounds:'r.created_at>=? AND r.created_at<?')).all(...range);
+ refunds.push(...ledger.refundRows(scope('orders','o')+' AND '+scope('shifts','s')+' AND '+(shiftBasis?shiftBounds:'r.created_at>=? AND r.created_at<?'),range));
  const channels=new Map(), tenders=new Map();
  const catalog=new Map(db.prepare('SELECT c.id,c.name,c.kind FROM sales_channels c WHERE '+scope('sales_channels','c')).all().map(o=>[o.id,o]));
  const channel=(id,method)=>{const key=id||'in-store', c=catalog.get(key);return bucket(channels,key,{id:key,name:c?.name||(key==='in-store'?'In-store':'Unknown channel'),kind:c?.kind||(key==='in-store'&&method!=='Partner'?'direct':'unknown'),...money(),fee_minor:0,fee_status:'not_applicable',net_after_fees_minor:0});};
  const tender=id=>bucket(tenders,id||'Unknown',{name:id||'Unknown',booked_gross_minor:0,booked_net_minor:0,...money()});
  for(const o of orders){
    const t=tender(o.payment_method);
-   for(const line of [channel(o.channel_id,o.payment_method),t]){line.gross_minor+=o.subtotal;line.discount_minor+=o.discount_total||0;}
+   for(const line of [channel(o.channel_id,o.payment_method),t]){line.gross_minor+=o.subtotal+o.delivery_fee_minor;line.delivery_fee_minor+=o.delivery_fee_minor;line.discount_minor+=o.discount_total||0;}
    t.booked_gross_minor+=o.total??o.subtotal;
  }
- for(const r of refunds)for(const t of [channel(r.channel_id,r.original_method),tender(r.payment_method||r.original_method)])t.refund_minor+=r.amount;
+ for(const r of refunds)for(const t of [channel(r.channel_id,r.original_method),tender(r.payment_method||r.original_method)]){t.refund_minor+=r.amount;if(r.refund_kind==='delivery_fee')t.delivery_fee_refund_minor+=r.amount;}
  for(const t of channels.values())t.net_minor=t.gross_minor-t.discount_minor-t.refund_minor;
  for(const t of tenders.values()){
    t.booked_net_minor=t.booked_gross_minor-t.discount_minor-t.refund_minor;
@@ -181,7 +184,7 @@ export function buildProfitLoss({db,user,tenantId,locationId,filter,settlementRe
  const known=top.net_minor-knownCogs-knownMarketFees-shiftExpense-businessExpense;
  const pending=[...channels.values()].some(c=>c.fee_status==='pending');
  return {currency:'THB',scope:{shift_id:filter.shiftId||null,from:filter.from||shifts[0]?.opened_at||null,to:filter.to||shifts[0]?.closed_at||null,basis:shiftBasis?'shift':'transaction',business_expenses_allocated:!exact},
-   settlement:{source_status:settlementRead?.status||'not_configured',unmatched_orders:unmatchedOrders,...posting},status:issues.size?'provisional':'complete',issues:[...issues].map(([code,count])=>({code,count})),sales:{...top,channels:[...channels.values()],tenders:[...tenders.values()]},
+   settlement:{source_status:settlementRead?.status||'not_configured',unmatched_orders:unmatchedOrders,...posting},status:issues.size?'provisional':'complete',issues:[...issues].map(([code,count])=>({code,count})),sales:{...top,delivery_fee_minor:sum(orders,'delivery_fee_minor'),delivery_fee_refund_minor:sum(refunds.filter(r=>r.refund_kind==='delivery_fee'),'amount'),channels:[...channels.values()],tenders:[...tenders.values()]},
    costs:{cogs_minor:missingCogs?null:knownCogs,known_cogs_minor:knownCogs,marketplace_fee_minor:pending?null:knownMarketFees,known_marketplace_fee_minor:knownMarketFees,shift_expense_minor:shiftExpense,business_expense_minor:businessExpense,personal_minor:personal,excluded_minor:excluded},
    result:{known_profit_minor:known,profit_minor:issues.size?null:known},labor,cash:{recorded_cash_sales_net_minor:tenders.get('Cash')?.net_minor||0,recorded_drawer_outflows_minor:sum(movements,'amount_minor'),recorded_cash_less_outflows_minor:(tenders.get('Cash')?.net_minor||0)-sum(movements,'amount_minor')},expenses:[...groups.values()]};
 }

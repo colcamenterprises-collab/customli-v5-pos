@@ -180,14 +180,14 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
    const snapshot={...await buildIntelligenceSnapshot({db,user,tenantId,locationId,...params,settlementReader,now:new Date(started)}),tenantId,locationId};
    requireEnabled(db,scope,entitlement,disabled);
    const status=snapshotStatus(snapshot);
-   const {period,currency,metrics,comparisons=[],channels=[],paymentVariances=[],menu=[],stock=[],purchasing=[],missing,sources}=snapshot;
+   const {period,currency,deliveryFeeMinor,deliveryFeeRefundMinor,metrics,comparisons=[],channels=[],paymentVariances=[],menu=[],stock=[],purchasing=[],missing,sources}=snapshot;
    const initial=period.shiftId?db.prepare('SELECT generated_at,outcome FROM intelligence_shift_briefings WHERE tenant_id=? AND location_id=? AND shift_id=?').get(tenantId,locationId,period.shiftId):null;
    // Response allowlist; never echo question, identity or raw business rows.
    const base={period,currency,sources,mode:provider.id,status,initialBriefing:initial?{status:initial.outcome,generatedAt:initial.generated_at?new Date(initial.generated_at).toISOString():null}:null,cost:{currency:'USD',paidUsageMinor:0,paidEnabled:false},requestId:id};
    let response,outcome=status;
    if(action==='briefing'){
     const result=verifyBriefing(await provider.briefing(snapshot,locale));
-    response={...base,metrics,comparisons,channels,paymentVariances,menu,stock,purchasing,missing,summary:result.summary,alerts:result.alerts,recommendations:result.recommendations};
+    response={...base,deliveryFeeMinor:Number.isSafeInteger(deliveryFeeMinor)?deliveryFeeMinor:null,deliveryFeeRefundMinor:Number.isSafeInteger(deliveryFeeRefundMinor)?deliveryFeeRefundMinor:null,metrics,comparisons,channels,paymentVariances,menu,stock,purchasing,missing,summary:result.summary,alerts:result.alerts,recommendations:result.recommendations};
    }else{
     const result=await provider.ask(snapshot,question,locale);
     if(typeof result?.answer!=='string'||!Array.isArray(result.evidence))throw new Error('Invalid answer.');
@@ -251,7 +251,7 @@ export function createIntelligenceClosureWorker({db,tenantId,locationId,settleme
    if(snapshot?.period?.shiftId!==shiftId)throw new Error('Briefing shift mismatch.');
    const status=snapshotStatus(snapshot),briefing=verifyBriefing(await modules.provider.briefing(snapshot));
    if(!enabled())throw new Error('Intelligence was disabled during generation.');
-   const payload=JSON.stringify({period:snapshot.period,currency:snapshot.currency,status,metrics:snapshot.metrics,summary:briefing.summary,alerts:briefing.alerts,recommendations:briefing.recommendations,missing:snapshot.missing,sources:snapshot.sources,mode:'deterministic'});
+   const payload=JSON.stringify({period:snapshot.period,currency:snapshot.currency,deliveryFeeMinor:Number.isSafeInteger(snapshot.deliveryFeeMinor)?snapshot.deliveryFeeMinor:null,deliveryFeeRefundMinor:Number.isSafeInteger(snapshot.deliveryFeeRefundMinor)?snapshot.deliveryFeeRefundMinor:null,status,metrics:snapshot.metrics,summary:briefing.summary,alerts:briefing.alerts,recommendations:briefing.recommendations,missing:snapshot.missing,sources:snapshot.sources,mode:'deterministic'});
    db.prepare(`UPDATE intelligence_shift_briefings SET outcome='ready',generated_at=?,payload_json=? WHERE tenant_id=? AND location_id=? AND shift_id=? AND outcome='running' AND attempted_at=?`).run(now(),payload,tenantId,locationId,shiftId,started);
    if(marker!==undefined)finishedMarker=marker;
    preClaimFailures=0;retryAfter=0;

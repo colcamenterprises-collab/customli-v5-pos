@@ -10,7 +10,7 @@ const fixture=()=>{
  const send=(res,status,data)=>{res.status=status;res.data=data;};
  const load=()=>({buildIntelligenceSnapshot:({tenantId,locationId,period,fromTime,toTime,shiftId})=>{
   retrievals++;assert.equal(tenantId,'tenant-1');assert.equal(locationId,'location-1');
-  return {period:{key:period,label:'Period',fromTime,toTime,shiftId},currency:'THB',metrics:[{id:'net',label:'Net revenue',value:1200,unit:'minor',source:'sales',status:'available'}],missing:[],sources:[{id:'sales',label:'Sales',path:'/reports'}],raw:{secret:'never echo'}};
+  return {period:{key:period,label:'Period',fromTime,toTime,shiftId},currency:'THB',deliveryFeeMinor:500,deliveryFeeRefundMinor:200,metrics:[{id:'net',label:'Net revenue',value:1200,unit:'minor',source:'sales',status:'available'}],missing:[],sources:[{id:'sales',label:'Sales',path:'/reports'}],raw:{secret:'never echo'}};
  },listIntelligenceShifts:({limit,before})=>({timezone:'Asia/Bangkok',shifts:[{id:before||'s1',openedAt:'2026-01-09T10:00:00Z',closedAt:'2026-01-09T19:00:00Z',businessDate:'2026-01-09'}],nextCursor:limit===1?'s1':null}),provider:deterministicProvider({buildBriefing:()=>({summary:'Briefing',alerts:[],recommendations:[]}),answerQuestion:(snapshot,question)=>({answer:question==='sales'?'Net revenue: THB 12.00':'Not supported',evidence:question==='sales'?['sales']:[],unsupported:question!=='sales'})})});
  const build=opts=>createIntelligenceHandler({db,tenantId:'tenant-1',locationId:'location-1',send,load,entitlement:()=> 'trial',now:()=>Date.parse('2026-01-10T00:00:00Z'),...opts});
  const request=async(handler,{user=owner,p='/intelligence/briefing',method='GET',query='',b}={})=>{
@@ -25,7 +25,7 @@ test('only owner in verified location; device and staff cannot read or spend',as
   assert.equal((await f.request(h,{user})).status,403);
  assert.equal(f.retrievals,0);assert.equal(f.audit().length,0);
  const res=await f.request(h,{query:'?period=today'});
- assert.equal(res.status,200);assert.equal(res.data.mode,'deterministic');assert.equal(res.data.status,'available');assert.equal(res.data.metrics[0].value,1200);
+ assert.equal(res.status,200);assert.equal(res.data.mode,'deterministic');assert.equal(res.data.status,'available');assert.equal(res.data.metrics[0].value,1200);assert.equal(res.data.deliveryFeeMinor,500);assert.equal(res.data.deliveryFeeRefundMinor,200);
  assert.equal(res.data.raw,undefined);assert.equal(res.data.tenantId,undefined);assert.equal(res.data.cost.paidUsageMinor,0);assert.equal(res.data.cost.paidEnabled,false);
  const entry=f.audit()[0];assert.equal(entry.tenant_id,'tenant-1');assert.equal(entry.location_id,'location-1');assert.equal(entry.actor_id,'owner-1');assert.equal(entry.outcome,'available');assert.equal(entry.paid_cost_minor,0);f.db.close();
 });
@@ -69,7 +69,7 @@ test('post-close work persists one initial briefing; never runs during open shif
  let open=true,shift='first-closed',fetches=0,now=Date.parse('2026-01-10T03:00:00Z');
  const load=()=>({
   resolveIntelligencePeriod:({closedOnly})=>{assert.equal(closedOnly,true);return {shiftId:shift};},
-  buildIntelligenceSnapshot:({shiftId,closedOnly})=>{assert.equal(closedOnly,true);fetches++;return {period:{key:'latest-shift',shiftId},currency:'THB',metrics:[{id:'net',value:12,status:'available'}],missing:[],sources:[]};},
+  buildIntelligenceSnapshot:({shiftId,closedOnly})=>{assert.equal(closedOnly,true);fetches++;return {period:{key:'latest-shift',shiftId},currency:'THB',deliveryFeeMinor:0,deliveryFeeRefundMinor:0,metrics:[{id:'net',value:12,status:'available'}],missing:[],sources:[]};},
   provider:deterministicProvider({buildBriefing:()=>({summary:'Brief',alerts:[],recommendations:[]}),answerQuestion:()=>({answer:'',evidence:[]})})
  });
  const create=()=>createIntelligenceClosureWorker({db,tenantId:'test-tenant',locationId:'test-location',load,now:()=>now,hasOpenShift:()=>open,disabled:()=>false,entitlement:()=> 'trial'});
@@ -79,7 +79,7 @@ test('post-close work persists one initial briefing; never runs during open shif
  shift='second-closed';assert.equal((await worker.run()).status,'ready');assert.equal(fetches,2);
  const rows=db.prepare('SELECT * FROM intelligence_shift_briefings ORDER BY generated_at').all();assert.equal(rows.length,2);
  assert(rows.every(row=>row.outcome==='ready'&&row.attempts===1&&row.tenant_id==='test-tenant'&&row.location_id==='test-location'));
- assert.equal(JSON.parse(rows[0].payload_json).period.shiftId,'first-closed');db.close();
+ assert.equal(JSON.parse(rows[0].payload_json).period.shiftId,'first-closed');assert.equal(JSON.parse(rows[0].payload_json).deliveryFeeMinor,0);assert.equal(JSON.parse(rows[0].payload_json).deliveryFeeRefundMinor,0);db.close();
 });
 test('failed background retrieval retries three times; business data unchanged',async()=>{
  const db=new DatabaseSync(':memory:');migrateIntelligence(db);db.exec("CREATE TABLE business_records(id);INSERT INTO business_records VALUES('unchanged')");

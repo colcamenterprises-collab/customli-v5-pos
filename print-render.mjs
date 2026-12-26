@@ -7,6 +7,7 @@ import sharp from 'sharp';
 import QRCode from 'qrcode';
 import {fail} from './print-model.mjs';
 import {receiptLanguage,receiptText} from './receipt-language.mjs';
+import {deliveryFeePresentation} from './delivery-fee-presentation.mjs';
 const xml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
 const money=n=>'THB '+(Number(n||0)/100).toFixed(2);
 const segmenter=new Intl.Segmenter('th',{granularity:'grapheme'});
@@ -205,8 +206,11 @@ export async function renderDocument(document,assets={}){
   const orderDiscount=delivery?Number(o.partner_order_discount==null?Math.max(0,Number(o.discount_total||0)-itemDiscount):o.partner_order_discount):Number(o.discount_total||0);
   if(itemDiscount)amount(tr('Item discounts'),'−'+money(itemDiscount));
   if(orderDiscount)amount(tr(delivery?'Order discount':'Discount'),'−'+money(orderDiscount));
+  const fee=deliveryFeePresentation(o);
+  if(fee)amount(tr('Delivery fee'),money(fee.fee));
   if(o.tax)amount(tr('Tax'),money(o.tax));
   rule();amount(tr(p==='payment'?'AMOUNT DUE':'TOTAL'),money(Number(o.total||0)-Number(o.discount_total||0)),true);rule();
+  if(fee&&fee.refunded>0){amount(tr('Food refunded'),'−'+money(fee.foodRefunded));amount(tr('Delivery fee refunded'),'−'+money(fee.refunded));}
   if(o.refund_total){centeredMoney('Refunded','−'+money(o.refund_total),.95,false);centeredMoney('Net sale',money(Number(o.total||0)-Number(o.discount_total||0)-Number(o.refund_total)),1.05,true);}
   if(p!=='payment'&&t.showPayment!==false)centered(tr('Payment:')+' '+(localized&&['Cash','QR','Card'].includes(o.payment_method)?tr(o.payment_method):o.payment_method||'—'),.9,false);
   if(o.payment_method==='Cash'&&t.showCashDetails!==false){centeredMoney('Received',money(o.received),.9,false);centeredMoney('Change',money(o.change_due),.9,false);}
