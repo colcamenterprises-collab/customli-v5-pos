@@ -1,0 +1,53 @@
+import {DatabaseSync} from 'node:sqlite';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {chromium} from '@playwright/test';
+import {migratePartners} from '../partners.mjs';
+import {migratePartnerIntake,publicPartnerIntake,ownerPartnerIntake} from '../partner-intake.mjs';
+const db=new DatabaseSync(':memory:');
+process.env.PLATFORM_TENANT_ID='tenant-a';process.env.PLATFORM_LOCATION_ID='loc-a';
+process.env.V5_PARTNERS_ACTIVATION_SCOPE='[{"tenantId":"tenant-a","locationId":"loc-a"}]';
+delete process.env.V5_PARTNER_INTAKE_SCOPE;
+db.exec(`CREATE TABLE orders(id TEXT PRIMARY KEY,tenant_id TEXT,status TEXT,total INTEGER,created_at TEXT);
+CREATE TABLE products(id TEXT PRIMARY KEY,tenant_id TEXT,name TEXT,category TEXT,price INTEGER,active INTEGER,available INTEGER,sort_order INTEGER);
+CREATE TABLE modifier_groups(id TEXT PRIMARY KEY,tenant_id TEXT,name TEXT,min_select INTEGER,max_select INTEGER,max_unlimited INTEGER,active INTEGER,sort_order INTEGER);
+CREATE TABLE product_modifier_groups(product_id TEXT,group_id TEXT);
+CREATE TABLE modifier_options(id TEXT PRIMARY KEY,tenant_id TEXT,group_id TEXT,name TEXT,price_minor INTEGER,default_quantity INTEGER,active INTEGER,sort_order INTEGER);
+CREATE TABLE sales_channels(id TEXT PRIMARY KEY,name TEXT,kind TEXT,active INTEGER);
+INSERT INTO sales_channels VALUES('in-store','In-store','direct',1);
+INSERT INTO products VALUES('p1','tenant-a','Burger','Food',10000,1,1,0),('other','tenant-b','other','Food',100,1,1,0),('null',NULL,'unknown','Food',100,1,1,0);
+INSERT INTO modifier_groups VALUES('g','tenant-a','Cheese',1,1,0,1,0);
+INSERT INTO product_modifier_groups VALUES('p1','g');
+INSERT INTO modifier_options VALUES('m1','tenant-a','g','Slice',500,1,1,0);`);
+migratePartners(db);migratePartnerIntake(db);
+const ts=new Date().toISOString(),token='A'.repeat(32);
+db.prepare('INSERT INTO partner_settings VALUES(?,?,1)').run('tenant-a','loc-a');
+db.prepare('INSERT INTO partner_venues VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('v','tenant-a','loc-a','Venue','V','private contact','private phone','Venue street',null,null,'private notes',1,500,ts,ts);
+db.prepare('INSERT INTO partner_qr VALUES(?,?,?,?,?,?,?,?)').run('q','tenant-a','loc-a','v',token,1,ts,ts);
+process.env.V5_PARTNER_INTAKE_SCOPE=process.env.V5_PARTNERS_ACTIVATION_SCOPE;
+const server=http.createServer(async(req,res)=>{try{const p=new URL(req.url,'http://localhost').pathname;let data='';for await(const x of req)data+=x;const b=data?JSON.parse(data):{};const send=(r,status,json)=>{r.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});r.end(JSON.stringify(json))};if(!publicPartnerIntake({db,p,method:req.method,b,req,res,send})){send(res,404,{message:'Not found'})}}catch(e){res.writeHead(e.status||500,{'Content-Type':'application/json'});res.end(JSON.stringify({message:e.message}))}});
+await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve)});
+const base='http://127.0.0.1:'+server.address().port;
+let browser;
+try{
+ browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH||undefined,args:['--no-sandbox','--disable-dev-shm-usage']});
+ for(const width of [390,834]){
+  const ctx=await browser.newContext({viewport:{width,height:900}});const page=await ctx.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.goto(base+'/partner-intake/page#'+token);await page.getByRole('heading',{name:'Burger',exact:true}).waitFor();
+  assert.equal(await page.getByText('unknown',{exact:true}).count(),0);
+  await page.getByLabel('Quantity',{exact:true}).fill('1');await page.getByLabel('Slice (+ 5.00)',{exact:true}).fill('1');
+  await page.getByLabel('First name').fill('Browser Fixture');await page.getByLabel('Mobile').fill('0000000000');
+  await page.getByLabel('I agree to share these details',{exact:false}).check();
+  assert.equal(await page.locator('#total').textContent(),'Food + delivery: 110.00');
+  await page.getByRole('button',{name:'Send unpaid request'}).click();
+  await page.getByRole('button',{name:'Request sent'}).waitFor();
+  assert.match(await page.locator('#status').textContent(),/pending.*Not paid or confirmed/);
+  await page.reload();await page.getByRole('button',{name:'Request sent'}).waitFor();
+  assert.deepEqual(errors,[]);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  await ctx.close();
+ }
+ assert.equal(db.prepare('SELECT count(*) n FROM partner_intake_requests').get().n,2);
+ assert.equal(db.prepare('SELECT count(*) n FROM partner_scan_sessions').get().n,2);
+ assert.equal(db.prepare('SELECT count(*) n FROM orders').get().n,0);
+ console.log('partner request browser 390/834 actual HTTP route passed; zero paid orders');
+}finally{if(browser)await browser.close();await new Promise(r=>server.close(r))}
