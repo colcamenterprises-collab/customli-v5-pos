@@ -40,7 +40,7 @@ function contact(b){
  if(!firstName||firstName.length>120||/^[=+@-]/.test(firstName)||/^[=+@-]/.test(email)||/[\u0000-\u001f\u007f]/.test(firstName+raw+email)||(!mobile&&!email)||mobile&&!/^\+?[0-9]{7,15}$/.test(mobile)||email&&(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254))bad(400,'Enter a first name and valid mobile or email');
  return {firstName,mobile:mobile||null,email:email||null};
 }
-function memberView(m,full=false){return {id:m.id,cardCode:m.card_code,firstName:m.first_name,registeredAt:m.registered_at,active:Boolean(m.active),...(full?{mobile:m.mobile,email:m.email,cardQr:qr(m.card_code)}:{})}}
+function memberView(m,full=false){return {id:m.id,cardCode:m.card_code,firstName:m.first_name,registeredAt:m.registered_at,active:Boolean(m.active),contactVerified:false,...(full?{mobile:m.mobile,email:m.email,cardQr:qr(m.card_code)}:{})}}
 function offerView(o){return {id:o.id,name:o.name,type:o.type,value:o.value,active:Boolean(o.active),startsAt:o.starts_at,endsAt:o.ends_at}}
 function createMember(db,tenant,b,publicRoute=false){
  if(b.consent!==true)bad(400,'Consent is required');

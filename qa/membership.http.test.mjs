@@ -21,7 +21,7 @@ try{
  const set=await req('/membership/settings','PUT',{enabled:true,registrationEnabled:true});assert.equal(set.status,200);const registrationToken=set.data.registrationToken;
  const contact={registrationToken,firstName:'Synthetic',mobile:'0901234567',consent:true};
  auth='';assert.equal((await req('/membership/register','POST',{...contact,registrationToken:'invalid'})).status,404);assert.equal((await req('/membership/register','POST',{...contact,consent:false})).status,400);
- const created=await req('/membership/register','POST',contact);assert.equal(created.status,201);const member=created.data.member;assert(member.cardCode.startsWith('V5M-'));assert(member.cardQr.length>10);assert.equal(member.mobile,undefined);
+ const created=await req('/membership/register','POST',contact);assert.equal(created.status,201);const member=created.data.member;assert(member.cardCode.startsWith('V5M-'));assert(member.cardQr.length>10);assert.equal(member.mobile,undefined);assert.equal(member.contactVerified,false);
  const duplicate=await req('/membership/register','POST',contact);assert.deepEqual(duplicate.data,{accepted:true});assert.equal((await req('/membership/members')).status,401);
  auth=identity.token;const list=await req('/membership/members?q=Synthetic');assert.equal(list.status,200);assert.equal(list.data.total,1);assert.equal(list.data.members[0].mobile,'0901234567');
  const rows=[{firstName:'Imported',email:'NEW@example.test'},{firstName:'Imported Two',mobile:'0891234567'}];
@@ -33,16 +33,25 @@ try{
  assert.equal((await req('/membership/import/commit','POST',{rows:[{firstName:'Duplicate',email:'new@example.test'},{firstName:'=BAD',email:'formula@example.test'}],previewHash:rejects.data.previewHash})).status,409);
  const rule=await req('/membership/offers','POST',{name:'Member 10%',type:'percent',value:1000,active:true});assert.equal(rule.status,201);const offer=rule.data.offer;
  const q=await req('/membership/registration-qr','POST',{url:'https://customli.io/v5-dashboard-test/#member-register='+registrationToken});assert.equal(q.status,200);assert(q.data.qr.length>10);
- const db=new DatabaseSync(path.join(dir,'pos.sqlite'));const product=db.prepare('SELECT * FROM products LIMIT 1').get();db.close();
+ const db=new DatabaseSync(path.join(dir,'pos.sqlite'));const foreignId=randomUUID();db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,registered_at) VALUES(?,?,?,?,?,?)').run(foreignId,'foreign-tenant','foreign-card','Other tenant','0123456789',new Date().toISOString());const product=db.prepare('SELECT * FROM products LIMIT 1').get();db.close();
  device={'X-Customli-Location':locationId,'X-Customli-Installation':randomUUID(),'X-Customli-Mode':'POS'};
- assert.equal((await req('/membership/members')).status,403);
+ assert.equal((await req('/membership/members')).status,403);assert.equal((await req('/membership/lookup','POST',{query:'foreign-card'})).status,404);
  const lookup=await req('/membership/lookup','POST',{query:member.cardCode});assert.equal(lookup.status,200);assert.equal(lookup.data.member.mobile,undefined);assert.equal(lookup.data.offers[0].id,offer.id);
  const shift=await req('/shift/open','POST',{openingCash:0});assert.equal(shift.status,201);
  const payload={idempotencyKey:randomUUID(),expectedShiftId:shift.data.shift.id,expectedTotalMinor:product.price-Math.round(product.price/10),items:[{productId:product.id,quantity:1}],mode:'Takeaway',channelId:'in-store',paymentMethod:'Cash',received:100,membership:{memberId:member.id,offerId:offer.id}};
- const invalid=await req('/orders','POST',{...payload,membership:{memberId:randomUUID(),offerId:offer.id}});assert.equal(invalid.status,409,JSON.stringify(invalid));
+ const display=await req('/display','POST',{revision:1,items:payload.items,channelId:'in-store',membership:payload.membership});assert.equal(display.status,200,JSON.stringify(display));
+ const proofDb=new DatabaseSync(path.join(dir,'pos.sqlite'));const snap=JSON.parse(proofDb.prepare('SELECT payload FROM customer_displays').get().payload);proofDb.close();assert.equal(snap.total,payload.expectedTotalMinor);assert(!JSON.stringify(snap).includes(member.id));assert(!JSON.stringify(snap).includes(member.firstName));
+ const quote=await req('/print/payment-request','POST',{items:payload.items,channelId:'in-store',membership:payload.membership,mode:'Takeaway'});assert.equal(quote.status,200,JSON.stringify({...quote,data:{...quote.data,image:undefined}}));assert.equal(quote.data.amountDueMinor,payload.expectedTotalMinor);
+ const invalid=await req('/orders','POST',{...payload,membership:{memberId:foreignId,offerId:offer.id}});assert.equal(invalid.status,409,JSON.stringify(invalid));
  const order=await req('/orders','POST',payload);assert.equal(order.status,201,JSON.stringify(order));assert.equal(order.data.discount_total,Math.round(product.price/10));
  const replay=await req('/orders','POST',payload);assert.equal(replay.status,200);assert.equal(replay.data.id,order.data.id);
- device={};const history=await req('/membership/members/'+member.id+'/history');assert.equal(history.status,200);assert.equal(history.data.purchases.length,1);assert.equal(history.data.purchases[0].orderId,order.data.id);assert.equal(history.data.purchases[0].offerName,'Member 10%');
+ device={};assert.equal((await req('/membership/members/'+foreignId+'/history')).status,404);
+ const cross=await req('/membership/import/preview','POST',{rows:[{firstName:'Own contact',mobile:'0123456789'}]});assert.equal(cross.data.canCommit,true);
+ const within=await req('/membership/import/preview','POST',{rows:[{firstName:'One',email:'duplicate@example.test'},{firstName:'Two',email:'DUPLICATE@example.test'}]});assert.equal(within.data.canCommit,false);
+ const history=await req('/membership/members/'+member.id+'/history');assert.equal(history.status,200);assert.equal(history.data.purchases.length,1);assert.equal(history.data.purchases[0].orderId,order.data.id);assert.equal(history.data.purchases[0].offerName,'Member 10%');
  assert.equal((await req('/membership/offers/'+offer.id,'DELETE')).status,200);const after=await req('/membership/members/'+member.id+'/history');assert.equal(after.data.purchases[0].offerName,'Member 10%');
+ auth='';device={};let limited=false;
+ for(let i=0;i<45;i++){const attempt=await req('/membership/register','POST',contact);if(attempt.status===429){limited=true;break}assert.deepEqual(attempt.data,{accepted:true})}
+ assert(limited,'Public registration rate limit not enforced');
  console.log('PASS membership HTTP public register, admin search/QR/offer, POS checkout idempotency, immutable offer history and permissions');
 }finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited;}await identity.close();rmSync(dir,{recursive:true,force:true})}
