@@ -37,7 +37,7 @@ try{
  ok(await req('/partners/intake/claim','POST',{id:request}),409);ok(await req('/orders','POST',{...command,idempotencyKey:randomUUID()}),409);
  device=first;
  ok(await req('/orders','POST',{...command,expectedTotalMinor:1}),409);
- const sale=ok(await req('/orders','POST',command),201);
+ const sale=ok(await req('/orders','POST',command),201);assert.equal(sale.table_name,'Fixture venue');
  const replay=ok(await req('/orders','POST',command),200);assert.equal(replay.id,sale.id);
  ok(await req('/orders','POST',{...command,idempotencyKey:randomUUID()}),409);
  const proof=new DatabaseSync(path.join(dir,'pos.sqlite'));
