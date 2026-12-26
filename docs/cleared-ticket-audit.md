@@ -1,0 +1,11 @@
+# Cleared unpaid tickets
+
+Clear All now waits for durable server acknowledgement before clearing a non-empty POS cart. If capture fails or the acknowledgement is lost, the cart stays present. An unchanged retry uses the same request reference. Empty carts create no record. Normal successful payment cleanup does not create a cleared-ticket event.
+
+Records contain the authenticated actor, server timestamp, verified tenant/location, active shift (or no open shift), registered device when available, otherwise an explicitly labelled browser reference, ticket reference, original item/modifier names, quantities, prices, instructions, discount and total snapshot. These are client cart snapshots for review, not verified losses or sales. Cashier accounts should be individual for meaningful attribution. This feature covers Clear All; it does not capture removing individual items, refreshing the page or closing the app.
+
+Owner access: POS > Receipts > Cleared unpaid tickets. Filter by shift, inspect line details and paginate. API: GET /cleared-tickets?shiftId=<id>&limit=100&offset=0. Owner /shift-analytics/detail?shiftId=<id> includes cleared_tickets with full count/value and up to 200 records; page the audit endpoint when more records exist. Staff can POST capture but cannot read, update or delete records. SQLite triggers also prohibit updates/deletes.
+
+Rollout: deploy the compatible backend before the frontend/native client. Run the exact-source release gate and normal coordinated test release. The production API publisher restarts the service; preserve the active-shift release restriction. Android requires version 1.2.11 (10023), because POS assets are bundled locally. Follow scripts/ANDROID_RELEASE.md for signing, physical acceptance and publication; do not label browser checks as physical device/printer validation.
+
+Acceptance: add items and modifiers, clear, and confirm the timestamp/staff/shift/items/value in owner audit. Disconnect the test device, press Clear All, and confirm the cart remains. Reconnect and retry: one record, then empty cart. Confirm cashier/manager cannot read the audit. Empty cart: no record. Confirm a normal cash/QR sale and payment-method correction still use existing flows.
