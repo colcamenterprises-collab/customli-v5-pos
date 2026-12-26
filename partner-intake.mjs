@@ -6,29 +6,29 @@ const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const now=()=>new Date().toISOString(), digest=x=>createHash('sha256').update(x).digest('hex');
 function scope(){
  const tenant=process.env.PLATFORM_TENANT_ID,location=process.env.PLATFORM_LOCATION_ID;
- try {if(tenant&&location&&JSON.parse(process.env.V5_PARTNER_INTAKE_SCOPE||'[]').some(x=>x?.tenantId===tenant&&x.locationId===location))return {tenant,location};}catch{}
+ try {const grant=JSON.parse(process.env.V5_PARTNER_INTAKE_SCOPE||'[]').find(x=>x?.tenantId===tenant&&x.locationId===location);if(tenant&&location&&grant)return {tenant,location,channelId:typeof grant.channelId==='string'&&grant.channelId?grant.channelId:baseChannel};}catch{}
  fail(404,'Partner ordering is unavailable');
 }
 export function migratePartnerIntake(db){
  db.exec(`CREATE TABLE IF NOT EXISTS partner_intake_requests(
  id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,
- scan_id TEXT NOT NULL REFERENCES partner_scan_sessions(id), venue_id TEXT NOT NULL, qr_id TEXT NOT NULL,
+ scan_id TEXT NOT NULL REFERENCES partner_scan_sessions(id), venue_id TEXT NOT NULL, qr_id TEXT NOT NULL, channel_id TEXT NOT NULL,
  idempotency_key TEXT NOT NULL,request_hash TEXT NOT NULL,
  customer_name TEXT NOT NULL,customer_phone TEXT NOT NULL,items_json TEXT NOT NULL,
  venue_name TEXT NOT NULL,address_snapshot TEXT NOT NULL,fee_minor INTEGER NOT NULL,
  food_minor INTEGER NOT NULL,total_minor INTEGER NOT NULL,created_at TEXT NOT NULL,
- status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN('pending','held','rejected')),rejected_by TEXT,rejected_at TEXT,held_by TEXT,held_at TEXT,
+ status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN('pending','held','rejected','paid')),rejected_by TEXT,rejected_at TEXT,held_by TEXT,held_at TEXT,paid_order_id TEXT UNIQUE REFERENCES orders(id),claim_device_id TEXT,claim_actor_id TEXT,claim_shift_id TEXT,claimed_at TEXT,
  UNIQUE(tenant_id,location_id,scan_id,idempotency_key));
  CREATE INDEX IF NOT EXISTS partner_intake_pending_idx ON partner_intake_requests(tenant_id,location_id,status,created_at)`);
 }
 function context(db,req){const secret=req.headers['x-partner-session'];return resolvePartnerContext(db,secret);}
 function active(db,s){
- const c=channelFor(db,baseChannel);
- if(!c||c.kind!=='direct')fail(409,'Direct ordering is unavailable');
+ const c=channelFor(db,s.channelId);
+ if(!c||c.kind!=='direct'||(s.channelId!==baseChannel&&c.tenant_id!==s.tenant))fail(409,'Direct ordering is unavailable');
  const rows=db.prepare('SELECT id,name,category,price FROM products WHERE tenant_id=? AND active=1 AND available=1 ORDER BY sort_order,name LIMIT 1000').all(s.tenant);
  const groups= id=>db.prepare('SELECT g.* FROM modifier_groups g JOIN product_modifier_groups pg ON pg.group_id=g.id WHERE pg.product_id=? AND g.active=1 ORDER BY g.sort_order,g.id').all(id);
  return rows.flatMap(p=>{
-  const g=groups(p.id),base=priceFor(db,p.id,baseChannel);
+  const g=groups(p.id),base=priceFor(db,p.id,s.channelId);
   // Never expose unscoped historical catalogue rows or unverified modifiers.
   if(!Number.isSafeInteger(base)||base<0||g.some(x=>x.tenant_id!==s.tenant))return [];
   const modifiers=g.map(x=>({id:x.id,name:x.name,min:x.min_select,max:x.max_select,unlimited:Boolean(x.max_unlimited),options:db.prepare('SELECT id,name,price_minor,default_quantity FROM modifier_options WHERE group_id=? AND tenant_id=? AND active=1 ORDER BY sort_order,id').all(x.id,s.tenant)}));
@@ -93,29 +93,19 @@ export function publicPartnerIntake({db,p,method,b,req,res,send}){
     const m=catalogue.get(x.productId);if(!m)fail(409,'Menu item unavailable');
     if(x.modifiers.some(o=>!m.modifiers.some(g=>g.options.some(v=>v.id===o.optionId))))fail(409,'Menu option unavailable');
     const product=db.prepare('SELECT * FROM products WHERE id=? AND tenant_id=? AND active=1 AND available=1').get(x.productId,s.tenant);
-    const line=priceOrderLine(db,x,product);return {...x,name:product.name,priceMinor:line.price,modifierSnapshot:line.modifiers};
+    const line=priceOrderLine(db,x,product);return {...x,name:product.name,priceMinor:line.price-product.price+m.priceMinor,modifierSnapshot:line.modifiers};
    });
    const food=items.reduce((sum,x)=>sum+x.priceMinor*x.quantity,0),total=food+ctx.deliveryFeeMinor;
    if(!Number.isSafeInteger(total)||total>100000000||b.expectedTotalMinor!==total)fail(409,'Order total changed; review again');
    const id=randomUUID();
-   db.prepare('INSERT INTO partner_intake_requests(id,tenant_id,location_id,scan_id,venue_id,qr_id,idempotency_key,request_hash,customer_name,customer_phone,items_json,venue_name,address_snapshot,fee_minor,food_minor,total_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,ctx.scanId,ctx.venueId,ctx.qrId,a.idempotencyKey,signature,a.name,a.phone,JSON.stringify(items),ctx.name,ctx.address,ctx.deliveryFeeMinor,food,total,now());
+   db.prepare('INSERT INTO partner_intake_requests(id,tenant_id,location_id,scan_id,venue_id,qr_id,channel_id,idempotency_key,request_hash,customer_name,customer_phone,items_json,venue_name,address_snapshot,fee_minor,food_minor,total_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,ctx.scanId,ctx.venueId,ctx.qrId,s.channelId,a.idempotencyKey,signature,a.name,a.phone,JSON.stringify(items),ctx.name,ctx.address,ctx.deliveryFeeMinor,food,total,now());
    db.exec('COMMIT');send(res,201,{requestId:id,status:'pending'});return true;
   }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
  }
  fail(404,'Route not found');
 }
-export function ownerPartnerIntake({db,p,method,b,user,res,send}){
- if(!p.startsWith('/partners/intake'))return false;
- const s=scope();if(user?.role!=='Owner'||user.device||user.tenantId!==s.tenant||user.onboardingLocationId!==s.location)fail(403,'Owner access required');
- if(p==='/partners/intake'&&method==='GET'){
-  const rows=db.prepare('SELECT id,customer_name,customer_phone,items_json,venue_name,address_snapshot,food_minor,fee_minor,total_minor,created_at,status FROM partner_intake_requests WHERE tenant_id=? AND location_id=? AND status IN(\'pending\',\'held\') ORDER BY created_at LIMIT 100').all(s.tenant,s.location);
-  send(res,200,{requests:rows});return true;
- }
- if(p==='/partners/intake/hold'&&method==='POST'){
-  db.exec('BEGIN IMMEDIATE');
-  try{
-   const a=db.prepare("SELECT * FROM partner_intake_requests WHERE id=? AND tenant_id=? AND location_id=? AND status IN('pending','held')").get(String(b?.id||''),s.tenant,s.location);
-   if(!a)fail(409,'Request unavailable');
+function validateHeldTerms(db,s,a){
+   if(!a||a.channel_id!==s.channelId)fail(409,'Request unavailable or channel changed');
    const enabled=db.prepare('SELECT enabled FROM partner_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)?.enabled;
    let armed=false;try{armed=JSON.parse(process.env.V5_PARTNERS_ACTIVATION_SCOPE||'[]').some(x=>x?.tenantId===s.tenant&&x.locationId===s.location)}catch{}
    if(!enabled||!armed)fail(409,'Partners is disabled');
@@ -126,17 +116,105 @@ export function ownerPartnerIntake({db,p,method,b,user,res,send}){
     const m=catalogue.get(x.productId);if(!m||x.modifiers.some(o=>!m.modifiers.some(g=>g.options.some(v=>v.id===o.optionId))))fail(409,'Menu option changed');
     const product=db.prepare('SELECT * FROM products WHERE id=? AND tenant_id=? AND active=1 AND available=1').get(x.productId,s.tenant);
     const line=priceOrderLine(db,x,product);
-    if(line.price!==x.priceMinor||product.name!==x.name||JSON.stringify(line.modifiers)!==JSON.stringify(x.modifierSnapshot))fail(409,'Menu or price changed; request needs review');
-    sum+=line.price*x.quantity;
+    if(line.price-product.price+m.priceMinor!==x.priceMinor||product.name!==x.name||JSON.stringify(line.modifiers)!==JSON.stringify(x.modifierSnapshot))fail(409,'Menu or price changed; request needs review');
+    sum+=(line.price-product.price+m.priceMinor)*x.quantity;
    }
    if(sum!==a.food_minor||sum+a.fee_minor!==a.total_minor)fail(409,'Amount changed; request needs review');
+ return {saved,venue};
+}
+
+function posScope(db,user){
+ const s=scope(),d=user?.device;
+ if(!d||d.mode!=='POS'||d.tenantId!==s.tenant||d.locationId!==s.location||user.tenantId!==s.tenant||!['Owner','Manager','Cashier'].includes(user.role))fail(403,'Registered POS access required');
+ if(user.role!=='Owner'&&(!user.permissions||!['applications.pos','pos.order.create','pos.payment.process'].every(k=>user.permissions.has(k))))fail(403,'Sale permission required');
+ return s;
+}
+function payableReason(s,a){
+ if(a.channel_id!==s.channelId||s.channelId===baseChannel)return 'A dedicated direct Online channel must be configured';
+ if(a.fee_minor!==0)return 'Delivery fee accounting must be supported before payment';
+ return null;
+}
+function openScopeShift(db,s){return db.prepare("SELECT * FROM shifts WHERE closed_at IS NULL AND (tenant_id=? OR tenant_id IS NULL) ORDER BY opened_at DESC LIMIT 1").get(s.tenant)}
+function queueRow(db,s,a,user,shift){
+ let blockedReason=payableReason(s,a)||(!shift?'Open a shift before payment':null);
+ const claimed=Boolean(a.claim_device_id),mine=claimed&&a.claim_device_id===user.device.id&&a.claim_actor_id===user.id&&a.claim_shift_id===shift?.id;
+ if(claimed&&!mine)blockedReason='Request already reserved; staff must resolve before another payment';
+ try{validateHeldTerms(db,s,a)}catch(e){blockedReason=e.status?e.message:'Request needs review'}
+ return {id:a.id,venueName:a.venue_name,address:a.address_snapshot,foodMinor:a.food_minor,deliveryFeeMinor:a.fee_minor,expectedTotalMinor:a.total_minor,channelId:a.channel_id,items:JSON.parse(a.items_json),status:a.status,payable:!blockedReason,blockedReason,claimed,claimedByThisDevice:mine};
+}
+export function staffPartnerIntake({db,p,method,b,user,res,send}){
+ if(!['/partners/intake/checkout','/partners/intake/claim','/partners/intake/release'].includes(p))return false;
+ const s=posScope(db,user),shift=openScopeShift(db,s);
+ if(p==='/partners/intake/checkout'&&method==='GET'){
+  const requests=db.prepare("SELECT * FROM partner_intake_requests WHERE tenant_id=? AND location_id=? AND status='held' ORDER BY created_at LIMIT 100").all(s.tenant,s.location).map(a=>queueRow(db,s,a,user,shift));
+  send(res,200,{requests});return true;
+ }
+ if(method!=='POST'||!shift)fail(409,'An open shift is required');
+ db.exec('BEGIN IMMEDIATE');
+ try{
+  const a=db.prepare("SELECT * FROM partner_intake_requests WHERE id=? AND tenant_id=? AND location_id=? AND status='held'").get(String(b?.id||''),s.tenant,s.location);
+  if(!a)fail(409,'Held request unavailable');
+  const row=queueRow(db,s,a,user,shift);
+  if(p==='/partners/intake/claim'){
+   if(!row.payable)fail(409,row.blockedReason||'Request is unavailable');
+   if(!row.claimed){const r=db.prepare("UPDATE partner_intake_requests SET claim_device_id=?,claim_actor_id=?,claim_shift_id=?,claimed_at=? WHERE id=? AND tenant_id=? AND location_id=? AND claim_device_id IS NULL AND status='held'").run(user.device.id,user.id,shift.id,now(),a.id,s.tenant,s.location);if(r.changes!==1)fail(409,'Request already reserved')}
+   const fresh=db.prepare('SELECT * FROM partner_intake_requests WHERE id=?').get(a.id);
+   db.exec('COMMIT');send(res,200,{request:queueRow(db,s,fresh,user,shift)});return true;
+  }
+  if(p==='/partners/intake/release'){
+   if(!row.claimedByThisDevice||b.noPaymentReceived!==true)fail(409,'Only the reserving staff/device can release after confirming no payment');
+   db.prepare("UPDATE partner_intake_requests SET claim_device_id=NULL,claim_actor_id=NULL,claim_shift_id=NULL,claimed_at=NULL WHERE id=? AND status='held'").run(a.id);
+   db.exec('COMMIT');send(res,200,{ok:true});return true;
+  }
+  fail(404,'Route not found');
+ }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
+}
+const canonicalItems=items=>Array.isArray(items)?items.map(x=>({productId:x.productId,quantity:x.quantity,modifiers:(Array.isArray(x.modifiers)?x.modifiers:[]).map(m=>({optionId:m.optionId,quantity:m.quantity})).sort((a,b)=>String(a.optionId).localeCompare(String(b.optionId))),instructions:String(x.instructions||'').trim()})):null;
+export function resolvePartnerIntakeSale(db,user,b,shift){
+ if(!Object.hasOwn(b,'partnerIntakeId'))return null;
+ const s=posScope(db,user);
+ if(!shift||shift.closed_at||shift.tenant_id&&shift.tenant_id!==s.tenant||b.expectedShiftId!==shift.id)fail(409,'Use the original open shift');
+ if(typeof b.partnerIntakeId!=='string'||!b.partnerIntakeId||b.partnerIntakeId.length>100)fail(400,'Invalid held request');
+ const a=db.prepare("SELECT * FROM partner_intake_requests WHERE id=? AND tenant_id=? AND location_id=? AND status='held'").get(b.partnerIntakeId,s.tenant,s.location);
+ if(!a)fail(409,'Held request unavailable or already paid');
+ if(a.claim_device_id!==user.device.id||a.claim_actor_id!==user.id||a.claim_shift_id!==shift.id)fail(409,'Reserve the request at this POS before payment');
+ const reason=payableReason(s,a);if(reason)fail(409,reason);
+ const {saved,venue}=validateHeldTerms(db,s,a);
+ if(b.channelId!==a.channel_id||b.mode!=='Delivery'||!['Cash','QR'].includes(b.paymentMethod)||b.expectedTotalMinor!==a.total_minor||b.discountId||b.membership||b.approval||b.discountAmount||b.discountReason||b.partnerReference||b.partnerOrderDiscountMinor||b.partnerTicketTotalMinor||b.partnerDiscountLabel||b.items?.some(x=>x.itemDiscountMinor))fail(409,'Held request must be paid at its exact quoted items and total');
+ if(JSON.stringify(canonicalItems(b.items))!==JSON.stringify(canonicalItems(saved)))fail(409,'Held request cart changed');
+ return {a,venue,s};
+}
+export function snapshotPartnerIntakeSale(db,user,b,shift,orderId){
+ if(!Object.hasOwn(b,'partnerIntakeId'))return;
+ if(!db.isTransaction)fail(409,'Partner payment requires an order transaction');
+ const {a,venue,s}=resolvePartnerIntakeSale(db,user,b,shift);
+ const o=db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
+ if(!o||o.status!=='paid'||o.shift_id!==shift.id||o.channel_id!==a.channel_id||o.total!==a.total_minor||o.discount_total!==0||!['Cash','QR'].includes(o.payment_method)||o.tenant_id&&o.tenant_id!==s.tenant)fail(409,'Recorded sale does not match held request');
+ db.prepare('UPDATE orders SET tenant_id=? WHERE id=? AND tenant_id IS NULL').run(s.tenant,o.id);
+ db.prepare('INSERT INTO partner_order_attribution VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(o.id,s.tenant,s.location,a.venue_id,a.qr_id,a.scan_id,a.venue_name,venue.code,a.address_snapshot,0,a.total_minor,o.created_at);
+ const r=db.prepare("UPDATE partner_intake_requests SET status='paid',paid_order_id=? WHERE id=? AND tenant_id=? AND location_id=? AND status='held' AND paid_order_id IS NULL").run(o.id,a.id,s.tenant,s.location);
+ if(r.changes!==1)fail(409,'Held request already processed');
+}
+
+export function ownerPartnerIntake({db,p,method,b,user,res,send}){
+ if(!p.startsWith('/partners/intake'))return false;
+ const s=scope();if(user?.role!=='Owner'||user.device||user.tenantId!==s.tenant||user.onboardingLocationId!==s.location)fail(403,'Owner access required');
+ if(p==='/partners/intake'&&method==='GET'){
+  const rows=db.prepare('SELECT id,customer_name,customer_phone,items_json,venue_name,address_snapshot,food_minor,fee_minor,total_minor,created_at,status,CASE WHEN claim_device_id IS NOT NULL THEN 1 ELSE 0 END AS claimed FROM partner_intake_requests WHERE tenant_id=? AND location_id=? AND status IN(\'pending\',\'held\') ORDER BY created_at LIMIT 100').all(s.tenant,s.location);
+  send(res,200,{requests:rows});return true;
+ }
+ if(p==='/partners/intake/hold'&&method==='POST'){
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   const a=db.prepare("SELECT * FROM partner_intake_requests WHERE id=? AND tenant_id=? AND location_id=? AND status IN('pending','held')").get(String(b?.id||''),s.tenant,s.location);
+   const {saved}=validateHeldTerms(db,s,a);
    if(a.status==='pending')db.prepare("UPDATE partner_intake_requests SET status='held',held_by=?,held_at=? WHERE id=? AND tenant_id=? AND location_id=? AND status='pending'").run(user.id,now(),a.id,s.tenant,s.location);
    else if(a.held_by!==user.id)fail(409,'Request held by another owner');
    db.exec('COMMIT');send(res,200,{requestId:a.id,status:'held',cart:{items:saved.map(({productId,quantity,modifiers,instructions})=>({productId,quantity,modifiers,instructions})),foodMinor:a.food_minor,deliveryFeeMinor:a.fee_minor,expectedTotalMinor:a.total_minor,venueName:a.venue_name,address:a.address_snapshot},message:'Unpaid request held for staff review. No sale or kitchen ticket created.'});return true;
   }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
  }
  if(p==='/partners/intake/reject'&&method==='POST'){
-  const r=db.prepare("UPDATE partner_intake_requests SET status='rejected',rejected_by=?,rejected_at=? WHERE id=? AND tenant_id=? AND location_id=? AND status IN('pending','held')").run(user.id,now(),String(b?.id||''),s.tenant,s.location);
+  const r=db.prepare("UPDATE partner_intake_requests SET status='rejected',rejected_by=?,rejected_at=? WHERE id=? AND tenant_id=? AND location_id=? AND status IN('pending','held') AND claim_device_id IS NULL").run(user.id,now(),String(b?.id||''),s.tenant,s.location);
   if(!r.changes)fail(409,'Request unavailable');send(res,200,{ok:true});return true;
  }
  fail(404,'Route not found');
