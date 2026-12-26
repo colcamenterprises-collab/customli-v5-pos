@@ -56,7 +56,7 @@ export function publicPartnerIntake({db,p,method,b,req,res,send}){
  if(p==='/partner-intake/session'&&method==='POST'){
   // Per-tenant bound before issuing further sessions; existing server-generated session can resume.
   const prior=req.headers['x-partner-session'];
-  if(prior){if(!/^[A-Za-z0-9_-]{43}$/.test(prior))fail(404,'Partner session unavailable');const ctx=beginPartnerScan(db,b.token,prior);send(res,200,{session:prior,...ctx});return true}
+  if(prior){if(!/^[A-Za-z0-9_-]{43}$/.test(prior))fail(404,'Partner session unavailable');context(db,req);const ctx=beginPartnerScan(db,b.token,prior);send(res,200,{session:prior,...ctx});return true}
   if(db.prepare('SELECT count(*) n FROM partner_scan_sessions WHERE tenant_id=? AND location_id=? AND created_at>=?').get(s.tenant,s.location,new Date(Date.now()-3600000).toISOString()).n>=120)fail(429,'Too many requests');
   const secret=randomBytes(32).toString('base64url'),ctx=beginPartnerScan(db,b.token,secret);
   send(res,201,{session:secret,...ctx});return true;
