@@ -28,5 +28,11 @@ export function createNativePrintQueue({storage=globalThis.localStorage,scope=na
    return task?await perform(queueKey,task.meta,task.send):null;
   }finally{busy=false;activeId=null;activeKey=null}
  }
- return {run,reserve,jobs:recover};
+ async function exclusive(fn){
+  const start=Date.now();
+  while(busy){if(Date.now()-start>12000)throw Error('Printer remains busy; drawer command was not sent.');await new Promise(r=>setTimeout(r,100));}
+  busy=true;
+  try{return await fn()}finally{busy=false;activeId=null;activeKey=null}
+ }
+ return {run,reserve,exclusive,jobs:recover};
 }
