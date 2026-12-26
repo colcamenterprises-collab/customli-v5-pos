@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {procurementOfferOnly} from './stock-procurement.mjs';
 
 const units={mg:['g',0.001],g:['g',1],kg:['g',1000],ml:['ml',1],L:['ml',1000],each:['each',1]};
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
@@ -72,7 +73,9 @@ function validate(db,input,existing=null,options={}){
    return {manual:true,manualName,brand:string(line.manualBrand,120),supplier:string(line.manualSupplier,120),lineType:type,quantity,unitUsed,wastePercent,packQuantity,packUnit:packUnitSafe,eachQuantity,eachUnit:eachUnitSafe,packCostMinor:packCostMinor??0,manualLineCostMinor:minor(line.manualLineCostMinor,'portion cost'),costingIncomplete,notes};
   }
   const item=db.prepare('SELECT i.*,c.name AS category,c.recipe_eligible FROM food_ingredients i LEFT JOIN purchasing_categories c ON c.id=i.category_id WHERE i.id=?').get(line.itemId);if(!item)fail(400,'Line '+(index+1)+': choose a purchasing item or enter it manually.');
-  if(!item.active&&!(existing?.id&&db.prepare('SELECT 1 FROM recipe_cost_lines WHERE recipe_id=? AND item_id=?').get(existing.id,item.id)))fail(400,'Line '+(index+1)+': this purchasing item is inactive.');
+  const retained=existing?.id&&db.prepare('SELECT 1 FROM recipe_cost_lines WHERE recipe_id=? AND item_id=?').get(existing.id,item.id);
+  if(!item.active&&!retained)fail(400,'Line '+(index+1)+': this purchasing item is inactive.');
+  if(!retained&&procurementOfferOnly(db,item.id))fail(409,'This is a linked supplier offer. Use the inventory item for recipe costing.');
   if(item.recipe_eligible===0)fail(400,'Line '+(index+1)+': this category is not used for recipes.');
   const unit=line.unitUsed||item.base_unit,multi=item.pack_unit==='each'&&item.each_unit!=='each';if(!units[unit]||(units[unit][0]!==item.base_unit&&!(multi&&unit==='each')))fail(400,'Line '+(index+1)+': choose a matching measurement unit.');
   return {itemId:item.id,lineType:type,quantity,unitUsed:unit,wastePercent,manualUnitCostMinor:minor(line.manualUnitCostMinor,'manual unit cost'),notes};

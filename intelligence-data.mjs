@@ -1,5 +1,7 @@
 import { buildProfitLoss } from './profit-loss.mjs';
-import { purchasePackBase, suggestPurchase, consumptionFromSnapshots } from './stock-math.mjs';
+import { suggestPurchase } from './stock-math.mjs';
+import {readStockAttributionEvents,projectForStock,futureStockConsumption} from './stock-attribution.mjs';
+import {procurementPackForRecommendation,procurementSourceHidden} from './stock-procurement.mjs';
 import { definedRevenueSources, revenueActuals } from './close-revenue.mjs';
 
 // V5 currently stores legacy checkout rows without tenant_id or location_id.
@@ -213,7 +215,7 @@ function refundRows(db,t,l,p){
 }
 function lines(db,t,l,p){
   const a=scopeFor(db,t,l,'shifts','s'),b=scopeFor(db,t,l,'orders','o'),c=scopeFor(db,t,l,'order_items','i'),d=scopeFor(db,t,l,'order_item_cost_snapshots','k'),f=shiftFilter(p);
-  return db.prepare("SELECT i.id,i.product_id,i.name,i.price,i.quantity,i.discount_amount,k.complete,k.per_item_cost_minor,k.order_item_id,k.components_json,k.reason FROM order_items i JOIN orders o ON o.id=i.order_id JOIN shifts s ON s.id=o.shift_id LEFT JOIN order_item_cost_snapshots k ON k.order_item_id=i.id AND "+d.sql+" WHERE "+a.sql+' AND '+b.sql+' AND '+c.sql+' AND '+f.sql+" AND o.status IN ('paid','refunded')").all(...d.args,...a.args,...b.args,...c.args,...f.args);
+  return db.prepare("SELECT i.id,i.product_id,i.name,i.price,i.quantity,i.discount_amount,k.complete,k.per_item_cost_minor,k.order_item_id,k.components_json,k.reason,o.created_at sale_created_at FROM order_items i JOIN orders o ON o.id=i.order_id JOIN shifts s ON s.id=o.shift_id LEFT JOIN order_item_cost_snapshots k ON k.order_item_id=i.id AND "+d.sql+" WHERE "+a.sql+' AND '+b.sql+' AND '+c.sql+' AND '+f.sql+" AND o.status IN ('paid','refunded')").all(...d.args,...a.args,...b.args,...c.args,...f.args);
 }
 function menuFor(rows,refunds,netSales){
   const refundMap=new Map(),returnedQty=new Map();
@@ -311,19 +313,20 @@ function purchasingFor(db,t,l,p,shift,periodRows,now){
   const sf=scopeFor(db,t,l,'food_ingredients','i');
   const policies=db.prepare("SELECT i.*,p.par_base FROM stock_item_policies p JOIN food_ingredients i ON i.id=p.item_id WHERE p.tenant_id=? AND p.location_id=? AND p.requisition_enabled=1 AND i.active=1 AND "+sf.sql).all(t,l,...sf.args);
   const rows=[],missing=[];
-  const latest=exactClosed(db,t,l);
+  const latest=exactClosed(db,t,l),stockScope={tenant:t,location:l},activations=readStockAttributionEvents(db,stockScope),projected=projectForStock(periodRows,stockScope);
   for(const item of policies){
+    if(procurementSourceHidden(db,stockScope,item.id))continue;
     const counts=!isArchived(db,t,l,shift.id)?db.prepare("SELECT c.submitted_at,e.quantity_base FROM stock_counts c JOIN stock_count_entries e ON e.count_id=c.id WHERE c.tenant_id=? AND c.location_id=? AND c.shift_id=? AND c.status='submitted' AND c.schedule_id IS NULL AND e.item_id=?").all(t,l,shift.id,item.id):[];
     const count=counts.length===1?counts[0]:null;
     const onHand=count&&isQty(count.quantity_base)?count.quantity_base:null;
-    let packSize=null;try{const v=purchasePackBase(item);if(v>0)packSize=v;}catch{}
+    let packSize=null;try{packSize=procurementPackForRecommendation(db,stockScope,item);}catch{}
     // Lead time field is not present in today's purchasing schema. A configured
     // par-based suggestion is permitted, but explicitly labeled not a forecast.
     const leadTimeDays=isQty(item.lead_time_days)&&item.lead_time_days>=0?item.lead_time_days:null;
-    const unitsVerified=periodRows.every(row=>{
+    const unitsVerified=projected.every(row=>{
       try{return JSON.parse(row.components_json).filter(c=>c.ingredient_id===item.id).every(c=>c.stock_unit===item.base_unit);}catch{return false;}
     });
-    const usage=periodRows.length&&periodRows.every(x=>x.order_item_id)&&unitsVerified?consumptionFromSnapshots(periodRows,item.id).quantity:null;
+    const usage=periodRows.length&&periodRows.every(x=>x.order_item_id)&&unitsVerified?futureStockConsumption(periodRows,item.id,stockScope,{intervalFrom:p.fromTime,intervalTo:p.toTime,activations}).quantity:null;
     const historicalDays=p.shiftId?null:Math.ceil((parse(p.toTime)-parse(p.fromTime))/day);
     const demandPerDay=usage==null||!historicalDays?null:usage/historicalDays;
     const forecastDemand=leadTimeDays!==null&&demandPerDay!==null&&historicalDays>=7&&parse(p.toTime)<=+now?demandPerDay*leadTimeDays:null;
