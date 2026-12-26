@@ -30,6 +30,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
     return pos && (read || method === 'POST') &&
       (!(body?.discountId || body?.partnerDiscountMinor) || has('pos.discount.apply'));
   }
+  if (['/partners/intake/checkout','/partners/intake/claim','/partners/intake/release'].includes(path)) return pos && mode==='POS' && salePermissions.every(has) && (path.endsWith('/checkout') ? read : method==='POST');
   if (path === '/orders' && method === 'POST') {
     if (!pos || !salePermissions.every(has)) return false;
     const discounted = body?.discountId || body?.partnerOrderDiscountMinor ||
