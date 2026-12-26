@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {startPlatformAuthFixture} from './platform-auth-fixture.mjs';
+const dir=mkdtempSync(path.join(tmpdir(),'customli-menu-active-http-'));
+const probe=net.createServer();await new Promise(ok=>probe.listen(0,'127.0.0.1',ok));const port=probe.address().port;await new Promise(ok=>probe.close(ok));
+const locationId=randomUUID(),identity=await startPlatformAuthFixture({locationId}),api='http://127.0.0.1:'+port+'/v5-test/api';
+const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url).pathname,env:{...process.env,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:identity.tenantId,PLATFORM_LOCATION_ID:locationId,V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:''},stdio:['ignore','pipe','pipe']});
+let log='';child.stderr.on('data',x=>log+=x);
+let device={};
+async function req(p,method='GET',body){const r=await fetch(api+p,{method,headers:{Authorization:'Bearer '+identity.token,...device,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()}}
+try{
+ let ready=false;for(let i=0;i<150;i++){try{await fetch(api+'/health');ready=true;break}catch{await new Promise(r=>setTimeout(r,50))}}assert(ready,'Isolated API did not start: '+log);
+ const initial=await req('/products/manage');assert.equal(initial.status,200,JSON.stringify(initial));
+ const product=initial.data.find(x=>x.available&&x.active);assert(product);
+ device={'X-Customli-Location':locationId,'X-Customli-Installation':randomUUID(),'X-Customli-Mode':'POS'};
+ const shift=await req('/shift/open','POST',{openingCash:0});assert.equal(shift.status,201,JSON.stringify(shift));
+ const sale=()=>({idempotencyKey:randomUUID(),expectedShiftId:shift.data.shift.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],mode:'Takeaway',channelId:'in-store',paymentMethod:'Cash',received:100});
+ const sold=await req('/orders','POST',sale());assert.equal(sold.status,201,JSON.stringify(sold));
+ device={};
+ const readback=()=>{const db=new DatabaseSync(path.join(dir,'pos.sqlite'));try{return JSON.stringify(['orders','order_items','order_item_cost_snapshots','recipe_menu_links','product_modifier_groups'].map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all()))}finally{db.close()}};
+ const before=readback();
+ const hidden=await req('/products/'+product.id+'/activation','PATCH',{active:false});assert.equal(hidden.status,200,JSON.stringify(hidden));
+ assert.equal((await req('/products/manage')).data.find(p=>p.id===product.id).reversible_inactive,1);
+ assert.equal((await req('/products')).data.some(p=>p.id===product.id),false);
+ device={'X-Customli-Location':locationId,'X-Customli-Installation':randomUUID(),'X-Customli-Mode':'POS'};
+ const rejected=await req('/orders','POST',sale());assert.equal(rejected.status,400,JSON.stringify(rejected));assert.equal(readback(),before);
+ device={};
+ const restored=await req('/products/'+product.id+'/activation','PATCH',{active:true});assert.equal(restored.status,200,JSON.stringify(restored));
+ assert.equal((await req('/products')).data.find(p=>p.id===product.id).price,product.price);
+ const soldout=await req('/products/'+product.id+'/availability','PATCH',{available:false});assert.equal(soldout.status,200,JSON.stringify(soldout));
+ const availableList=await req('/products');assert.equal(availableList.data.find(p=>p.id===product.id).available,0);
+ assert.equal((await req('/products/manage')).data.find(p=>p.id===product.id).active,1);
+ assert.equal(readback(),before);
+ console.log('PASS actual isolated HTTP owner reversible activation, checkout rejects inactive, sold-out still visible, historical sale and costs unchanged');
+}finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited;}await identity.close();rmSync(dir,{recursive:true,force:true})}
