@@ -9,7 +9,7 @@ const scope=(user,env=process.env)=>{
  if(user&&(user.tenantId!==tenant||user.device&&user.device.locationId!==location))bad(403,'Membership is unavailable');
  return tenant;
 };
-const owner=user=>{if(user?.role!=='Owner'||user.device||!user.onboardingLocationId)bad(403,'Owner access is required')};
+const owner=user=>{if(user?.role!=='Owner'||user.device||user.onboardingLocationId!==process.env.PLATFORM_LOCATION_ID)bad(403,'Owner access is required')};
 const pos=(user,discount=false)=>{
  if(user?.device?.mode!=='POS')bad(403,'Use a registered POS');
  if(user.role!=='Owner'&&(!user.permissions||!user.permissions.has('pos.order.create')||(discount&&!user.permissions.has('pos.discount.apply'))))bad(403,'Membership permission is required');
@@ -31,22 +31,51 @@ export function migrateMembership(db){
  `);
 }
 function settings(db,tenant){return db.prepare('SELECT * FROM membership_settings WHERE tenant_id=?').get(tenant)}
-const available=(tenant)=>{try{const scopes=JSON.parse(process.env.V5_MEMBERSHIP_ACTIVATION_SCOPE||'[]');return Array.isArray(scopes)&&scopes.some(s=>s?.tenantId===tenant&&s.locationId===process.env.PLATFORM_LOCATION_ID)}catch{return false}};
+const activation=(tenant)=>{try{const scopes=JSON.parse(process.env.V5_MEMBERSHIP_ACTIVATION_SCOPE||'[]');if(!Array.isArray(scopes))return null;const tenantScopes=scopes.filter(s=>s?.tenantId===tenant);const matches=tenantScopes.filter(s=>s.locationId===process.env.PLATFORM_LOCATION_ID);if(new Set(tenantScopes.map(s=>s.country||'')).size>1)return null;return matches.length===1?matches[0]:null}catch{return null}};
+const available=tenant=>Boolean(activation(tenant));
+// Only trusted server configuration can select a national numbering plan.
+// No country inferred from browser locale, currency, timezone or tenant name.
+const country=tenant=>activation(tenant)?.country;
+function mobileForms(raw,tenant){
+ const digits=raw.replace(/[ .()-]/g,'');
+ if(country(tenant)==='TH'){
+  // Thai mobile national numbers have 10 digits starting 06, 08 or 09.
+  const match=/^(?:0|\+66|66)([689][0-9]{8})$/.exec(digits);
+  if(match)return ['+66'+match[1],'0'+match[1],'66'+match[1]];
+ }
+ return [digits];
+}
+function duplicateContact(db,tenant,c,except=''){
+ const forms=mobileForms(c.mobile||'',tenant).filter(Boolean);
+ return db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND id<>? AND (mobile IN ('+(forms.length?forms.map(()=>'?').join(','):'NULL')+') OR email=?)').get(tenant,except,...forms,c.email);
+}
+// Snapshot is a scoped insertion high-water mark, not authentication. Existing
+// authenticated offset clients remain compatible; repeat the returned token
+// to exclude concurrent inserts. No PII in tokens.
+function pageSnapshot(db,table,where,args,url,scopeKey){
+ const key=createHash('sha256').update(JSON.stringify(scopeKey)).digest('hex').slice(0,24);
+ const value=url.searchParams.get('snapshot');
+ const max=db.prepare('SELECT coalesce(max(rowid),0) AS n FROM '+table+' WHERE '+where).get(...args).n;
+ if(value===null)return {max,token:key+'.'+max};
+ const match=/^([a-f0-9]{24})\.(0|[1-9][0-9]{0,15})$/.exec(value);
+ if(!match||match[1]!==key||!Number.isSafeInteger(Number(match[2]))||Number(match[2])>max)bad(400,'Invalid page snapshot');
+ return {max:Number(match[2]),token:value};
+}
 const enabled=(db,tenant)=>available(tenant)&&Boolean(settings(db,tenant)?.enabled);
 function ready(db,tenant){if(!enabled(db,tenant))bad(409,'Membership is not enabled')}
-function contact(b){
+function contact(b,tenant){
  if(!b||typeof b!=='object'||typeof b.firstName!=='string'||b.firstName.length>120||b.mobile!=null&&(typeof b.mobile!=='string'||b.mobile.length>100)||b.email!=null&&(typeof b.email!=='string'||b.email.length>254))bad(400,'Enter valid contact details');
  const firstName=b.firstName.trim(),raw=(b.mobile||'').trim(),email=(b.email||'').trim().toLowerCase(),mobile=raw.replace(/[ .()-]/g,'');
  if(!firstName||firstName.length>120||/^[=+@-]/.test(firstName)||/^[=+@-]/.test(email)||/[\u0000-\u001f\u007f]/.test(firstName+raw+email)||(!mobile&&!email)||mobile&&!/^\+?[0-9]{7,15}$/.test(mobile)||email&&(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254))bad(400,'Enter a first name and valid mobile or email');
- return {firstName,mobile:mobile||null,email:email||null};
+ return {firstName,mobile:mobileForms(mobile,tenant)[0]||null,email:email||null};
 }
 function memberView(m,full=false){return {id:m.id,cardCode:m.card_code,firstName:m.first_name,registeredAt:m.registered_at,active:Boolean(m.active),contactVerified:false,...(full?{mobile:m.mobile,email:m.email,cardQr:qr(m.card_code)}:{})}}
 function offerView(o){return {id:o.id,name:o.name,type:o.type,value:o.value,active:Boolean(o.active),startsAt:o.starts_at,endsAt:o.ends_at}}
 function createMember(db,tenant,b,publicRoute=false){
  if(b.consent!==true)bad(400,'Consent is required');
- const c=contact(b),id=randomUUID(),code=cardCode(),stamp=now();
+ const c=contact(b,tenant),id=randomUUID(),code=cardCode(),stamp=now();
  db.exec('BEGIN IMMEDIATE');try{
- if(db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND (mobile=? OR email=?)').get(tenant,c.mobile,c.email)) {
+ if(duplicateContact(db,tenant,c)) {
   if(publicRoute){db.exec('COMMIT');return {accepted:true}}
   bad(409,'Contact details already registered');
  }
@@ -70,7 +99,11 @@ export function publicMembership({db,p,method,b,req,res,send}){
  const tenant=scope(null);rate('public:'+tenant,120);rate('public:'+tenant+':'+(req.socket.remoteAddress||''),40);
  const s=settings(db,tenant);
  if(!enabled(db,tenant)||!s.registration_enabled||!equal(s.registration_token,b?.registrationToken))bad(404,'Registration unavailable');
- // Never expose existing member/card from unverified contact details.
+ // Never expose existing member/card from unverified contact details. New
+ // cards are enrollment-only and do not prove contact ownership. Immediate
+ // first-enrollment card issuance necessarily distinguishes a duplicate from
+ // a new submission. No public recovery, existing-card lookup or contact
+ // reassignment is permitted. An owner must resolve claims out of band.
  send(res,201,createMember(db,tenant,b,true));return true;
 }
 function currentOffers(db,tenant,t=now()){
@@ -90,8 +123,8 @@ function importPlan(db,tenant,b){
  const normalized=[],results=rows.map((row,index)=>{
   try{
    if(!row||Object.keys(row).some(k=>!['firstName','mobile','email'].includes(k)))bad(400,'Map first name, mobile and email only');
-   const c=contact(row);
-   if((c.mobile&&seenMobile.has(c.mobile))||(c.email&&seenEmail.has(c.email))||db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND (mobile=? OR email=?)').get(tenant,c.mobile,c.email))return {index,status:'duplicate',message:'Duplicate contact'};
+   const c=contact(row,tenant);
+   if((c.mobile&&seenMobile.has(c.mobile))||(c.email&&seenEmail.has(c.email))||duplicateContact(db,tenant,c))return {index,status:'duplicate',message:'Duplicate contact'};
    if(c.mobile)seenMobile.add(c.mobile);if(c.email)seenEmail.add(c.email);
    normalized.push(c);return {index,status:'ready',message:'Ready'};
   }catch{return {index,status:'invalid',message:'Invalid name or contact details'}}
@@ -118,10 +151,10 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
  if(p==='/membership/availability'&&method==='GET'){pos(user);return send(res,200,{enabled:enabled(db,tenant)})}
  if(p==='/membership/lookup'&&method==='POST'){
   pos(user);ready(db,tenant);rate('lookup:'+tenant+':'+user.id,60);
-  const q=text(b?.query,255),mobile=q.replace(/[ .()-]/g,'');
+  const q=text(b?.query,255),forms=mobileForms(q,tenant);
   if(!q)bad(400,'Enter a membership card or contact');
-  const matches=db.prepare('SELECT * FROM membership_members WHERE tenant_id=? AND active=1 AND (card_code=? OR mobile=? OR email=? OR id IN (SELECT member_id FROM membership_aliases WHERE tenant_id=? AND alias=?))').all(tenant,q,mobile,q.toLowerCase(),tenant,q);
-  if(matches.length!==1)bad(404,'Member not found');
+  const matches=db.prepare('SELECT * FROM membership_members WHERE tenant_id=? AND (card_code=? OR mobile IN ('+forms.map(()=>'?').join(',')+') OR email=? OR id IN (SELECT member_id FROM membership_aliases WHERE tenant_id=? AND alias=?))').all(tenant,q,...forms,q.toLowerCase(),tenant,q);
+  if(matches.length!==1||!matches[0].active)bad(404,'Member not found');
   const offers=user.role==='Owner'||user.permissions?.has('pos.discount.apply')?currentOffers(db,tenant).map(offerView):[];
   return send(res,200,{member:memberView(matches[0]),offers})
  }
@@ -147,8 +180,11 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
   if(method==='GET'){
    const q=text(url.searchParams.get('q'),255),like='%'+q.replace(/[\\%_]/g,'\\$&')+'%',limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||30)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
    if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))bad(400,'Invalid page');
-   const where="tenant_id=? AND (first_name LIKE ? ESCAPE '\\' OR mobile LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')",args=[tenant,like,like,like];
-   return send(res,200,{members:db.prepare('SELECT * FROM membership_members WHERE '+where+' ORDER BY registered_at DESC,id LIMIT ? OFFSET ?').all(...args,limit,offset).map(m=>memberView(m,true)),total:db.prepare('SELECT count(*) AS n FROM membership_members WHERE '+where).get(...args).n});
+   const forms=mobileForms(q,tenant);
+   const where="tenant_id=? AND (first_name LIKE ? ESCAPE '\\' OR mobile LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\' OR mobile IN ("+forms.map(()=>'?').join(',')+"))",args=[tenant,like,like,like,...forms];
+   const snap=pageSnapshot(db,'membership_members','tenant_id=?',[tenant],url,[tenant,'members',q]);
+   const bounded=where+' AND rowid<=?',params=[...args,snap.max];
+   return send(res,200,{members:db.prepare('SELECT * FROM membership_members WHERE '+bounded+' ORDER BY registered_at DESC,id LIMIT ? OFFSET ?').all(...params,limit,offset).map(m=>memberView(m,true)),total:db.prepare('SELECT count(*) AS n FROM membership_members WHERE '+bounded).get(...params).n,snapshot:snap.token});
   }
  }
  const m=/^\/membership\/members\/([a-zA-Z0-9-]+)(\/history)?$/.exec(p);
@@ -157,16 +193,25 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
   if(m[2]&&method==='GET'){
    const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
    if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))bad(400,'Invalid page');
-   const purchases=db.prepare('SELECT o.id AS orderId,o.receipt_number AS receiptNumber,o.created_at AS purchasedAt,o.subtotal AS subtotalMinor,o.total-o.discount_total AS totalMinor,o.discount_total AS discountMinor,o.refund_total AS refundMinor,o.status,p.offer_name AS offerName FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=? ORDER BY p.created_at DESC,p.order_id DESC LIMIT ? OFFSET ?').all(tenant,row.id,limit,offset);
-   const total=db.prepare('SELECT count(*) AS n FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=?').get(tenant,row.id).n;
-   return send(res,200,{purchases,total});
+   const snap=pageSnapshot(db,'membership_purchases','tenant_id=? AND member_id=?',[tenant,row.id],url,[tenant,'history',row.id]);
+   const purchases=db.prepare('SELECT o.id AS orderId,o.receipt_number AS receiptNumber,o.created_at AS purchasedAt,o.subtotal AS subtotalMinor,o.total-o.discount_total AS totalMinor,o.discount_total AS discountMinor,o.refund_total AS refundMinor,o.status,p.offer_name AS offerName FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=? AND p.rowid<=? ORDER BY p.created_at DESC,p.order_id DESC LIMIT ? OFFSET ?').all(tenant,row.id,snap.max,limit,offset);
+   const total=db.prepare('SELECT count(*) AS n FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=? AND p.rowid<=?').get(tenant,row.id,snap.max).n;
+   return send(res,200,{purchases,total,snapshot:snap.token});
   }
   if(!m[2]&&method==='GET')return send(res,200,{member:memberView(row,true)});
   if(!m[2]&&method==='PATCH'){
-   const c=contact({firstName:b.firstName??row.first_name,mobile:b.mobile??row.mobile,email:b.email??row.email});
-   if(db.prepare('SELECT 1 FROM membership_members WHERE tenant_id=? AND id<>? AND (mobile=? OR email=?)').get(tenant,row.id,c.mobile,c.email))bad(409,'Contact details already registered');
-   db.prepare('UPDATE membership_members SET first_name=?,mobile=?,email=?,active=? WHERE tenant_id=? AND id=?').run(c.firstName,c.mobile,c.email,b.active===undefined?row.active:b.active===false?0:1,tenant,row.id);
-   return send(res,200,{member:memberView(db.prepare('SELECT * FROM membership_members WHERE id=?').get(row.id),true)});
+   db.exec('BEGIN IMMEDIATE');try{
+   const latest=db.prepare('SELECT * FROM membership_members WHERE tenant_id=? AND id=?').get(tenant,row.id);
+   const hasMobile=Object.hasOwn(b,'mobile'),hasEmail=Object.hasOwn(b,'email');
+   const c=contact({firstName:b.firstName??latest.first_name,mobile:hasMobile?b.mobile:latest.mobile,email:hasEmail?b.email:latest.email},tenant);
+   // Keep unchanged contact representations and member identifiers. Do not
+   // silently resolve historical normalized collisions or rewrite IDs.
+   if(!hasMobile||c.mobile===mobileForms(latest.mobile||'',tenant)[0])c.mobile=latest.mobile;
+   if(!hasEmail)c.email=latest.email;
+   if((c.mobile!==latest.mobile||c.email!==latest.email)&&duplicateContact(db,tenant,c,row.id))bad(409,'Contact details already registered');
+   db.prepare('UPDATE membership_members SET first_name=?,mobile=?,email=?,active=? WHERE tenant_id=? AND id=?').run(c.firstName,c.mobile,c.email,b.active===undefined?latest.active:b.active===false?0:1,tenant,row.id);
+   const result={member:memberView(db.prepare('SELECT * FROM membership_members WHERE tenant_id=? AND id=?').get(tenant,row.id),true)};db.exec('COMMIT');return send(res,200,result);
+   }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
   }
  }
  if(p==='/membership/offers'){
