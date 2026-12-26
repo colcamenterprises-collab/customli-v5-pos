@@ -1,9 +1,9 @@
 
 import {DatabaseSync} from 'node:sqlite';
 import assert from 'node:assert/strict';
-import {migratePartners,handlePartners,beginPartnerScan} from '../partners.mjs';
+import {migratePartners,handlePartners,beginPartnerScan,resolvePartnerContext,snapshotPartnerAttribution} from '../partners.mjs';
 process.env.PLATFORM_TENANT_ID='tenant1';process.env.PLATFORM_LOCATION_ID='loc1';
-const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON;CREATE TABLE orders(id TEXT PRIMARY KEY)');
+const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON;CREATE TABLE orders(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,status TEXT NOT NULL,total INTEGER NOT NULL,created_at TEXT NOT NULL)');
 migratePartners(db);migratePartners(db);
 let u={role:'Owner',tenantId:'tenant1',onboardingLocationId:'loc1'};
 function call(p,method='GET',b={},user=u){let out;handlePartners({db,p:p.split('?')[0],method,b,user,url:new URL('http://test'+p),res:{},send:(_r,status,body)=>out={status,body}});return out.body}
@@ -17,10 +17,19 @@ assert.throws(()=>call('/partners/venues','POST',{name:'Duplicate',code:'hotel1'
 const q=call('/partners/venues/'+v.id+'/qr','POST').code;assert.equal(q.token.length,32);
 const s=beginPartnerScan(db,q.token,'a'.repeat(40));assert.equal(s.deliveryFeeMinor,100);
 beginPartnerScan(db,q.token,'a'.repeat(40));assert.equal(db.prepare('SELECT count(*) n FROM partner_scan_sessions').get().n,1);
+assert.equal(resolvePartnerContext(db,'a'.repeat(40)).address,'42 synthetic avenue');
+assert.throws(()=>resolvePartnerContext(db,'b'.repeat(40)),e=>e.status===404);
+assert.throws(()=>snapshotPartnerAttribution(db,'a'.repeat(40),'order-1'),e=>e.status===409);
+db.exec('BEGIN IMMEDIATE');db.prepare('INSERT INTO orders VALUES(?,?,?,?,?)').run('order-1','tenant1','paid',1500,new Date().toISOString());
+snapshotPartnerAttribution(db,'a'.repeat(40),'order-1');
+assert.throws(()=>snapshotPartnerAttribution(db,'a'.repeat(40),'order-1'));
+db.prepare('INSERT INTO orders VALUES(?,?,?,?,?)').run('order-2','tenant1','paid',1500,new Date().toISOString());
+snapshotPartnerAttribution(db,'a'.repeat(40),'order-2');
+db.exec('COMMIT');
 const report=call('/partners/reports?from=2020-01-01T00:00:00Z&to=2099-01-01T00:00:00Z');
-assert.deepEqual(report.rows.map(r=>({...r})),[{venueId:v.id,name:v.name,scans:1,orders:0,totalMinor:0}]);
+assert.deepEqual(report.rows.map(r=>({...r})),[{venueId:v.id,name:v.name,scans:1,orders:2,totalMinor:3000}]);
 call('/partners/venues/'+v.id,'DELETE');assert.equal(call('/partners/venues/'+v.id+'/qr').codes[0].active,false);
 assert.throws(()=>beginPartnerScan(db,q.token,'b'.repeat(40)),e=>e.status===404);
 assert.throws(()=>call('/partners/qr/'+q.id,'PATCH',{active:true}),e=>e.status===409);
-assert.equal(db.prepare('SELECT count(*) n FROM orders').get().n,0);
+assert.equal(db.prepare('SELECT count(*) n FROM orders').get().n,2);
 console.log('PASS partner CRUD, gating, scan deduplication, reporting, archive and immutability');
