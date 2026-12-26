@@ -35,6 +35,8 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','qa/partner-intake.test.mjs')
  run('node','qa/partner-intake-browser.test.mjs')
  run('node','qa/partner-intake-payment.http.test.mjs')
+ run('node','qa/partner-held-checkout.e2e.mjs')
+ run('node','qa/partner-held-paired.e2e.mjs')
  run('node','qa/receipt-variants.test.mjs')
  run('node','qa/readiness.test.mjs')
  run('node','qa/intelligence-period.test.mjs')

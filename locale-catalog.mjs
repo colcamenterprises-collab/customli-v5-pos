@@ -1826,7 +1826,33 @@ export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
   "Select your printer first.": "เลือกเครื่องพิมพ์ก่อน",
   "Confirm the Android Bluetooth pairing request on your tablet.": "ยืนยันคำขอจับคู่บลูทูธ Android บนแท็บเล็ต",
   "Android pairing was not completed. Confirm the pairing prompt and try again.": "การจับคู่ Android ยังไม่เสร็จ ยืนยันคำขอจับคู่แล้วลองใหม่",
-  "The new passwords do not match.": "รหัสผ่านใหม่ไม่ตรงกัน"
+  "The new passwords do not match.": "รหัสผ่านใหม่ไม่ตรงกัน",
+  "Partner requests": "คำขอจากพันธมิตร",
+  "Held partner requests": "คำขอจากพันธมิตรที่พักไว้",
+  "Held partner request": "คำขอจากพันธมิตรที่พักไว้",
+  "Unpaid requests held for review. Only record payment actually received.": "คำขอที่ยังไม่ได้ชำระเงินรอตรวจสอบ บันทึกเฉพาะเงินที่ได้รับจริง",
+  "Partner requests unavailable. Try again.": "ไม่สามารถโหลดคำขอจากพันธมิตร โปรดลองอีกครั้ง",
+  "No held partner requests": "ไม่มีคำขอจากพันธมิตรที่พักไว้",
+  "Delivery fee accounting is not configured; settlement blocked.": "ยังไม่ได้ตั้งค่าบัญชีค่าส่ง ไม่สามารถบันทึกการชำระเงินได้",
+  "Settlement blocked; contact the owner.": "ไม่สามารถบันทึกการชำระเงินได้ โปรดติดต่อเจ้าของ",
+  "Load unpaid request": "โหลดคำขอที่ยังไม่ได้ชำระเงิน",
+  "Cannot load request. Clear the cart and refresh.": "โหลดคำขอไม่ได้ ล้างตะกร้าแล้วรีเฟรช",
+  "Request total is invalid. Refresh.": "ยอดคำขอไม่ถูกต้อง โปรดรีเฟรช",
+  "Confirm received payment and verify request online before settlement.": "ยืนยันการรับเงินและตรวจสอบคำขอออนไลน์ก่อนบันทึก",
+  "Payment record pending synchronization. Do not collect payment again.": "รายการชำระเงินรอซิงค์ ห้ามเรียกเก็บเงินซ้ำ",
+  "Unpaid — awaiting staff settlement": "ยังไม่ได้ชำระเงิน รอพนักงานบันทึก",
+  "Unload request (remains held)": "นำคำขอออก (ยังคงพักไว้)",
+  "I confirm payment has actually been received.": "ขอยืนยันว่าได้รับเงินแล้วจริง",
+  "Delivery fee": "ค่าจัดส่ง",
+  "Claim retained; request unavailable. Refresh or contact the owner.": "ยังคงสิทธิ์รับคำขอ คำขอไม่พร้อมใช้ โปรดรีเฟรชหรือติดต่อเจ้าของ",
+  "Claim retained; request total invalid. Refresh or contact the owner.": "ยังคงสิทธิ์รับคำขอ ยอดไม่ถูกต้อง โปรดรีเฟรชหรือติดต่อเจ้าของ",
+  "Release claim — no payment received": "คืนสิทธิ์รับคำขอ — ยังไม่ได้รับเงิน",
+  "Release only if no money was received and no saved payment is pending. Request remains held and unpaid.": "คืนสิทธิ์เฉพาะเมื่อไม่ได้รับเงินและไม่มีรายการชำระเงินค้างอยู่ คำขอยังคงพักและยังไม่ชำระ",
+  "Confirm no payment received; release claim": "ยืนยันว่าไม่ได้รับเงินและคืนสิทธิ์รับคำขอ",
+  "Do not release a claim if payment may have been received.": "ห้ามคืนสิทธิ์หากอาจได้รับเงินแล้ว",
+  "Claim released; request remains unpaid.": "คืนสิทธิ์แล้ว คำขอยังไม่ได้ชำระเงิน",
+  "Do not collect payment again. Retry the same payment record or contact the owner.": "ห้ามเรียกเก็บเงินซ้ำ ลองบันทึกรายการเดิมหรือติดต่อเจ้าของ"
+
 })});
 export const languageOptions=Object.freeze([{code:'en',label:'English',dir:'ltr'},{code:'th',label:'ไทย',dir:'ltr'}]);
 export function allowedLanguages(list){
