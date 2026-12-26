@@ -76,7 +76,7 @@ export function snapshotPartnerAttribution(db,sessionSecret,orderId){
  if(!db.isTransaction)fail(409,'Partner attribution requires an order transaction');
  const ctx=resolvePartnerContext(db,sessionSecret),s=scope();
  const order=db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
- if(!order||order.tenant_id!==s.tenant||order.status!=='paid'||!Number.isSafeInteger(order.total)||order.total<0||typeof order.created_at!=='string'||Date.parse(order.created_at)>Date.now()+1000||Date.parse(order.created_at)<Date.now()-60000)fail(409,'Trusted newly recorded partner order required');
+ if(!order||order.tenant_id!==s.tenant||order.status!=='paid'||!Number.isSafeInteger(order.total)||order.total<0||typeof order.created_at!=='string'||!Number.isFinite(Date.parse(order.created_at))||Date.parse(order.created_at)>Date.now()+1000||Date.parse(order.created_at)<Date.now()-60000)fail(409,'Trusted newly recorded partner order required');
  const scan=db.prepare('SELECT created_at FROM partner_scan_sessions WHERE id=?').get(ctx.scanId);
  if(order.created_at<scan.created_at)fail(409,'Order predates partner scan');
  db.prepare('INSERT INTO partner_order_attribution VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(order.id,s.tenant,s.location,ctx.venueId,ctx.qrId,ctx.scanId,ctx.name,ctx.code,ctx.address,ctx.deliveryFeeMinor,order.total,order.created_at);
