@@ -7,6 +7,28 @@ export const nativePrintJobs=()=>printQueue().jobs();
 // The browser cannot use Bluetooth RFCOMM. Never replace the device API with a fake print queue.
 const plugin=()=>{const cap=typeof window!=='undefined'?window.Capacitor:null;return cap?.isNativePlatform?.()&&cap?.Plugins?.ThermalPrinter||null};
 export function bluetoothAvailable(){return Boolean(plugin())}
+const testEnvironment=()=>String(import.meta.env?.VITE_API_BASE||'').includes('/v5-test/');
+const currentToken=()=>{try{return sessionStorage.getItem('customli-platform-session')||sessionStorage.getItem(testEnvironment()?'v5_test_token':'v5_token')||''}catch{return ''}};
+const deviceProof=()=>{try{return {deviceToken:sessionStorage.getItem('customli-device-token')||'',locationId:sessionStorage.getItem('customli-location-id')||'',installationId:sessionStorage.getItem('customli-installation-id')||''}}catch{return {}}};
+const securePrintRaw=payload=>plugin().printRaw({base64:payload.base64,printPermit:payload.printPermit,token:currentToken(),test:testEnvironment(),...deviceProof()});
+// Only immediate successful saved events call this; print/reprint paths never do.
+// A shared printer lock prevents automatic receipts from swapping Bluetooth sockets.
+export async function openAuthorizedDrawer(authorization,authToken,printer=readPrinter()){
+ if(!authorization?.commandId)return {commandStatus:'not_authorized',physicalMovement:'unknown'};
+ if(!plugin()||!printer||!authToken)throw Error('Connect the registered POS printer; drawer command was not sent.');
+ const scope=nativePrintScope();
+ return printQueue().exclusive(async()=>{
+  requirePrintScope(scope);
+  if(Date.parse(authorization.expiresAt)<=Date.now())throw Error('Drawer authorization expired; do not repeat the payment.');
+  try{
+   await plugin().connect({address:printer.address});requirePrintScope(scope);
+   if(currentToken()!==authToken)throw Error('POS session changed; drawer was not authorized.');
+   const result=await plugin().openAuthorizedDrawer({commandId:authorization.commandId,token:authToken,test:testEnvironment(),...deviceProof()});
+   if(result?.commandStatus!=='bytes_sent')throw Error('Drawer command uncertain; do not repeat it.');
+   return {commandStatus:'bytes_sent',physicalMovement:'unknown'};
+  }finally{await plugin().disconnect().catch(()=>{})}
+ });
+}
 const legacyPrinterKey=()=>{try{const id=sessionStorage.getItem('customli-device-id'),loc=sessionStorage.getItem('customli-location-id');return 'customli.v5.bluetooth.printer'+(id&&loc?'.'+id+'@'+loc:'')}catch{return 'customli.v5.bluetooth.printer'}};
 const printerKey=()=>{try{const id=sessionStorage.getItem('customli-installation-id'),loc=sessionStorage.getItem('customli-location-id');return id&&loc?'customli.v5.bluetooth.printer.tablet.'+id+'@'+loc:legacyPrinterKey()}catch{return legacyPrinterKey()}};
 export const readPrinter=()=>{try{
@@ -28,7 +50,7 @@ export async function sendTestPrint(printer=readPrinter(),request){
  requirePrintScope(scope);return printQueue().run({receiptId:'test',printer,purpose:'test'},async()=>{
   try{
    await plugin().connect({address:printer.address});requirePrintScope(scope);
-   if(payload){if(payload.format!=='escpos'||!payload.base64)throw Error('Test receipt could not be prepared');await plugin().printRaw({base64:payload.base64});}
+   if(payload){if(payload.format!=='escpos'||!payload.base64)throw Error('Test receipt could not be prepared');await securePrintRaw(payload);}
    else await plugin().printTest();
   }finally{await plugin().disconnect().catch(()=>{})}
  });
@@ -41,7 +63,7 @@ export async function printPaidReceipt(request,receipt,printer=readPrinter(),pur
  const scope=nativePrintScope();const payload=await request('/print/native-receipt','POST',{orderId:receipt.id,paperWidth:printer.width,purpose});
  requirePrintScope(scope);if(payload.format!=='escpos'||!payload.base64)throw Error('The receipt could not be prepared.');
  const result=await printQueue().run({receiptId:receipt.id,receiptNumber:payload.receiptNumber,printer,purpose},async()=>{
-  try{await plugin().connect({address:printer.address});requirePrintScope(scope);await plugin().printRaw({base64:payload.base64})}finally{await plugin().disconnect().catch(()=>{})}
+  try{await plugin().connect({address:printer.address});requirePrintScope(scope);await securePrintRaw(payload)}finally{await plugin().disconnect().catch(()=>{})}
  });
  return {...result,receiptNumber:payload.receiptNumber};
 }
@@ -62,7 +84,7 @@ export async function drainAutomaticPrints(request){
      return {
       meta:{receiptId:job.orderId,receiptNumber:job.receiptNumber,printer,purpose:job.purpose},
       send:async()=>{
-       try{await plugin().connect({address:printer.address});requirePrintScope(scope);await plugin().printRaw({base64:job.base64})}
+       try{await plugin().connect({address:printer.address});requirePrintScope(scope);await securePrintRaw(job)}
        finally{await plugin().disconnect().catch(()=>{})}
       }
      };
