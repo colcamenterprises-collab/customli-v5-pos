@@ -6,7 +6,7 @@ const iconList=new Set(['','🍔','🍟','🥤','🍕','🍣','🍱','🍤','�
 const imageOk=s=>!s||/^\/(?:v5|v5-test)\/api\/images\/[a-f0-9-]{36}\.(?:jpg|png|webp)$/.test(s);
 const text=(v,max)=>String(v??'').trim().slice(0,max);
 export function migrateMenuAdmin(db){
- for(const [table,column,ddl] of [['categories','image',"TEXT NOT NULL DEFAULT ''"],['categories','icon',"TEXT NOT NULL DEFAULT ''"],['products','description',"TEXT NOT NULL DEFAULT ''"],['products','available','INTEGER NOT NULL DEFAULT 1']]){
+ for(const [table,column,ddl] of [['categories','image',"TEXT NOT NULL DEFAULT ''"],['categories','icon',"TEXT NOT NULL DEFAULT ''"],['products','description',"TEXT NOT NULL DEFAULT ''"],['products','available','INTEGER NOT NULL DEFAULT 1'],['products','sort_order','INTEGER NOT NULL DEFAULT 0']]){
   const cols=db.prepare('PRAGMA table_info('+table+')').all().map(x=>x.name);
   if(!cols.includes(column))db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' '+ddl);
  }
