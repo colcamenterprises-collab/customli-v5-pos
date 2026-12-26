@@ -155,8 +155,11 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
  if(m){
   const row=db.prepare('SELECT * FROM membership_members WHERE tenant_id=? AND id=?').get(tenant,m[1]);if(!row)bad(404,'Member not found');
   if(m[2]&&method==='GET'){
-   const purchases=db.prepare('SELECT o.id AS orderId,o.receipt_number AS receiptNumber,o.created_at AS purchasedAt,o.subtotal AS subtotalMinor,o.total-o.discount_total AS totalMinor,o.discount_total AS discountMinor,o.refund_total AS refundMinor,o.status,p.offer_name AS offerName FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=? ORDER BY p.created_at DESC LIMIT 200').all(tenant,row.id);
-   return send(res,200,{purchases});
+   const limit=Math.min(100,Math.max(1,Number(url.searchParams.get('limit'))||50)),offset=Math.max(0,Number(url.searchParams.get('offset'))||0);
+   if(!Number.isSafeInteger(limit)||!Number.isSafeInteger(offset))bad(400,'Invalid page');
+   const purchases=db.prepare('SELECT o.id AS orderId,o.receipt_number AS receiptNumber,o.created_at AS purchasedAt,o.subtotal AS subtotalMinor,o.total-o.discount_total AS totalMinor,o.discount_total AS discountMinor,o.refund_total AS refundMinor,o.status,p.offer_name AS offerName FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=? ORDER BY p.created_at DESC,p.order_id DESC LIMIT ? OFFSET ?').all(tenant,row.id,limit,offset);
+   const total=db.prepare('SELECT count(*) AS n FROM membership_purchases p JOIN orders o ON o.id=p.order_id WHERE p.tenant_id=? AND p.member_id=?').get(tenant,row.id).n;
+   return send(res,200,{purchases,total});
   }
   if(!m[2]&&method==='GET')return send(res,200,{member:memberView(row,true)});
   if(!m[2]&&method==='PATCH'){

@@ -57,12 +57,12 @@ try{
 }finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited;}await identity.close();rmSync(dir,{recursive:true,force:true})}
 
 import {migrateMembership,membershipRoute,resolveMembership} from '../membership.mjs';
-const shared=new DatabaseSync(':memory:');shared.exec('CREATE TABLE orders(id TEXT PRIMARY KEY)');migrateMembership(shared);
+const shared=new DatabaseSync(':memory:');shared.exec('CREATE TABLE orders(id TEXT PRIMARY KEY,receipt_number INTEGER,created_at TEXT,subtotal INTEGER,total INTEGER,discount_total INTEGER,refund_total INTEGER,status TEXT)');migrateMembership(shared);
 const tenant=randomUUID(),a=randomUUID(),b=randomUUID(),unarmed=randomUUID();
 Object.assign(process.env,{PLATFORM_TENANT_ID:tenant,PLATFORM_LOCATION_ID:a,V5_MEMBERSHIP_ACTIVATION_SCOPE:JSON.stringify([{tenantId:tenant,locationId:a},{tenantId:tenant,locationId:b}])});
 const ownerUser=loc=>({id:'owner',role:'Owner',tenantId:tenant,onboardingLocationId:loc});
 const posUser=loc=>({id:'cashier',role:'Cashier',tenantId:tenant,device:{mode:'POS',locationId:loc},permissions:new Set(['pos.order.create','pos.discount.apply'])});
-const call=(user,p,method='GET',body={})=>membershipRoute({db:shared,p,method,b:body,user,url:new URL('https://example.test'+p),res:null,send:(_res,status,data)=>({status,data})});
+const call=(user,p,method='GET',body={})=>membershipRoute({db:shared,p:p.split('?')[0],method,b:body,user,url:new URL('https://example.test'+p),res:null,send:(_res,status,data)=>({status,data})});
 assert.equal(call(ownerUser(a),'/membership/settings').data.enabled,false);
 call(ownerUser(a),'/membership/settings','PUT',{enabled:true});
 const m=call(ownerUser(a),'/membership/members','POST',{firstName:'Shared',mobile:'0901112222',consent:true}).data.member;
@@ -72,7 +72,19 @@ assert.equal(call(posUser(b),'/membership/availability').data.enabled,true);
 assert.equal(call(posUser(b),'/membership/lookup','POST',{query:m.cardCode}).data.member.id,m.id);
 assert.equal(resolveMembership(shared,posUser(b),{membership:{memberId:m.id,offerId:o.id}},500).discount,100);
 assert.throws(()=>call(ownerUser(b),'/membership/members','POST',{firstName:'Duplicate',mobile:'0901112222',consent:true}),e=>e.status===409);
-process.env.PLATFORM_LOCATION_ID=unarmed;
+const stamp='2026-10-01T10:00:00.000Z';
+ for(let i=0;i<205;i++){
+  const id='receipt-'+String(i).padStart(3,'0');
+  shared.prepare('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?)').run(id,i,stamp,500,500,100,0,'paid');
+  shared.prepare('INSERT INTO membership_purchases(order_id,tenant_id,member_id,discount_minor,created_at) VALUES(?,?,?,?,?)').run(id,tenant,m.id,100,stamp)
+ }
+ const results=[];
+ for(let offset=0;offset<205;offset+=50){
+  const page=call(ownerUser(b),'/membership/members/'+m.id+'/history?limit=50&offset='+offset).data;
+  assert.equal(page.total,205);results.push(...page.purchases.map(p=>p.orderId));
+ }
+ assert.equal(results.length,205);assert.equal(new Set(results).size,205);assert.equal(results[0],'receipt-204');assert.equal(results.at(-1),'receipt-000');
+ process.env.PLATFORM_LOCATION_ID=unarmed;
 assert.equal(call(posUser(unarmed),'/membership/availability').data.enabled,false);
 assert.throws(()=>call(ownerUser(unarmed),'/membership/settings','PUT',{enabled:true}),e=>e.status===409);
 assert.throws(()=>resolveMembership(shared,posUser(unarmed),{membership:{memberId:m.id}},500),e=>e.status===409);
