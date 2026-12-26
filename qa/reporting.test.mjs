@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { handleReporting, migrateReporting } from '../reporting.mjs';
 import {migrateSalesChannels} from '../sales-channels.mjs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID,createHash } from 'node:crypto';
+import {migrateFraudAudit,appendFraudAudit} from '../fraud-audit.mjs';
 
 const db=new DatabaseSync(':memory:');
 db.exec(`
@@ -168,5 +169,27 @@ assert.deepEqual(db.prepare('SELECT * FROM order_item_cost_snapshots ORDER BY or
 assert.equal(call('Cashier','ingredients','','shiftId='+usageShift).status,403);
 if(process.env.V5_INGREDIENT_REPORT_FIXTURE_OUT)writeFileSync(process.env.V5_INGREDIENT_REPORT_FIXTURE_OUT,JSON.stringify(result));
 console.log('PASS synthetic ingredient estimates; linked/unlinked source preservation, ambiguous IDs separate, same-line items deduplicated, invalid amounts and cross-ID deductions not fabricated, CSV and immutable snapshots');
+
+
+const projectionEnv={PLATFORM_TENANT_ID:'report-fixture-tenant',PLATFORM_LOCATION_ID:'report-fixture-location',V5_STOCK_LINK_REVIEW_SCOPE:JSON.stringify({tenantId:'report-fixture-tenant',locationId:'report-fixture-location',allowLegacy:true})};
+const previousEnv=Object.fromEntries(Object.keys(projectionEnv).map(k=>[k,process.env[k]]));
+try{
+ Object.assign(process.env,projectionEnv);
+ db.exec("CREATE TABLE food_recipes(id TEXT,tenant_id TEXT);CREATE TABLE manual_recipe_cost_lines(id TEXT,tenant_id TEXT);CREATE TABLE food_ingredients(id TEXT,tenant_id TEXT);CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT);CREATE TABLE food_manual_recipe_stock_links(manual_line_id TEXT,ingredient_id TEXT,stock_unit TEXT);INSERT INTO stock_settings VALUES('report-fixture-tenant','report-fixture-location')");
+ for(const table of ['shifts','orders','order_items','order_item_cost_snapshots'])db.exec('ALTER TABLE '+table+' ADD COLUMN tenant_id TEXT');
+ migrateFraudAudit(db);
+ const lineId='manual-fries',raw=db.prepare('SELECT components_json FROM order_item_cost_snapshots WHERE order_item_id=?').get(lineId).components_json,component=JSON.parse(raw)[0];
+ const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
+ const event=appendFraudAudit(db,{id:owner,username:'owner',role:'Owner',tenantId:'report-fixture-tenant',printLocationVerified:true},{type:'stock_link.history_reviewed',requestId:'synthetic-stock-review',referenceId:lineId,original:{originalIngredientId:null},revised:{lineId,componentIndex:0,snapshotDigest:hash([lineId,raw]),componentDigest:hash(component),targetId:'canonical-fries',targetName:'Test Fries 8mm',stockUnit:'g'},reason:'Synthetic reviewed source identity',authorizedBy:owner},projectionEnv);
+ const projected=JSON.parse(call('Owner','ingredients','','shiftId='+usageShift).body),linked=projected.data.find(x=>x.name==='Test Fries 8mm');
+ assert.equal(linked.ingredient_id,'canonical-fries');assert.equal(linked.identity_status,'reviewed');assert.equal(linked.quantity_used,840);
+ assert.equal(linked.linked_quantity_used,840);assert.equal(linked.reviewed_quantity_used,240);assert.equal(linked.unlinked_quantity_used,0);
+ const reviewedSource=linked.source_rows.find(x=>x.review_event_count);assert.equal(reviewedSource.original_ingredient_id,null);assert.equal(reviewedSource.quantity_used,240);assert.deepEqual(reviewedSource.review_event_ids,[event.id]);
+ assert.equal(projected.usage_coverage.reviewed_lines,1);assert.equal(projected.usage_coverage.unlinked_lines,5);
+ assert.equal(db.prepare('SELECT components_json FROM order_item_cost_snapshots WHERE order_item_id=?').get(lineId).components_json,raw);
+ assert.match(call('Owner','ingredients','/export','shiftId='+usageShift).body,/reviewed_quantity_used/);
+ if(process.env.V5_INGREDIENT_REPORT_REVIEWED_FIXTURE_OUT)writeFileSync(process.env.V5_INGREDIENT_REPORT_REVIEWED_FIXTURE_OUT,JSON.stringify(projected));
+ console.log('PASS audited exact historical projection appears in report with raw evidence and reviewed quantity, no snapshot mutation');
+} finally {for(const [key,value] of Object.entries(previousEnv))if(value===undefined)delete process.env[key];else process.env[key]=value;}
 
 db.close();
