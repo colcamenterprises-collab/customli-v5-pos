@@ -55,3 +55,25 @@ try{
  assert(limited,'Public registration rate limit not enforced');
  console.log('PASS membership HTTP public register, admin search/QR/offer, POS checkout idempotency, immutable offer history and permissions');
 }finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited;}await identity.close();rmSync(dir,{recursive:true,force:true})}
+
+import {migrateMembership,membershipRoute,resolveMembership} from '../membership.mjs';
+const shared=new DatabaseSync(':memory:');shared.exec('CREATE TABLE orders(id TEXT PRIMARY KEY)');migrateMembership(shared);
+const tenant=randomUUID(),a=randomUUID(),b=randomUUID(),unarmed=randomUUID();
+Object.assign(process.env,{PLATFORM_TENANT_ID:tenant,PLATFORM_LOCATION_ID:a,V5_MEMBERSHIP_ACTIVATION_SCOPE:JSON.stringify([{tenantId:tenant,locationId:a},{tenantId:tenant,locationId:b}])});
+const ownerUser=loc=>({id:'owner',role:'Owner',tenantId:tenant,onboardingLocationId:loc});
+const posUser=loc=>({id:'cashier',role:'Cashier',tenantId:tenant,device:{mode:'POS',locationId:loc},permissions:new Set(['pos.order.create','pos.discount.apply'])});
+const call=(user,p,method='GET',body={})=>membershipRoute({db:shared,p,method,b:body,user,url:new URL('https://example.test'+p),res:null,send:(_res,status,data)=>({status,data})});
+assert.equal(call(ownerUser(a),'/membership/settings').data.enabled,false);
+call(ownerUser(a),'/membership/settings','PUT',{enabled:true});
+const m=call(ownerUser(a),'/membership/members','POST',{firstName:'Shared',mobile:'0901112222',consent:true}).data.member;
+const o=call(ownerUser(a),'/membership/offers','POST',{name:'Shared offer',type:'fixed',value:100}).data.offer;
+process.env.PLATFORM_LOCATION_ID=b;
+assert.equal(call(posUser(b),'/membership/availability').data.enabled,true);
+assert.equal(call(posUser(b),'/membership/lookup','POST',{query:m.cardCode}).data.member.id,m.id);
+assert.equal(resolveMembership(shared,posUser(b),{membership:{memberId:m.id,offerId:o.id}},500).discount,100);
+assert.throws(()=>call(ownerUser(b),'/membership/members','POST',{firstName:'Duplicate',mobile:'0901112222',consent:true}),e=>e.status===409);
+process.env.PLATFORM_LOCATION_ID=unarmed;
+assert.equal(call(posUser(unarmed),'/membership/availability').data.enabled,false);
+assert.throws(()=>call(ownerUser(unarmed),'/membership/settings','PUT',{enabled:true}),e=>e.status===409);
+assert.throws(()=>resolveMembership(shared,posUser(unarmed),{membership:{memberId:m.id}},500),e=>e.status===409);
+shared.close();console.log('PASS shared DB tenant identity, offers, duplicate contact protection across armed locations and default-deny third outlet');

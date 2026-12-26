@@ -51,7 +51,9 @@ function createMember(db,tenant,b,publicRoute=false){
  }
  db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,email,registered_at,consent_at) VALUES(?,?,?,?,?,?,?,?)').run(id,tenant,code,c.firstName,c.mobile,c.email,stamp,stamp);
  const m=db.prepare('SELECT * FROM membership_members WHERE id=?').get(id);
- return {member:publicRoute?{...memberView(m),cardQr:qr(code)}:memberView(m,true)};
+ let businessName='';
+ if(publicRoute){try{const p=db.prepare("SELECT profile_json FROM restaurant_setup WHERE id='primary'").get();businessName=text(JSON.parse(p?.profile_json||'{}').restaurantName,120)}catch{}}
+ return {member:publicRoute?{...memberView(m),cardQr:qr(code),...(businessName?{businessName}:{})}:memberView(m,true)};
 }
 const buckets=new Map();
 function rate(key,max=30){
