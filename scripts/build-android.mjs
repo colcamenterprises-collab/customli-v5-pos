@@ -31,6 +31,13 @@ window.fetch=(input,options={})=>{
   headers.set('X-Customli-Location',parent.sessionStorage.getItem('customli-location-id')||'');
   headers.set('X-Customli-Installation',parent.sessionStorage.getItem('customli-installation-id')||'');
   headers.set('X-Customli-Mode',parent.sessionStorage.getItem('customli-mode')||'');
+  // The separate registered-device credential is scoped to exact POS write paths.
+  const posPrefix=new URL(${JSON.stringify(posApi+'/')}).pathname;
+  const route=url.pathname.startsWith(posPrefix)?url.pathname.slice(posPrefix.length):'';
+  if(String(options.method||'GET').toUpperCase()==='POST'&&['orders','shift/cash-movements','print/native-receipt','print/native-test','print/native-jobs'].includes(route)){
+   const deviceToken=parent.sessionStorage.getItem('customli-device-token');
+   if(deviceToken)headers.set('X-Customli-Device-Token',deviceToken);
+  }
  }
  return parent.fetch(input,{...options,headers});
 };</script>`;
