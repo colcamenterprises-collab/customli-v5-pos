@@ -59,3 +59,25 @@ export function beginPartnerScan(db,qrToken,sessionSecret){
  const v=venue(db,s,q.venue_id);if(!v.active)fail(404,'Partner link unavailable');
  return save(db,()=>{const secret=hash(sessionSecret),prior=db.prepare('SELECT * FROM partner_scan_sessions WHERE session_hash=?').get(secret);const t=now();if(prior){if(prior.tenant_id!==s.tenant||prior.location_id!==s.location||prior.qr_id!==q.id||prior.expires_at<=t)fail(409,'Partner session expired or changed');return {venueName:v.name,address:v.address,deliveryFeeMinor:v.delivery_fee_minor,expiresAt:prior.expires_at}}const expiry=new Date(Date.now()+12*3600000).toISOString();db.prepare('INSERT INTO partner_scan_sessions VALUES(?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,v.id,q.id,secret,t,expiry);return {venueName:v.name,address:v.address,deliveryFeeMinor:v.delivery_fee_minor,expiresAt:expiry}})
 }
+
+export function resolvePartnerContext(db,sessionSecret){
+ const s=scope();ensure(db,s);
+ if(typeof sessionSecret!=='string'||sessionSecret.length<32||sessionSecret.length>128)fail(404,'Partner session unavailable');
+ const scan=db.prepare('SELECT * FROM partner_scan_sessions WHERE tenant_id=? AND location_id=? AND session_hash=? AND expires_at>?').get(s.tenant,s.location,hash(sessionSecret),now());
+ if(!scan)fail(404,'Partner session unavailable');
+ const q=qr(db,s,scan.qr_id),v=venue(db,s,scan.venue_id);
+ if(!q.active||!v.active||q.venue_id!==v.id)fail(409,'Partner is inactive');
+ return Object.freeze({tenantId:s.tenant,locationId:s.location,scanId:scan.id,venueId:v.id,qrId:q.id,name:v.name,code:v.code,address:v.address,deliveryFeeMinor:v.delivery_fee_minor,expiresAt:scan.expires_at});
+}
+// Call only inside the future authenticated ordering adapter's sale transaction,
+// after re-resolving the context and enforcing its address and fee in pricing.
+// Does not create an order, alter payment, or trust client monetary fields.
+export function snapshotPartnerAttribution(db,sessionSecret,orderId){
+ if(!db.isTransaction)fail(409,'Partner attribution requires an order transaction');
+ const ctx=resolvePartnerContext(db,sessionSecret),s=scope();
+ const order=db.prepare('SELECT * FROM orders WHERE id=?').get(orderId);
+ if(!order||order.tenant_id!==s.tenant||order.status!=='paid'||!Number.isSafeInteger(order.total)||order.total<0||typeof order.created_at!=='string'||Date.parse(order.created_at)>Date.now()+1000||Date.parse(order.created_at)<Date.now()-60000)fail(409,'Trusted newly recorded partner order required');
+ const scan=db.prepare('SELECT created_at FROM partner_scan_sessions WHERE id=?').get(ctx.scanId);
+ if(order.created_at<scan.created_at)fail(409,'Order predates partner scan');
+ db.prepare('INSERT INTO partner_order_attribution VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(order.id,s.tenant,s.location,ctx.venueId,ctx.qrId,ctx.scanId,ctx.name,ctx.code,ctx.address,ctx.deliveryFeeMinor,order.total,order.created_at);
+}
