@@ -6,10 +6,11 @@ const iconList=new Set(['','🍔','🍟','🥤','🍕','🍣','🍱','🍤','�
 const imageOk=s=>!s||/^\/(?:v5|v5-test)\/api\/images\/[a-f0-9-]{36}\.(?:jpg|png|webp)$/.test(s);
 const text=(v,max)=>String(v??'').trim().slice(0,max);
 export function migrateMenuAdmin(db){
- for(const [table,column,ddl] of [['categories','image',"TEXT NOT NULL DEFAULT ''"],['categories','icon',"TEXT NOT NULL DEFAULT ''"],['products','description',"TEXT NOT NULL DEFAULT ''"],['products','available','INTEGER NOT NULL DEFAULT 1']]){
+ for(const [table,column,ddl] of [['categories','image',"TEXT NOT NULL DEFAULT ''"],['categories','icon',"TEXT NOT NULL DEFAULT ''"],['products','description',"TEXT NOT NULL DEFAULT ''"],['products','available','INTEGER NOT NULL DEFAULT 1'],['products','sort_order','INTEGER NOT NULL DEFAULT 0']]){
   const cols=db.prepare('PRAGMA table_info('+table+')').all().map(x=>x.name);
   if(!cols.includes(column))db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' '+ddl);
  }
+ db.exec("CREATE TABLE IF NOT EXISTS menu_reversible_inactive(product_id TEXT PRIMARY KEY REFERENCES products(id),tenant_id TEXT NOT NULL,actor_id TEXT NOT NULL,created_at TEXT NOT NULL)");
  db.exec("CREATE TABLE IF NOT EXISTS menu_archive_audit(id TEXT PRIMARY KEY,actor_id TEXT NOT NULL,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,action TEXT NOT NULL,created_at TEXT NOT NULL)");
 }
 export function migrateProductPriceOptions(db){db.exec('CREATE TABLE IF NOT EXISTS product_price_option_groups(product_id TEXT PRIMARY KEY REFERENCES products(id),group_id TEXT UNIQUE NOT NULL REFERENCES modifier_groups(id))')}
@@ -80,7 +81,50 @@ export function handleProductConfiguration({db,p,method,b,user,res}){
   out(res,200,{ok:true,id});return true;
  }catch(e){out(res,e.status||500,{message:e.status?e.message:'Could not save this menu item. No changes were applied.'});return true}
 }
+
+function activationScope(user){
+ const tenant=process.env.PLATFORM_TENANT_ID,location=process.env.PLATFORM_LOCATION_ID;
+ if(user.role!=='Owner'||!tenant||!location||user.tenantId!==tenant)fail(403,'Owner menu access is required.');
+ return {tenant,location};
+}
+function handleProductActivation({db,p,method,b,user,res}){
+ const manage=p==='/products/manage'&&method==='GET',match=p.match(/^\/products\/([0-9a-f-]{36})\/activation$/i);
+ if(!manage&&!match)return false;
+ try{
+  const {tenant}=activationScope(user);
+  if(manage){
+   const rows=db.prepare(`SELECT p.*, CASE WHEN m.product_id IS NULL THEN 0 ELSE 1 END AS reversible_inactive
+    FROM products p LEFT JOIN menu_reversible_inactive m ON m.product_id=p.id AND m.tenant_id=?
+    WHERE (p.tenant_id=? OR p.tenant_id IS NULL) AND (p.active=1 OR (p.active=0 AND m.product_id IS NOT NULL))
+    ORDER BY p.sort_order,p.name`).all(tenant,tenant);
+   out(res,200,rows);return true;
+  }
+  if(method!=='PATCH')fail(405,'Method not allowed.');
+  if(typeof b?.active!=='boolean')fail(400,'Active must be true or false.');
+  const id=match[1],next=b.active?1:0;
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   const item=db.prepare('SELECT * FROM products WHERE id=? AND (tenant_id=? OR tenant_id IS NULL)').get(id,tenant);
+   const marker=db.prepare('SELECT * FROM menu_reversible_inactive WHERE product_id=?').get(id);
+   if(!item||(marker&&marker.tenant_id!==tenant)||(!item.active&&!marker))fail(404,'Menu item not found or retired.');
+   if(Boolean(item.active)===Boolean(marker))fail(409,'Menu activation records are inconsistent; refresh and review.');
+   if(Number(item.active)===next){db.exec('COMMIT');out(res,200,{id,active:next,changed:false});return true;}
+   if(next){
+    const cats=db.prepare('SELECT id FROM categories WHERE name=? AND active=1 AND (tenant_id=? OR tenant_id IS NULL)').all(item.category,tenant);
+    if(cats.length!==1)fail(409,'Restore the active category first.');
+   }
+   const now=new Date().toISOString();
+   if(next)db.prepare('DELETE FROM menu_reversible_inactive WHERE product_id=? AND tenant_id=?').run(id,tenant);
+   else db.prepare('INSERT INTO menu_reversible_inactive(product_id,tenant_id,actor_id,created_at) VALUES(?,?,?,?)').run(id,tenant,user.id,now);
+   db.prepare('UPDATE products SET active=? WHERE id=? AND (tenant_id=? OR tenant_id IS NULL)').run(next,id,tenant);
+   db.prepare('INSERT INTO menu_archive_audit(id,actor_id,entity_type,entity_id,action,created_at,tenant_id) VALUES(?,?,?,?,?,?,?)').run(randomUUID(),user.id,'product',id,next?'reactivated':'deactivated',now,tenant);
+   db.exec('COMMIT');
+   out(res,200,{id,active:next,changed:true});return true;
+  }catch(e){db.exec('ROLLBACK');throw e;}
+ }catch(e){out(res,e.status||500,{message:e.status?e.message:'Menu activation failed.'});return true;}
+}
 export function handleMenuAdmin({db,p,method,b,user,res,seedProductPrices}){
+ if(handleProductActivation({db,p,method,b,user,res}))return true;
  if(!/^(\/products|\/categories)(\/|$)/.test(p))return false;
  if(p.split('/').filter(Boolean).length>2)return false; // Preserve nested routes such as /products/:id/modifier-groups.
  if(method==='GET')return false;
@@ -95,7 +139,7 @@ export function handleMenuAdmin({db,p,method,b,user,res,seedProductPrices}){
   if(method!=='POST'&&!old)fail(404,'Record not found or already retired.');
   if(category){
    if(method==='DELETE'||(method==='PATCH'&&b?.active===false)){
-    if(db.prepare('SELECT COUNT(*) n FROM products WHERE category=? AND active=1').get(old.name).n)fail(409,'Move or retire all menu items in this category first.');
+    if(db.prepare('SELECT COUNT(*) n FROM products WHERE category=? AND (active=1 OR id IN (SELECT product_id FROM menu_reversible_inactive))').get(old.name).n)fail(409,'Move or retire all menu items in this category first, including inactive items.');
     db.exec('BEGIN IMMEDIATE');
     try{
      db.prepare('UPDATE categories SET active=0 WHERE id=?').run(id);
