@@ -1826,7 +1826,21 @@ export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
   "Select your printer first.": "เลือกเครื่องพิมพ์ก่อน",
   "Confirm the Android Bluetooth pairing request on your tablet.": "ยืนยันคำขอจับคู่บลูทูธ Android บนแท็บเล็ต",
   "Android pairing was not completed. Confirm the pairing prompt and try again.": "การจับคู่ Android ยังไม่เสร็จ ยืนยันคำขอจับคู่แล้วลองใหม่",
-  "The new passwords do not match.": "รหัสผ่านใหม่ไม่ตรงกัน"
+  "The new passwords do not match.": "รหัสผ่านใหม่ไม่ตรงกัน",
+  "Membership": "สมาชิก",
+  "Member": "สมาชิก",
+  "Member offer": "ข้อเสนอสำหรับสมาชิก",
+  "No member offer": "ไม่ใช้ข้อเสนอสำหรับสมาชิก",
+  "Remove member": "นำสมาชิกออก",
+  "Add member": "เพิ่มสมาชิก",
+  "Find member": "ค้นหาสมาชิก",
+  "Scan card or enter mobile, email or member code": "สแกนบัตร หรือกรอกเบอร์มือถือ อีเมล หรือรหัสสมาชิก",
+  "Member code, mobile or email": "รหัสสมาชิก เบอร์มือถือ หรืออีเมล",
+  "Member not found or inactive.": "ไม่พบสมาชิกหรือสมาชิกไม่สามารถใช้งานได้",
+  "Member lookup unavailable. Try again.": "ค้นหาสมาชิกไม่ได้ โปรดลองอีกครั้ง",
+  "Remove the other discount before selecting a member offer.": "นำส่วนลดอื่นออกก่อนเลือกข้อเสนอสมาชิก",
+  "Searching…": "กำลังค้นหา…",
+  "Reconnect before completing a member sale.": "เชื่อมต่ออินเทอร์เน็ตก่อนทำรายการขายสำหรับสมาชิก"
 })});
 export const languageOptions=Object.freeze([{code:'en',label:'English',dir:'ltr'},{code:'th',label:'ไทย',dir:'ltr'}]);
 export function allowedLanguages(list){

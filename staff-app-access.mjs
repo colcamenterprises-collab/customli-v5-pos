@@ -23,16 +23,17 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (read && path.startsWith('/stock-control/shift/') && has('operations.closing.checklist')) return true;
   if (!pos && !dashboard) return false;
   if (path === '/me' || path === '/logout') return true;
+  if (path === '/membership/availability' || path === '/membership/lookup') return pos && has('pos.order.create') && mode==='POS' && (path.endsWith('/availability') ? read : method==='POST');
   if (path === '/menu-translations') return read && pos;
   if (path === '/menu-translations/editor') return false;
 
   if (path === '/display' || path === '/display/revision') {
     return pos && (read || method === 'POST') &&
-      (!(body?.discountId || body?.partnerDiscountMinor) || has('pos.discount.apply'));
+      (!(body?.discountId || body?.membership?.offerId || body?.partnerDiscountMinor) || has('pos.discount.apply'));
   }
   if (path === '/orders' && method === 'POST') {
     if (!pos || !salePermissions.every(has)) return false;
-    const discounted = body?.discountId || body?.partnerOrderDiscountMinor ||
+    const discounted = body?.discountId || body?.membership?.offerId || body?.partnerOrderDiscountMinor ||
       (Array.isArray(body?.items) && body.items.some(line => line?.itemDiscountMinor));
     return !discounted || has('pos.discount.apply');
   }
