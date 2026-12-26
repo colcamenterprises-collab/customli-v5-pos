@@ -69,7 +69,9 @@ export function snapshotSaleCost(db,lineId,productId,qty){
    const value=Number.isFinite(c.cost_minor)?c.cost_minor:NaN;
    baseValue.set(key,(baseValue.get(key)??0)+value);
  }
- const completeParentIngredients=!!recipe&&components.length>0&&components.filter(c=>c.line_type==='ingredient').every(c=>c.ingredient_id&&Number.isFinite(c.stock_base_per_item));
+ const parentIngredients=components.filter(c=>c.line_type==='ingredient');
+ const completeParentIngredients=!!recipe&&parentIngredients.length>0&&parentIngredients.every(c=>c.ingredient_id&&['g','ml','each'].includes(c.stock_unit)&&Number.isFinite(c.stock_base_per_item)&&c.stock_base_per_item>=0);
+ const normalizedName=name=>String(name||'').trim().normalize('NFKC').toLocaleLowerCase('en');
  const parentAvailable=new Map(baseAvailable);
  let roundedParentCost=unitCost;
  const roundParent=batch=>Math.round(Math.round(batch*(1+recipe.waste_percent/100))/recipe.yield_quantity);
@@ -88,6 +90,18 @@ export function snapshotSaleCost(db,lineId,productId,qty){
      const key=ingredientKey(ing.id,ing.base_unit),component={...option,ingredient_id:ing.id,name:ing.name,unit:ing.base_unit,stock_unit:ing.base_unit,line_type:'modifier',component_source:'remove_parent'};
      if(removalsSeen.has(key)){components.push({...component,quantity:0,stock_base_per_item:0,cost_minor:0});continue;}
      if(!parentAvailable.has(key)){
+       // A shared removal option may be offered on a product that has no such
+       // ingredient. With a fully identified parent, a genuinely absent target
+       // is a no-op, not missing COGS or negative stock. Never infer equivalence
+       // from a label: a matching/ambiguous label or mismatched dimension holds
+       // the result incomplete until the physical identity is explicitly linked.
+       const targetName=normalizedName(ing.name);
+       const ambiguous=parentIngredients.some(c=>c.ingredient_id===ing.id||targetName&&(normalizedName(c.name)===targetName||normalizedName(c.source_name)===targetName));
+       if(completeParentIngredients&&!ambiguous){
+         removalsSeen.add(key);
+         components.push({...component,quantity:0,stock_base_per_item:0,cost_minor:0,removal_outcome:'not_present_in_complete_parent'});
+         continue;
+       }
        const issue='Cannot verify full parent ingredient quantity: '+ing.name;flag(issue);components.push({...component,stock_base_per_item:null,issue});continue;
      }
      removalsSeen.add(key);

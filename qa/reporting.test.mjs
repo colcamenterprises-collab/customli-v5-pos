@@ -1,3 +1,4 @@
+import {writeFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { handleReporting, migrateReporting } from '../reporting.mjs';
@@ -129,11 +130,43 @@ const part=(ingredient_id,name,quantity,line_type='ingredient',stock_unit='each'
 snap.run(i1,1500,1,JSON.stringify([part('bun','Rolls',1),part('cheese','Cheese',1),part('cheese','Cheese',-1,'modifier'),part('bacon','Bacon',10,'modifier','g')]));
 snap.run(i2,700,1,JSON.stringify([part(null,'Unlinked lettuce',20,'ingredient','g')]));
 const usage=JSON.parse(call('Owner','ingredients','','shiftId='+shift).body);
-assert.deepEqual(usage.usage_coverage,{sale_lines:2,incomplete_lines:1,refunded_units_included:1,basis:'sale_time_recipe_estimate'});
+assert.deepEqual(usage.usage_coverage,{sale_lines:2,incomplete_lines:1,unlinked_lines:1,quantity_incomplete_lines:0,snapshot_incomplete_lines:0,refunded_units_included:1,basis:'sale_time_recipe_estimate'});
 assert.deepEqual(usage.data.map(x=>[x.name,x.quantity_used,x.items_count]),[['Bacon',20,2],['Cheese',0,2],['Rolls',2,2],['Unlinked lettuce',20,1]]);
 const finance=JSON.parse(call('Owner','items','','shiftId='+shift).body).data.find(x=>x.product_id==='p1');
 assert.deepEqual([finance.net_quantity,finance.known_cogs_minor],[1,1500],'financial refunds retain original reporting behaviour');
 assert.match(call('Owner','ingredients','/export','shiftId='+shift).body,/"Rolls","2","each","2"/);
 assert.equal(JSON.parse(call('Owner','ingredients','','shiftId='+overnight).body).usage_coverage.incomplete_lines,1,'separate shift cost coverage');
 console.log('PASS sold recipe usage retains refunded units, applies modifiers and reports stock-link coverage separately');
+
+const usageShift='usage-shift';
+db.prepare('INSERT INTO shifts(id,opened_at,closed_at,opening_cash,closing_cash) VALUES(?,?,?,?,?)').run(usageShift,'2026-11-05T10:00:00.000Z','2026-11-06T03:00:00.000Z',0,0);
+let seq=1000;
+function usageSale(id,qty,components,complete=1){
+ const order='usage-'+id;db.prepare('INSERT INTO orders(id,receipt_number,shift_id,created_at,mode,subtotal,total,discount_total,payment_method,status,channel_id,refund_total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(order,seq++,usageShift,'2026-11-05T20:00:00.000Z','Takeaway',qty*100,qty*100,0,'Cash','paid','in-store',0);
+ db.prepare('INSERT INTO order_items(id,order_id,product_id,name,price,quantity,category,discount_amount) VALUES(?,?,?,?,?,?,?,?)').run(id,order,'p-'+id,id,100,qty,'Meal',0);
+ snap.run(id,10,complete,JSON.stringify(components));
+}
+usageSale('linked-fries',5,[part('canonical-fries','Test Fries 8mm',120,'ingredient','g')]);
+usageSale('manual-fries',2,[part(null,'Test Fries 8mm',120,'ingredient','g')]);
+usageSale('loaded-fries',3,[part(null,'Test Fries',80,'ingredient','g')]);
+usageSale('sweet-fries',3,[part(null,'Test Wedges',70,'ingredient','g')]);
+usageSale('ambiguous-linked',2,[part('one','Ambiguous',10,'ingredient','g'),part('two','Ambiguous',20,'ingredient','g'),part(null,'Ambiguous',30,'ingredient','g')]);
+usageSale('same-line',3,[part('single-id','Same line',15,'ingredient','g'),part(null,'Same line',5,'modifier','g')]);
+usageSale('unknown',1,[part(null,'Bad unit',240,'ingredient','kg'),part(null,'Unknown amount',null,'ingredient','g')],0);
+usageSale('cannot-cross-cancel',1,[part('keep-this','Separate subtraction',100,'ingredient','g'),part(null,'Separate subtraction',-20,'modifier','g')]);
+const beforeSnapshots=db.prepare('SELECT * FROM order_item_cost_snapshots ORDER BY order_item_id').all();
+const result=JSON.parse(call('Owner','ingredients','','shiftId='+usageShift).body), friesExact=result.data.find(x=>x.name==='Test Fries 8mm');
+assert.equal(friesExact.quantity_used,840);assert.equal(friesExact.linked_quantity_used,600);assert.equal(friesExact.unlinked_quantity_used,240);assert.equal(friesExact.ingredient_id,null);assert.equal(friesExact.identity_status,'mixed');assert.equal(friesExact.items_count,7);
+assert.deepEqual(friesExact.source_rows.map(x=>[x.ingredient_id,x.quantity_used]).sort(),[['canonical-fries',600],[null,240]].sort());
+assert.equal(result.data.find(x=>x.name==='Test Fries').quantity_used,240);assert.equal(result.data.find(x=>x.name==='Test Wedges').quantity_used,210);
+const ambiguous=result.data.filter(x=>x.name==='Ambiguous');assert.equal(ambiguous.length,3);assert.deepEqual(new Set(ambiguous.map(x=>x.ingredient_id)),new Set(['one','two',null]));assert.equal(ambiguous.filter(x=>x.identity_status==='linked_distinct').length,2);
+const same=result.data.find(x=>x.name==='Same line');assert.equal(same.items_count,3);assert.equal(same.quantity_used,60);
+assert.equal(result.data.find(x=>x.name==='Separate subtraction').quantity_used,100);assert(!result.data.some(x=>['Bad unit','Unknown amount'].includes(x.name)));
+assert.deepEqual(result.usage_coverage,{sale_lines:8,incomplete_lines:7,unlinked_lines:6,quantity_incomplete_lines:2,snapshot_incomplete_lines:1,refunded_units_included:0,basis:'sale_time_recipe_estimate'});
+const exported=call('Owner','ingredients','/export','shiftId='+usageShift);assert.equal(exported.status,200);assert.match(exported.body,/source_rows_json/);assert.match(exported.body,/canonical-fries/);assert.match(exported.body,/"Test Fries 8mm","840","g","7","mixed","600","240"/);
+assert.deepEqual(db.prepare('SELECT * FROM order_item_cost_snapshots ORDER BY order_item_id').all(),beforeSnapshots);
+assert.equal(call('Cashier','ingredients','','shiftId='+usageShift).status,403);
+if(process.env.V5_INGREDIENT_REPORT_FIXTURE_OUT)writeFileSync(process.env.V5_INGREDIENT_REPORT_FIXTURE_OUT,JSON.stringify(result));
+console.log('PASS synthetic ingredient estimates; linked/unlinked source preservation, ambiguous IDs separate, same-line items deduplicated, invalid amounts and cross-ID deductions not fabricated, CSV and immutable snapshots');
+
 db.close();
