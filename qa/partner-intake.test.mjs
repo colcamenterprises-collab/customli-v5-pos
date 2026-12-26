@@ -27,6 +27,9 @@ assert.throws(()=>invoke('/partner-intake/session','POST',{token}),e=>e.status==
 process.env.V5_PARTNER_INTAKE_SCOPE=process.env.V5_PARTNERS_ACTIVATION_SCOPE;
 assert.throws(()=>invoke('/partner-intake/session','POST',{token:'B'.repeat(32)}),e=>e.status===404);
 const session=invoke('/partner-intake/session','POST',{token}).body.session;
+assert.throws(()=>invoke('/partner-intake/session','POST',{token},'C'.repeat(43)),e=>e.status===404);
+assert.equal(invoke('/partner-intake/session','POST',{token},session).body.session,session);
+assert.equal(db.prepare('SELECT count(*) n FROM partner_scan_sessions').get().n,1);
 const menu=invoke('/partner-intake/menu','GET',{},session).body;
 assert.deepEqual(menu.menu.map(x=>x.id),['p1']);assert.equal(menu.deliveryFeeMinor,500);
 assert.ok(!JSON.stringify(menu).includes('private'));
