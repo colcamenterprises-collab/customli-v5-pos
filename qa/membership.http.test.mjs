@@ -10,7 +10,11 @@ import {startPlatformAuthFixture} from './platform-auth-fixture.mjs';
 const dir=mkdtempSync(path.join(tmpdir(),'customli-membership-http-'));
 const probe=net.createServer();await new Promise(ok=>probe.listen(0,'127.0.0.1',ok));const port=probe.address().port;await new Promise(ok=>probe.close(ok));
 const locationId=randomUUID(),identity=await startPlatformAuthFixture({locationId}),api='http://127.0.0.1:'+port+'/v5-test/api';
-const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url).pathname,env:{...process.env,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:identity.tenantId,PLATFORM_LOCATION_ID:locationId,V5_MEMBERSHIP_ACTIVATION_SCOPE:JSON.stringify([{tenantId:identity.tenantId,locationId}]),V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:''},stdio:['ignore','pipe','pipe']});
+const strict=process.env.MEMBER_QA_STRICT==='true';
+const grant=(permissions,locations=[locationId])=>[{tenantId:identity.tenantId,locations,permissions}];
+const restoreOwner=()=>{identity.setRole('Owner');identity.setStaffAccess(strict?grant(['applications.pos','applications.dashboard','pos.order.create','pos.payment.process','pos.discount.apply']):null)};
+restoreOwner();
+const child=spawn(process.execPath,['server.mjs'],{cwd:new URL('..',import.meta.url).pathname,env:{...process.env,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',V5_REQUIRE_STAFF_ACCESS:String(strict),PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:identity.tenantId,PLATFORM_LOCATION_ID:locationId,V5_MEMBERSHIP_ACTIVATION_SCOPE:JSON.stringify([{tenantId:identity.tenantId,locationId}]),V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:''},stdio:['ignore','pipe','pipe']});
 let log='';child.stderr.on('data',x=>log+=x);
 let auth=identity.token,device={};
 async function req(p,method='GET',body){const r=await fetch(api+p,{method,headers:{...(auth?{Authorization:'Bearer '+auth}:{}),...device,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});return {status:r.status,data:await r.json()}}
@@ -36,6 +40,23 @@ try{
  const db=new DatabaseSync(path.join(dir,'pos.sqlite'));const foreignId=randomUUID();db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,registered_at) VALUES(?,?,?,?,?,?)').run(foreignId,'foreign-tenant','foreign-card','Other tenant','0123456789',new Date().toISOString());const product=db.prepare('SELECT * FROM products LIMIT 1').get();db.close();
  device={'X-Customli-Location':locationId,'X-Customli-Installation':randomUUID(),'X-Customli-Mode':'POS'};
  assert.equal((await req('/membership/members')).status,403);assert.equal((await req('/membership/lookup','POST',{query:'foreign-card'})).status,404);
+ // New feature is fail-closed even if legacy role fallback is still enabled on this service.
+ identity.setRole('Manager');identity.setStaffAccess(null);
+ assert.equal((await req('/membership/availability')).status,403);
+ assert.equal((await req('/membership/lookup','POST',{query:member.cardCode})).status,403);
+ identity.setRole('Staff');identity.setStaffAccess(grant(['applications.pos','pos.order.create'],[randomUUID()]));
+ assert.equal((await req('/membership/lookup','POST',{query:member.cardCode})).status,403);
+ identity.setStaffAccess(grant(['applications.pos']));
+ assert.equal((await req('/membership/lookup','POST',{query:member.cardCode})).status,403);
+ identity.setStaffAccess(grant(['applications.pos','pos.order.create']));
+ const limitedStaff=await req('/membership/lookup','POST',{query:member.cardCode});
+ assert.equal(limitedStaff.status,200);assert.deepEqual(limitedStaff.data.offers,[]);assert.equal(limitedStaff.data.member.mobile,undefined);
+ assert.equal((await req('/membership/members')).status,403);
+ identity.setStaffAccess(grant(['applications.pos','pos.order.create','pos.discount.apply']));
+ assert.equal((await req('/membership/lookup','POST',{query:member.cardCode})).data.offers[0].id,offer.id);
+ identity.setStaffAccess([]);
+ assert.equal((await req('/membership/lookup','POST',{query:member.cardCode})).status,403);
+ restoreOwner();
  const lookup=await req('/membership/lookup','POST',{query:member.cardCode});assert.equal(lookup.status,200);assert.equal(lookup.data.member.mobile,undefined);assert.equal(lookup.data.offers[0].id,offer.id);
  const shift=await req('/shift/open','POST',{openingCash:0});assert.equal(shift.status,201);
  const payload={idempotencyKey:randomUUID(),expectedShiftId:shift.data.shift.id,expectedTotalMinor:product.price-Math.round(product.price/10),items:[{productId:product.id,quantity:1}],mode:'Takeaway',channelId:'in-store',paymentMethod:'Cash',received:100,membership:{memberId:member.id,offerId:offer.id}};
