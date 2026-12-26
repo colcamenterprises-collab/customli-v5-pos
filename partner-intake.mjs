@@ -25,7 +25,7 @@ function context(db,req){const secret=req.headers['x-partner-session'];return re
 function active(db,s){
  const c=channelFor(db,s.channelId);
  if(!c||c.kind!=='direct'||(s.channelId!==baseChannel&&c.tenant_id!==s.tenant))fail(409,'Direct ordering is unavailable');
- const rows=db.prepare('SELECT id,name,category,price FROM products WHERE tenant_id=? AND active=1 AND available=1 ORDER BY sort_order,name LIMIT 1000').all(s.tenant);
+ const rows=db.prepare('SELECT id,name,category,price FROM products WHERE tenant_id=? AND active=1 AND available=1 ORDER BY name,id LIMIT 1000').all(s.tenant);
  const groups= id=>db.prepare('SELECT g.* FROM modifier_groups g JOIN product_modifier_groups pg ON pg.group_id=g.id WHERE pg.product_id=? AND g.active=1 ORDER BY g.sort_order,g.id').all(id);
  return rows.flatMap(p=>{
   const g=groups(p.id),base=priceFor(db,p.id,s.channelId);
