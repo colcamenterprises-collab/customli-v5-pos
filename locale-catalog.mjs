@@ -1,5 +1,12 @@
 // Presentation-only language catalog. Original system values remain unchanged.
 export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
+  "Record cash movement": "บันทึกเงินเข้าออก",
+  "Cash movement controls": "การควบคุมเงินเข้าออก",
+  "Ticket saved locally; audit synchronization pending.": "บันทึกรายการในอุปกรณ์แล้ว รอซิงค์ข้อมูลตรวจสอบ",
+  "Previous ticket change is awaiting confirmation. Retry it first.": "กำลังรอการยืนยันการเปลี่ยนแปลงรายการก่อนหน้า กรุณาลองอีกครั้ง",
+  "Unpaid ticket recovered. Review before recording payment.": "กู้คืนรายการค้างชำระแล้ว กรุณาตรวจสอบก่อนบันทึกการชำระเงิน",
+  "An unpaid ticket from an earlier shift needs owner review.": "รายการค้างชำระจากกะก่อนต้องให้เจ้าของตรวจสอบ",
+  "Ticket audit is not ready. Reload before entering orders.": "ระบบบันทึกรายการยังไม่พร้อม กรุณาโหลดใหม่ก่อนรับออเดอร์",
   "Cleared unpaid tickets": "รายการที่ล้างโดยยังไม่ชำระเงิน",
   "Ticket kept — audit capture failed. Retry Clear All.": "เก็บรายการไว้แล้ว — บันทึกการตรวจสอบไม่สำเร็จ กรุณาลองล้างทั้งหมดอีกครั้ง",
   "Audit shift": "กะที่ตรวจสอบ",
