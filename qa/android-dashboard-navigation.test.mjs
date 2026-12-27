@@ -21,3 +21,9 @@ test('approved icon is regenerated for every Android density with black backgrou
  assert.match(generator,/ic_launcher_round\.png/);
  assert.match(read('android-v5/app/src/main/res/values/ic_launcher_background.xml'),/#000000/);
 });
+
+test('POS browser Dashboard shortcut stays within the selected Test or production API environment',()=>{
+ const pos=read('src.jsx');
+ assert.ok(pos.includes("window.location.assign(API.includes('/v5-test/')?'/v5-dashboard-test/':'/v5-dashboard/')"));
+ assert.ok(!pos.includes("window.location.assign('/v5-dashboard/')"));
+});
