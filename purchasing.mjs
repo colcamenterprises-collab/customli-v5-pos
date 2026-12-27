@@ -1,5 +1,6 @@
 import {localizedStockItems} from './menu-translations.mjs';
 import {randomUUID} from 'node:crypto';
+import {procurementOfferOnlyIds} from './stock-procurement.mjs';
 
 const defaults=['Fresh Food','Frozen Food','Shelf Items','Beverages','Packaging','Admin','Cleaning'];
 const units={g:['g',1],kg:['g',1000],ml:['ml',1],L:['ml',1000],each:['each',1]};
@@ -113,7 +114,7 @@ export function handlePurchasing(url,method,res,db,user,body){
   if(user.permissions?!user.permissions.has('operations.purchasing'):user.role!=='Owner')error(403,'Purchasing access is required.');
   if(user.tenantId&&process.env.PLATFORM_TENANT_ID&&user.tenantId!==process.env.PLATFORM_TENANT_ID)error(403,'This restaurant is unavailable.');
   const p=path.slice('/purchasing'.length).split('/').filter(Boolean),b=body||{};
-  if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db),canManageCategories:user.role==='Owner'});return true}
+  if(p[0]==='config'&&method==='GET'){const owner=user.role==='Owner',canManageProcurement=owner&&(!user.permissions||user.permissions.has('operations.stock.configure')&&user.permissions.has('operations.purchasing'))&&!!process.env.PLATFORM_TENANT_ID&&!!process.env.PLATFORM_LOCATION_ID&&(!user.tenantId||user.tenantId===process.env.PLATFORM_TENANT_ID)&&(!user.device?.locationId||user.device.locationId===process.env.PLATFORM_LOCATION_ID);send(res,200,{currency:tenantCurrency(db),canManageCategories:owner,canManageProcurement});return true}
   if(p[0]==='categories'||p[0]==='suppliers'){
    const categories=p[0]==='categories',table=categories?'purchasing_categories':'purchasing_suppliers';
    if(method==='GET'){send(res,200,{[p[0]]:db.prepare(`SELECT * FROM ${table} ORDER BY name COLLATE NOCASE`).all()});return true}
@@ -200,7 +201,7 @@ export function handlePurchasing(url,method,res,db,user,body){
    send(res,200,{ok:true,created:proposals.filter(p=>p.action==='create').length,updated:proposals.filter(p=>p.action==='update').length,atomic:true});return true;
   }
   if(p[0]==='items'&&p.length===1&&method==='GET'){
-   const items=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all();send(res,200,{items:localizedStockItems(db,user,items)});return true;
+   const offerOnly=procurementOfferOnlyIds(db),items=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all().map(row=>offerOnly.has(row.id)?{...row,procurement_offer_only:true}:row);send(res,200,{items:localizedStockItems(db,user,items)});return true;
   }
   if(p[0]==='items'&&p[1]&&p[2]==='history'&&method==='GET'){
    if(!getItem(db,p[1]))error(404,'Item not found.');send(res,200,{history:db.prepare('SELECT * FROM purchasing_price_history WHERE item_id=? ORDER BY recorded_at DESC').all(p[1])});return true;
