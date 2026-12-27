@@ -8,6 +8,7 @@
     "build": "vite build --base=/v5/",
     "preview": "vite preview --host 0.0.0.0",
     "start": "node server.mjs",
+    "test:closing-waste": "node --test qa/closing-waste-client.test.mjs",
     "test:qa": "playwright test --config qa/playwright.config.mjs",
     "test:reporting": "node --test qa/reporting.test.mjs qa/profit-loss.test.mjs qa/profit-loss-overlap.test.mjs qa/grab-settlement.test.mjs qa/grab-settlement-source.test.mjs qa/reporting-performance.test.mjs",
     "test:ui": "node qa/ui-release.mjs",

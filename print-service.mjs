@@ -26,6 +26,22 @@ function verifiedReceiptScope(db,user,loc){
 function requireReceiptScope(db,user,loc){
  if(!verifiedReceiptScope(db,user,loc))fail(403,'Verified restaurant location required.');
 }
+// Read-only native automatic activity projection; never exposes job/order/installation IDs,
+// leases, snapshots or manual history. Unbound/ambiguous scope is explicitly unavailable.
+function nativePrintActivity(db,user,loc){
+ const tenantId=process.env.PLATFORM_TENANT_ID,platformLocation=process.env.PLATFORM_LOCATION_ID;
+ if(!tenantId||!platformLocation||user?.device||!verifiedReceiptScope(db,user,loc)||
+    !(user.role==='Owner'||user.role==='Manager'&&user.permissions?.has?.('administration.printers')))return {available:false,jobs:[]};
+ try{
+  const rows=db.prepare('SELECT id,purpose,status,created_at FROM native_auto_jobs WHERE location_id=? ORDER BY rowid DESC LIMIT 100').all(loc);
+  return {available:true,jobs:rows.map(r=>({
+    rowKey:hash(['native-print-activity/v1',tenantId,platformLocation,loc,r.id]),
+    purpose:['customer','kitchen','cashier'].includes(r.purpose)?r.purpose:'unknown',
+    status:['queued','printing','sent','uncertain','skipped'].includes(r.status)?r.status:'unknown',
+    createdAt:typeof r.created_at==='string'&&Number.isFinite(Date.parse(r.created_at))?new Date(r.created_at).toISOString():null
+  }))};
+ }catch{return {available:false,jobs:[]};}
+}
 // Preserve legacy printer read/normal print routes when an older deployment has
 // not configured a platform location; all new variant operations still fail closed.
 function requireConfiguredReceiptScope(db,user,loc){if(process.env.PLATFORM_LOCATION_ID)requireReceiptScope(db,user,loc);}
@@ -222,7 +238,7 @@ export async function printRoute({db,p,method,b,user,res,send,getOrder}){
  if(p==='/print/policy'&&post){owner(user);const config=validatePrintPolicy(b,db,loc);db.prepare('INSERT INTO print_policies(location_id,config,updated_at,actor_id) VALUES(?,?,?,?) ON CONFLICT(location_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at,actor_id=excluded.actor_id').run(loc,JSON.stringify(config),now(),user.id);audit(db,loc,user.id,'policy.updated',config);return send(res,200,config);}
  if(p==='/print/payment-request'&&post)return paymentRequest({db,b,user,res,send});
  if(p==='/print/available-printers'&&method==='GET')return send(res,200,db.prepare("SELECT id,name FROM printer_devices WHERE location_id=? AND revoked=0 AND json_extract(profile,'$.language')='escpos'").all(loc));
- if(p==='/print/state'&&method==='GET'){operator(user);requireConfiguredReceiptScope(db,user,loc);return send(res,200,{locationId:loc,policy:readPrintPolicy(db,loc),nativePrinters:db.prepare('SELECT installation_id AS installationId,name,width,updated_at AS updatedAt FROM native_printers WHERE location_id=? ORDER BY updated_at DESC').all(loc),scope:'This deployment serves one location. Separate databases are required for separate locations.',canManageTemplates:canManageCustomerTemplates(db,user,loc),activeReceipt:publicCustomerReceipt(activeCustomerReceipt(db,loc)),defaults:purposes.map(defaults),templates:templates(db,loc),devices:db.prepare('SELECT * FROM printer_devices WHERE location_id=? ORDER BY rowid').all(loc).map(safeDevice),routes:db.prepare('SELECT * FROM printer_routes WHERE location_id=?').all(loc).map(r=>({...r,filters:JSON.parse(r.filters)})),jobs:db.prepare('SELECT id,batch_id,order_id,printer_id,purpose,status,attempts,last_error,parent_id,created_at,completed_at FROM print_jobs WHERE location_id=? ORDER BY rowid DESC LIMIT 100').all(loc),events:db.prepare('SELECT * FROM print_events WHERE location_id=? ORDER BY id DESC LIMIT 50').all(loc),packingRules:db.prepare('SELECT * FROM packing_rules WHERE location_id=?').all(loc).map(r=>({...r,config:JSON.parse(r.config)})),hardwareCertified:false});}
+ if(p==='/print/state'&&method==='GET'){operator(user);requireConfiguredReceiptScope(db,user,loc);return send(res,200,{locationId:loc,policy:readPrintPolicy(db,loc),nativePrinters:db.prepare('SELECT installation_id AS installationId,name,width,updated_at AS updatedAt FROM native_printers WHERE location_id=? ORDER BY updated_at DESC').all(loc),scope:'This deployment serves one location. Separate databases are required for separate locations.',canManageTemplates:canManageCustomerTemplates(db,user,loc),activeReceipt:publicCustomerReceipt(activeCustomerReceipt(db,loc)),defaults:purposes.map(defaults),templates:templates(db,loc),devices:db.prepare('SELECT * FROM printer_devices WHERE location_id=? ORDER BY rowid').all(loc).map(safeDevice),routes:db.prepare('SELECT * FROM printer_routes WHERE location_id=?').all(loc).map(r=>({...r,filters:JSON.parse(r.filters)})),jobs:db.prepare('SELECT id,batch_id,order_id,printer_id,purpose,status,attempts,last_error,parent_id,created_at,completed_at FROM print_jobs WHERE location_id=? ORDER BY rowid DESC LIMIT 100').all(loc),events:db.prepare('SELECT * FROM print_events WHERE location_id=? ORDER BY id DESC LIMIT 50').all(loc),packingRules:db.prepare('SELECT * FROM packing_rules WHERE location_id=?').all(loc).map(r=>({...r,config:JSON.parse(r.config)})),nativeActivity:nativePrintActivity(db,user,loc),hardwareCertified:false});}
  if(p==='/print/receipt'&&post){
   // Compatibility with the old editor: only version its legacy customer
   // design. Never rewrite kitchen/cashier/delivery defaults or print policy.

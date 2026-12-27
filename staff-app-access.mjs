@@ -51,8 +51,9 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path.startsWith('/daily-close/shift/')) return read && dashboard && ['operations.closing.reconcile','operations.stock.count','operations.stock.requisition'].some(has);
   if (path === '/shift/open') return pos && has('pos.shift.open');
   if (path === '/shift/cash-movements') return pos && mode==='POS' && has('pos.cash.manage') && (read || method==='POST');
+  if (path === '/shift/closing-waste') return mode==='POS' && pos && has('pos.shift.close') && has('operations.stock.waste') && read;
   if (path === '/shift/close') {
-    return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage'));
+    return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage')) && (!Object.hasOwn(body||{},'closingWaste') || mode==='POS' && has('operations.stock.waste'));
   }
   if (path === '/refunds') return read ? dashboard && has('reporting.refunds') : pos && has('pos.refund.process');
   if (path === '/payment-corrections') return pos && has('pos.payment.change');
@@ -77,6 +78,12 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path.startsWith('/stock-control')) {
     const parts = path.slice('/stock-control/'.length).split('/');
     const resource = parts[0], action = parts[2];
+    if(resource==='closing-purchases'){
+      if(!dashboard||mode==='KDS')return false;
+      if(parts[1]==='settings'&&parts.length===2)return (method==='GET'||method==='PUT')&&has('operations.stock.configure');
+      if(parts[1]&&parts.length===3&&action==='history')return read&&(has('operations.stock.history')||has('operations.closing.financial'));
+      return !!parts[1]&&parts.length===2&&(method==='GET'||method==='PUT')&&has('operations.stock.count');
+    }
     if (resource === 'shift' && read) return (pos || dashboard) && has('operations.closing.checklist');
     if (resource === 'purchases' && read) return (pos || dashboard) &&
       (has('operations.stock.purchase') || has('operations.stock.receive'));
