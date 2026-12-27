@@ -26,10 +26,84 @@ const catalogueScope=(db,s,alias='')=>{
 };
 const item=(db,s,id)=>{const scope=catalogueScope(db,s),row=db.prepare('SELECT * FROM food_ingredients WHERE id=? AND active=1 AND '+scope.sql).get(id,...scope.args);if(!row)fail(404,'Purchasing item not found.');return row};
 const shift=(db,id)=>{const row=db.prepare('SELECT * FROM shifts WHERE id=?').get(id);if(!row)fail(404,'Shift not found.');return row};
+// Older shifts may be unattributed only on a dedicated exact process database.
+const closingShift=(db,s,id)=>{const row=shift(db,id);if(row.tenant_id!=null&&row.tenant_id!==s.tenant)fail(404,'Shift not found.');
+ if(Object.hasOwn(row,'tenant_id')&&row.tenant_id==null){if(process.env.PLATFORM_TENANT_ID!==s.tenant||process.env.PLATFORM_LOCATION_ID!==s.location)fail(404,'Shift not found.');
+  if(db.prepare('SELECT 1 FROM shifts WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(s.tenant)||db.prepare('SELECT 1 FROM stock_settings WHERE tenant_id<>? OR location_id<>? LIMIT 1').get(s.tenant,s.location))fail(404,'Shift not found.');}
+ return row};
+const atOrAfter=(value,boundary)=>typeof value==='string'&&typeof boundary==='string'&&Number.isFinite(Date.parse(value))&&Number.isFinite(Date.parse(boundary))&&Date.parse(value)>=Date.parse(boundary);
 const policy=(db,s,id)=>db.prepare('SELECT * FROM stock_item_policies WHERE tenant_id=? AND location_id=? AND item_id=?').get(s.tenant,s.location,id);
 const entriesForCount=(db,count)=>db.prepare('SELECT * FROM stock_count_entries WHERE count_id=? ORDER BY rowid').all(count.id);
 const requiredForCount=count=>count.nightly_snapshot_json===null||count.nightly_snapshot_json===undefined?null:JSON.parse(count.nightly_snapshot_json);
 const factorRound=n=>Math.round(n*1e6)/1e6;
+
+// Purchases This Shift declaration is independent of stock receiving. No new stock movement is generated.
+const exactClosingPurchaseScope=s=>{if(process.env.PLATFORM_TENANT_ID!==s.tenant||process.env.PLATFORM_LOCATION_ID!==s.location)fail(503,'Closing purchase scope is unavailable.')};
+const closingPurchaseAllowed=(user,permission)=>user.role==='Owner'?allowed(user,permission):user.permissions?.has(permission)===true;
+const requireClosingPurchasePermission=(user,permission)=>{if(!closingPurchaseAllowed(user,permission))fail(403,'This closing purchase action is not assigned to your account.')};
+const closingPurchasePolicy=(db,s)=>db.prepare('SELECT enabled,revision FROM stock_closing_purchase_policies WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)||{enabled:0,revision:0};
+const closingPurchaseRow=(db,s,shiftId)=>db.prepare('SELECT * FROM stock_closing_purchase_declarations WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId)||null;
+const closingArchived=(db,s,id)=>!!db.prepare('SELECT 1 FROM daily_close_archives WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,id);
+function closingPurchaseView(row){
+ if(!row)return null;
+ return {shiftId:row.shift_id,status:row.status,revision:row.revision,decision:row.decision,entries:JSON.parse(row.entries_json),receipts:JSON.parse(row.receipts_json),fingerprint:row.receipt_fingerprint,unassignedCount:row.unassigned_count,actorId:row.actor_id,confirmedAt:row.confirmed_at,finalizedAt:row.finalized_at,countId:row.count_id};
+}
+function closingReceiptProjection(db,s,record){
+ if(!atOrAfter(record.closed_at,record.opened_at))fail(409,'Close this shift before confirming purchases.');
+ const scope=catalogueScope(db,s,'i.');
+ const rows=db.prepare(`SELECT m.id movement_id,m.item_id,m.quantity_base,r.id receipt_id,r.line_id,r.usable_base,r.rejected_base,l.item_id linked_item_id,p.id purchase_id,i.name,i.base_unit,a.next_json receipt_proof_json
+  FROM stock_movements m
+  LEFT JOIN stock_receipts r ON m.source_ref='receipt:'||r.id AND r.tenant_id=m.tenant_id AND r.location_id=m.location_id
+  LEFT JOIN stock_purchase_lines l ON l.id=r.line_id AND l.purchase_id=r.purchase_id
+  LEFT JOIN stock_purchases p ON p.id=r.purchase_id AND p.tenant_id=m.tenant_id AND p.location_id=m.location_id
+  LEFT JOIN food_ingredients i ON i.id=m.item_id AND ${scope.sql}
+  LEFT JOIN stock_audit a ON a.tenant_id=m.tenant_id AND a.location_id=m.location_id AND a.entity='receipt' AND a.entity_id=r.id AND a.action='confirmed'
+  WHERE m.tenant_id=? AND m.location_id=? AND m.shift_id=? AND m.kind='receipt' ORDER BY r.id,m.id`).all(...scope.args,s.tenant,s.location,record.id);
+ const seen=new Set(),receipts=[],needsReview=[];
+ for(const r of rows){
+  if(!r.receipt_id||!r.purchase_id||r.item_id!==r.linked_item_id||typeof r.name!=='string'||!['each','g','ml'].includes(r.base_unit)||!Number.isFinite(r.quantity_base)||r.quantity_base<=0||r.quantity_base!==r.usable_base||seen.has(r.receipt_id))return {projectionStatus:'unavailable',receipts:[],fingerprint:null,unassignedCount:null,needsReview:[{reason:'receipt_link_unverified'}]};seen.add(r.receipt_id);
+  let proof=null;try{if(r.receipt_proof_json)proof=JSON.parse(r.receipt_proof_json)}catch{needsReview.push({receiptId:r.receipt_id,itemId:r.item_id,reason:'receipt_proof_invalid'});continue}
+  if(!proof||!['each','g','ml'].includes(proof.receiptBaseUnit)||typeof proof.receiptItemName!=='string'||!proof.receiptItemName.trim()){needsReview.push({receiptId:r.receipt_id,itemId:r.item_id,reason:'legacy_unit_unverified'});continue}
+  if(proof.lineId!==r.line_id||proof.usable!==r.usable_base||proof.rejected!==r.rejected_base||proof.shiftId!==record.id){needsReview.push({receiptId:r.receipt_id,itemId:r.item_id,reason:'receipt_proof_conflict'});continue}
+  if(proof.receiptBaseUnit!==r.base_unit){needsReview.push({receiptId:r.receipt_id,itemId:r.item_id,reason:'catalogue_unit_changed'});continue}
+  receipts.push({receiptId:r.receipt_id,itemId:r.item_id,name:proof.receiptItemName,quantityBase:r.quantity_base,baseUnit:proof.receiptBaseUnit,unitBasis:'recorded'});
+ }
+ // These are unassigned receipt records created during the shift's time window, not evidence they belong to this shift.
+ const unassigned=db.prepare(`SELECT r.id FROM stock_receipts r JOIN stock_purchase_lines l ON l.id=r.line_id AND l.purchase_id=r.purchase_id JOIN stock_purchases p ON p.id=r.purchase_id AND p.tenant_id=r.tenant_id AND p.location_id=r.location_id
+ WHERE r.tenant_id=? AND r.location_id=? AND r.usable_base>0 AND r.received_at>=? AND r.received_at<=? AND NOT EXISTS(SELECT 1 FROM stock_movements m WHERE m.tenant_id=r.tenant_id AND m.location_id=r.location_id AND m.item_id=l.item_id AND m.kind='receipt' AND m.source_ref='receipt:'||r.id AND m.shift_id IS NOT NULL) ORDER BY r.id`).all(s.tenant,s.location,record.opened_at,record.closed_at).map(r=>r.id);
+ if(needsReview.length)return {projectionStatus:'unavailable',receipts,fingerprint:null,unassignedCount:unassigned.length,needsReview};
+ return {projectionStatus:'available',receipts,fingerprint:digest({receipts,unassigned}),unassignedCount:unassigned.length,needsReview:[]};
+}
+function confirmClosingPurchases(db,s,user,record,b){
+ if(!Number.isSafeInteger(b.expectedRevision)||b.expectedRevision<0||!['none','additional'].includes(b.decision)||!Array.isArray(b.entries)||b.entries.length>100||b.decision==='none'&&b.entries.length||b.decision==='additional'&&!b.entries.length)fail(400,'Confirm whether additional purchases occurred and complete the entries.');
+ return transaction(db,()=>{
+  if(!closingPurchasePolicy(db,s).enabled)fail(409,'Purchase declarations are no longer enabled.');
+  if(closingArchived(db,s,record.id)||db.prepare("SELECT 1 FROM stock_counts WHERE tenant_id=? AND location_id=? AND shift_id=? AND schedule_id IS NULL AND status='submitted'").get(s.tenant,s.location,record.id))fail(409,'This closing record is already submitted or archived.');
+  const projection=closingReceiptProjection(db,s,record);if(projection.projectionStatus!=='available'||projection.fingerprint!==b.fingerprint)fail(409,'Received purchases changed. Review the latest purchases and confirm again.');
+  const seen=new Set(),entries=b.entries.map(e=>{if(!e||typeof e.itemId!=='string'||seen.has(e.itemId))fail(400,'Choose each additional purchase item once.');seen.add(e.itemId);const product=item(db,s,e.itemId),unit=String(e.unit||''),input=quantity(e.quantity),base=toBase(product,input,unit);if(!['each','g','ml'].includes(product.base_unit)||!base||product.base_unit==='each'&&!Number.isSafeInteger(base))fail(400,'Enter a valid actual purchase quantity.');return {itemId:product.id,name:product.name,quantity:input,unit,quantityBase:base,baseUnit:product.base_unit}});
+  const entryJson=JSON.stringify(entries),receiptJson=JSON.stringify(projection.receipts),prior=closingPurchaseRow(db,s,record.id);
+  if(prior?.status==='finalized')fail(409,'This purchase declaration has already been submitted.');
+  if((prior?.revision||0)!==b.expectedRevision){if(prior?.decision===b.decision&&prior.entries_json===entryJson&&prior.receipt_fingerprint===projection.fingerprint)return closingPurchaseView(prior);fail(409,'Another staff member confirmed purchases. Review the latest declaration.')}
+  const revision=(prior?.revision||0)+1,at=now();
+  db.prepare(`INSERT INTO stock_closing_purchase_declarations(tenant_id,location_id,shift_id,status,revision,decision,entries_json,receipts_json,receipt_fingerprint,unassigned_count,actor_id,confirmed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET revision=excluded.revision,decision=excluded.decision,entries_json=excluded.entries_json,receipts_json=excluded.receipts_json,receipt_fingerprint=excluded.receipt_fingerprint,unassigned_count=excluded.unassigned_count,actor_id=excluded.actor_id,confirmed_at=excluded.confirmed_at`).run(s.tenant,s.location,record.id,'draft',revision,b.decision,entryJson,receiptJson,projection.fingerprint,projection.unassignedCount,user.id,at);
+  audit(db,s,user,'closing_purchase_declaration',record.id,'confirmed',prior?{revision:prior.revision}:null,{revision,decision:b.decision,fingerprint:projection.fingerprint});
+  return closingPurchaseView(closingPurchaseRow(db,s,record.id));
+ });
+}
+function finalizeClosingPurchases(db,s,user,count){
+ if(count.schedule_id)return;
+ const policy=closingPurchasePolicy(db,s),draft=closingPurchaseRow(db,s,count.shift_id);
+ if(!policy.enabled){if(draft?.status==='draft')fail(409,'Closing purchase policy changed. Ask the owner to review this declaration.');return;}
+ exactClosingPurchaseScope(s);requireClosingPurchasePermission(user,'operations.stock.count');
+ const record=closingShift(db,s,count.shift_id);
+ if(!draft||draft.status!=='draft'||closingArchived(db,s,count.shift_id))fail(409,'Confirm purchases this shift before submitting the stock count.');
+ const projection=closingReceiptProjection(db,s,record);
+ if(projection.projectionStatus!=='available'||projection.fingerprint!==draft.receipt_fingerprint||JSON.stringify(projection.receipts)!==draft.receipts_json)fail(409,'Received purchases changed. Review the latest purchases and confirm again.');
+ const updated=db.prepare("UPDATE stock_closing_purchase_declarations SET status='finalized',count_id=?,finalized_at=? WHERE tenant_id=? AND location_id=? AND shift_id=? AND status='draft' AND revision=?").run(count.id,now(),s.tenant,s.location,count.shift_id,draft.revision);
+ if(updated.changes!==1)fail(409,'Purchase declaration changed. Review the latest declaration.');
+ audit(db,s,user,'closing_purchase_declaration',count.shift_id,'finalized',{revision:draft.revision},{countId:count.id,fingerprint:draft.receipt_fingerprint});
+}
+
 function nightlySnapshot(db,s){
  const scope=catalogueScope(db,s,'i.');
  const rows=db.prepare('SELECT i.*,p.count_unit,h.placeholder AS count_placeholder FROM stock_item_policies p JOIN food_ingredients i ON i.id=p.item_id LEFT JOIN stock_count_hints h ON h.tenant_id=p.tenant_id AND h.location_id=p.location_id AND h.item_id=p.item_id WHERE p.tenant_id=? AND p.location_id=? AND p.count_enabled=1 AND i.active=1 AND '+scope.sql+' ORDER BY p.sort_order,i.name COLLATE NOCASE,i.id').all(s.tenant,s.location,...scope.args);
@@ -109,6 +183,10 @@ export function migrateStockControl(db){migrateDailyCloseArchives(db);
  if(!db.prepare('PRAGMA table_info(stock_counts)').all().some(column=>column.name==='nightly_snapshot_json'))db.exec('ALTER TABLE stock_counts ADD COLUMN nightly_snapshot_json TEXT');
  if(!db.prepare('PRAGMA table_info(stock_requisition_items)').all().some(column=>column.name==='pack_snapshot_json'))db.exec('ALTER TABLE stock_requisition_items ADD COLUMN pack_snapshot_json TEXT');
  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS stock_requisitions_request_key ON stock_requisitions(tenant_id,location_id,request_key) WHERE request_key IS NOT NULL');
+ db.exec(`CREATE TABLE IF NOT EXISTS stock_closing_purchase_policies(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),revision INTEGER NOT NULL,actor_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id));
+ CREATE TABLE IF NOT EXISTS stock_closing_purchase_declarations(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),status TEXT NOT NULL CHECK(status IN('draft','finalized')),revision INTEGER NOT NULL,decision TEXT NOT NULL CHECK(decision IN('none','additional')),entries_json TEXT NOT NULL,receipts_json TEXT NOT NULL,receipt_fingerprint TEXT NOT NULL,unassigned_count INTEGER NOT NULL,actor_id TEXT NOT NULL,confirmed_at TEXT NOT NULL,count_id TEXT REFERENCES stock_counts(id),finalized_at TEXT,PRIMARY KEY(tenant_id,location_id,shift_id));
+ CREATE TRIGGER IF NOT EXISTS stock_closing_purchase_finalized_immutable BEFORE UPDATE ON stock_closing_purchase_declarations WHEN OLD.status='finalized' BEGIN SELECT RAISE(ABORT,'Finalized closing purchase declaration is immutable'); END;
+ CREATE TRIGGER IF NOT EXISTS stock_closing_purchase_finalized_retain BEFORE DELETE ON stock_closing_purchase_declarations WHEN OLD.status='finalized' BEGIN SELECT RAISE(ABORT,'Finalized closing purchase declaration must be retained'); END;`);
 }
 
 export function stockVariance(db,s,countId,itemId){
@@ -138,11 +216,46 @@ export function handleStockControl(url,method,res,db,user,body){
   if(method!=='GET'&&p[0]==='requisitions'&&config&&(config.model==='disabled'||!config.requisitions_enabled))fail(409,'Requisitions are disabled for this location.');
   if(method!=='GET'&&p[0]==='movements'&&config?.model==='disabled')fail(409,'Stock movements are disabled for this location.');
   const own=(table,id)=>{const row=db.prepare(`SELECT * FROM ${table} WHERE id=? AND tenant_id=? AND location_id=?`).get(id,s.tenant,s.location);if(!row)fail(404,'Record not found.');return row};
-  if(p[0]==='shift'&&method==='GET'&&p[1]){if(!process.env.PLATFORM_TENANT_ID||!process.env.PLATFORM_LOCATION_ID)fail(503,'Restaurant shift scope is unavailable.');requirePermission(user,'operations.closing.checklist');const record=shift(db,p[1]);const settings=db.prepare('SELECT model,sales_enabled,cleaning_enabled,counts_enabled,requisitions_enabled,required_stages_json FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)||{model:'disabled',sales_enabled:0,cleaning_enabled:0,counts_enabled:0,requisitions_enabled:0};
-   const sales=db.prepare("SELECT r.status,r.submitted_at,r.actor_id FROM shift_reconciliations r WHERE r.tenant_id=? AND r.location_id=? AND r.shift_id=? AND NOT EXISTS(SELECT 1 FROM daily_close_archives a WHERE a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id)").get(s.tenant,s.location,record.id);
-   const counts=db.prepare(`SELECT c.id,c.schedule_id,c.actor_id,c.submitted_at FROM stock_counts c WHERE c.tenant_id=? AND c.location_id=? AND c.shift_id=? AND c.status='submitted' AND ${countStillActive}`).all(s.tenant,s.location,record.id);
-   const requisitions=db.prepare("SELECT id,status,actor_id,submitted_at FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND shift_id=? AND status!='draft' AND status!='cancelled' AND status!='rejected'").all(s.tenant,s.location,record.id);
-   return respond(res,200,{shift:{id:record.id,openedAt:record.opened_at,closedAt:record.closed_at,tenantId:s.tenant,locationId:s.location},requirements:{...settings,requiredStages:JSON.parse(settings.required_stages_json||'null')},stages:{sales:{complete:sales?.status==='submitted',actorId:sales?.actor_id||null,submittedAt:sales?.submitted_at||null},stock:{complete:counts.length>0,counts},requisition:{complete:requisitions.length>0,requisitions}}})}
+   if(p[0]==='shift'&&method==='GET'&&p[1]){if(!process.env.PLATFORM_TENANT_ID||!process.env.PLATFORM_LOCATION_ID)fail(503,'Restaurant shift scope is unavailable.');requirePermission(user,'operations.closing.checklist');const record=closingShift(db,s,p[1]);const settings=db.prepare('SELECT model,sales_enabled,cleaning_enabled,counts_enabled,requisitions_enabled,required_stages_json FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)||{model:'disabled',sales_enabled:0,cleaning_enabled:0,counts_enabled:0,requisitions_enabled:0};
+    const sales=db.prepare("SELECT r.status,r.submitted_at,r.actor_id FROM shift_reconciliations r WHERE r.tenant_id=? AND r.location_id=? AND r.shift_id=? AND NOT EXISTS(SELECT 1 FROM daily_close_archives a WHERE a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id)").get(s.tenant,s.location,record.id);
+    const counts=db.prepare(`SELECT c.id,c.schedule_id,c.actor_id,c.submitted_at FROM stock_counts c WHERE c.tenant_id=? AND c.location_id=? AND c.shift_id=? AND c.status='submitted' AND c.schedule_id IS NULL AND ${countStillActive}`).all(s.tenant,s.location,record.id);
+    const countEnabled=settings.model!=='disabled'&&!!settings.counts_enabled,requestEnabled=settings.model!=='disabled'&&!!settings.requisitions_enabled;
+    const nightly=countEnabled&&counts.length===1&&atOrAfter(counts[0].submitted_at,record.closed_at)?counts[0]:null;
+    const eligible=db.prepare("SELECT r.id,r.count_id,r.status,r.actor_id,r.submitted_at FROM stock_requisitions r WHERE r.tenant_id=? AND r.location_id=? AND r.shift_id=? AND r.status NOT IN ('draft','cancelled','rejected') AND NOT EXISTS(SELECT 1 FROM daily_close_archives a WHERE a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id)").all(s.tenant,s.location,record.id);
+    const requisitions=requestEnabled?eligible.filter(r=>countEnabled?nightly&&r.count_id===nightly.id&&atOrAfter(r.submitted_at,nightly.submitted_at):r.count_id==null&&atOrAfter(r.submitted_at,record.closed_at)):[];
+    return respond(res,200,{shift:{id:record.id,openedAt:record.opened_at,closedAt:record.closed_at,tenantId:s.tenant,locationId:s.location},requirements:{...settings,requiredStages:JSON.parse(settings.required_stages_json||'null')},stages:{sales:{complete:sales?.status==='submitted',actorId:sales?.actor_id||null,submittedAt:sales?.submitted_at||null},stock:{complete:!!nightly,counts},requisition:{complete:requisitions.length>0,requisitions}}})}
+  if(p[0]==='closing-purchases'){
+   exactClosingPurchaseScope(s);
+   if(p[1]==='settings'&&p.length===2){
+    if(user.role!=='Owner')fail(403,'Owner access is required.');requireClosingPurchasePermission(user,'operations.stock.configure');
+    if(method==='GET')return respond(res,200,closingPurchasePolicy(db,s));
+    if(method==='PUT'){
+     if(typeof b.enabled!=='boolean'||!Number.isSafeInteger(b.expectedRevision)||b.expectedRevision<0)fail(400,'Choose the setting and reload its current revision.');
+     const result=transaction(db,()=>{
+      const prior=closingPurchasePolicy(db,s);if(prior.revision!==b.expectedRevision)fail(409,'This setting changed. Reload before saving.');
+      if(b.enabled){
+       const settings=db.prepare('SELECT model,counts_enabled FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location),scope=catalogueScope(db,s,'i.');
+       if(!settings||settings.model==='disabled'||!settings.counts_enabled||!db.prepare('SELECT 1 FROM stock_item_policies p JOIN food_ingredients i ON i.id=p.item_id WHERE p.tenant_id=? AND p.location_id=? AND p.count_enabled=1 AND i.active=1 AND '+scope.sql+' LIMIT 1').get(s.tenant,s.location,...scope.args))fail(409,'Enable an exact scoped nightly stock count before purchase declarations.');
+      }
+      const next={enabled:yes(b.enabled),revision:prior.revision+1};
+      db.prepare('INSERT INTO stock_closing_purchase_policies VALUES(?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision,actor_id=excluded.actor_id,updated_at=excluded.updated_at').run(s.tenant,s.location,next.enabled,next.revision,user.id,now());audit(db,s,user,'closing_purchase_policy',s.location,'updated',prior,next);return next;
+     });return respond(res,200,result);
+    }
+   }
+   if(p[1]&&p.length===3&&p[2]==='history'&&method==='GET'){
+    if(!closingPurchaseAllowed(user,'operations.stock.history')&&!closingPurchaseAllowed(user,'operations.closing.financial'))fail(403,'Closing history access is required.');
+    closingShift(db,s,p[1]);const row=closingPurchaseRow(db,s,p[1]);return respond(res,200,{declaration:row?.status==='finalized'?closingPurchaseView(row):null});
+   }
+   if(p[1]&&p.length===2&&(method==='GET'||method==='PUT')){
+    requireClosingPurchasePermission(user,'operations.stock.count');const policy=closingPurchasePolicy(db,s);if(!policy.enabled)return respond(res,200,{enabled:false});
+    const record=closingShift(db,s,p[1]);if(closingArchived(db,s,record.id))fail(404,'This closing record has been archived.');
+    if(method==='PUT')return respond(res,200,{enabled:true,declaration:confirmClosingPurchases(db,s,user,record,b)});
+    const row=closingPurchaseRow(db,s,record.id);
+    if(row?.status==='finalized'){if(row.actor_id!==user.id&&!closingPurchaseAllowed(user,'operations.stock.history')&&!closingPurchaseAllowed(user,'operations.closing.financial'))fail(403,'Closing history access is required.');return respond(res,200,{enabled:true,projectionStatus:'recorded',receipts:JSON.parse(row.receipts_json),fingerprint:row.receipt_fingerprint,unassignedCount:row.unassigned_count,declaration:closingPurchaseView(row)})}
+    return respond(res,200,{enabled:true,...closingReceiptProjection(db,s,record),declaration:closingPurchaseView(row)});
+   }
+   fail(405,'This closing purchase action is unavailable.');
+  }
   if(p[0]==='settings'){
    if(method==='GET'){if(!allowed(user,'operations.stock.count')&&!allowed(user,'operations.stock.configure'))fail(403,'Stock settings access is required.');return respond(res,200,{settings:db.prepare('SELECT * FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)||null})}
    if(method==='PUT'){requirePermission(user,'operations.stock.configure');if(!['disabled','basic','smart'].includes(b.model))fail(400,'Choose a stock model.');const stageNames=['sales','cleaning','stock','requisition'];
@@ -188,7 +301,7 @@ export function handleStockControl(url,method,res,db,user,body){
     if(method==='POST'&&p[2]==='submit'){if(count.status==='submitted')return respond(res,200,{count});const entries=entriesForCount(db,count),nightly=requiredForCount(count);
     if(!count.schedule_id&&!nightly)fail(409,'Re-enter the nightly counts before submitting this older draft.');
     if(nightly){const saved=new Map(entries.map(e=>[e.item_id,e]));if(saved.size!==nightly.length||nightly.some(spec=>saved.get(spec.id)?.quantity_base==null||saved.get(spec.id)?.count_unit!==spec.count_unit))fail(409,'Complete every saved nightly item, including actual zero quantities.');}
-    if(!entries.length||entries.some(e=>e.quantity_base===null))fail(409,'Complete every count, including actual zero quantities.');if(count.schedule_id){const required=count.schedule_snapshot_json?JSON.parse(count.schedule_snapshot_json):db.prepare('SELECT item_id FROM stock_schedule_items WHERE schedule_id=?').all(count.schedule_id).map(row=>row.item_id);if(required.some(id=>!entries.some(e=>e.item_id===id)))fail(409,'Complete every item in the schedule.')}transaction(db,()=>{for(const e of entries){const duplicate=db.prepare(`SELECT 1 FROM stock_counts c JOIN stock_count_entries ce ON ce.count_id=c.id WHERE c.tenant_id=? AND c.location_id=? AND c.shift_id=? AND c.status='submitted' AND c.id<>? AND ce.item_id=? LIMIT 1`).get(s.tenant,s.location,count.shift_id,count.id,e.item_id);if(duplicate)fail(409,'This item was already counted for the shift.')}db.prepare("UPDATE stock_counts SET status='submitted',submitted_at=?,actor_id=?,revision=revision+1 WHERE id=? AND status='draft'").run(now(),user.id,count.id);if(config?.model==='smart'){
+    if(!entries.length||entries.some(e=>e.quantity_base===null))fail(409,'Complete every count, including actual zero quantities.');if(count.schedule_id){const required=count.schedule_snapshot_json?JSON.parse(count.schedule_snapshot_json):db.prepare('SELECT item_id FROM stock_schedule_items WHERE schedule_id=?').all(count.schedule_id).map(row=>row.item_id);if(required.some(id=>!entries.some(e=>e.item_id===id)))fail(409,'Complete every item in the schedule.')}transaction(db,()=>{const current=own('stock_counts',count.id);if(current.status!=='draft'||current.revision!==count.revision)fail(409,'Another staff member saved this count. Compare the latest values before submitting.');finalizeClosingPurchases(db,s,user,current);for(const e of entries){const duplicate=db.prepare(`SELECT 1 FROM stock_counts c JOIN stock_count_entries ce ON ce.count_id=c.id WHERE c.tenant_id=? AND c.location_id=? AND c.shift_id=? AND c.status='submitted' AND c.id<>? AND ce.item_id=? LIMIT 1`).get(s.tenant,s.location,count.shift_id,count.id,e.item_id);if(duplicate)fail(409,'This item was already counted for the shift.')}db.prepare("UPDATE stock_counts SET status='submitted',submitted_at=?,actor_id=?,revision=revision+1 WHERE id=? AND status='draft'").run(now(),user.id,count.id);if(config?.model==='smart'){
      const saveCalculation=db.prepare('INSERT INTO stock_variance_snapshots VALUES(?,?,?)');
      for(const entry of entries){
       const calculation=stockVariance(db,s,count.id,entry.item_id);
@@ -210,8 +323,8 @@ export function handleStockControl(url,method,res,db,user,body){
   }
   if(p[0]==='requisitions'){
    if(!allowed(user,'operations.stock.requisition')&&!allowed(user,'operations.stock.approve'))fail(403,'Purchasing access is required.');
-   if(method==='GET'&&!p[1]){const shiftId=url.searchParams.get('shiftId');if(shiftId)shift(db,shiftId);return respond(res,200,{requisitions:shiftId?db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND shift_id=? ORDER BY created_at DESC LIMIT 30').all(s.tenant,s.location,shiftId):db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? ORDER BY created_at DESC LIMIT 200').all(s.tenant,s.location)});}
-   if(method==='POST'&&!p[1]){requirePermission(user,'operations.stock.requisition');shift(db,b.shiftId);const source=b.countId?own('stock_counts',b.countId):null;if(source&&(source.status!=='submitted'||source.shift_id!==b.shiftId))fail(409,'Submit a stock count from this shift first.');const key=b.idempotencyKey?text(b.idempotencyKey,120):null,existing=source&&db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND count_id=?').get(s.tenant,s.location,source.id)||key&&db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND request_key=?').get(s.tenant,s.location,key);if(existing){if(existing.shift_id!==b.shiftId||existing.count_id!==(source?.id||null))fail(409,'A different requisition uses this request identifier.');return respond(res,200,{id:existing.id,requisition:existing})}const id=randomUUID();transaction(db,()=>{db.prepare('INSERT INTO stock_requisitions(id,tenant_id,location_id,shift_id,count_id,status,actor_id,created_at,submitted_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,b.shiftId,source?.id||null,'draft',user.id,now(),null,key);if(source&&b.mode!=='manual'){const rows=db.prepare('SELECT e.item_id,e.quantity_base,p.par_base,i.* FROM stock_count_entries e JOIN stock_item_policies p ON p.item_id=e.item_id AND p.tenant_id=? AND p.location_id=? JOIN food_ingredients i ON i.id=e.item_id WHERE e.count_id=? AND i.active=1 AND p.requisition_enabled=1 AND p.par_base IS NOT NULL AND e.quantity_base IS NOT NULL').all(s.tenant,s.location,source.id);for(const row of rows){let packBase;try{packBase=purchasePackBase(row)}catch{continue}const inbound=db.prepare("SELECT COALESCE(SUM(l.purchased_base-l.received_base-l.rejected_base),0) quantity FROM stock_purchase_lines l JOIN stock_purchases p ON p.id=l.purchase_id WHERE p.tenant_id=? AND p.location_id=? AND p.status!='cancelled' AND l.item_id=?").get(s.tenant,s.location,row.item_id).quantity;const suggestion=suggestPurchase({onHand:row.quantity_base,target:row.par_base,inbound,packBase});if(suggestion?.quantityBase)db.prepare('INSERT INTO stock_requisition_items(requisition_id,item_id,suggested_base,requested_base,urgent,notes,pack_snapshot_json) VALUES(?,?,?,?,?,?,?)').run(id,row.item_id,suggestion.quantityBase,suggestion.quantityBase,0,'',JSON.stringify(packSnapshot(db,item(db,s,row.item_id))))}}audit(db,s,user,'requisition',id,'created',null,{countId:source?.id})});return respond(res,201,{id})}
+   if(method==='GET'&&!p[1]){const shiftId=url.searchParams.get('shiftId');if(shiftId)closingShift(db,s,shiftId);return respond(res,200,{requisitions:shiftId?db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND shift_id=? ORDER BY created_at DESC LIMIT 30').all(s.tenant,s.location,shiftId):db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? ORDER BY created_at DESC LIMIT 200').all(s.tenant,s.location)});}
+   if(method==='POST'&&!p[1]){requirePermission(user,'operations.stock.requisition');closingShift(db,s,b.shiftId);const source=b.countId?own('stock_counts',b.countId):null;if(source&&(source.status!=='submitted'||source.shift_id!==b.shiftId))fail(409,'Submit a stock count from this shift first.');const key=b.idempotencyKey?text(b.idempotencyKey,120):null,byCount=source&&db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND count_id=?').get(s.tenant,s.location,source.id),byKey=key&&db.prepare('SELECT * FROM stock_requisitions WHERE tenant_id=? AND location_id=? AND request_key=?').get(s.tenant,s.location,key);if(byCount&&byKey&&byCount.id!==byKey.id)fail(409,'A different requisition uses this request identifier.');const existing=byCount||byKey;if(existing){if(existing.shift_id!==b.shiftId||existing.count_id!==(source?.id||null))fail(409,'A different requisition uses this request identifier.');return respond(res,200,{id:existing.id,requisition:existing})}const id=randomUUID();transaction(db,()=>{db.prepare('INSERT INTO stock_requisitions(id,tenant_id,location_id,shift_id,count_id,status,actor_id,created_at,submitted_at,request_key) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,b.shiftId,source?.id||null,'draft',user.id,now(),null,key);if(source&&b.mode!=='manual'){const rows=db.prepare('SELECT e.item_id,e.quantity_base,p.par_base,i.* FROM stock_count_entries e JOIN stock_item_policies p ON p.item_id=e.item_id AND p.tenant_id=? AND p.location_id=? JOIN food_ingredients i ON i.id=e.item_id WHERE e.count_id=? AND i.active=1 AND p.requisition_enabled=1 AND p.par_base IS NOT NULL AND e.quantity_base IS NOT NULL').all(s.tenant,s.location,source.id);for(const row of rows){let packBase;try{packBase=purchasePackBase(row)}catch{continue}const inbound=db.prepare("SELECT COALESCE(SUM(l.purchased_base-l.received_base-l.rejected_base),0) quantity FROM stock_purchase_lines l JOIN stock_purchases p ON p.id=l.purchase_id WHERE p.tenant_id=? AND p.location_id=? AND p.status!='cancelled' AND l.item_id=?").get(s.tenant,s.location,row.item_id).quantity;const suggestion=suggestPurchase({onHand:row.quantity_base,target:row.par_base,inbound,packBase});if(suggestion?.quantityBase)db.prepare('INSERT INTO stock_requisition_items(requisition_id,item_id,suggested_base,requested_base,urgent,notes,pack_snapshot_json) VALUES(?,?,?,?,?,?,?)').run(id,row.item_id,suggestion.quantityBase,suggestion.quantityBase,0,'',JSON.stringify(packSnapshot(db,item(db,s,row.item_id))))}}audit(db,s,user,'requisition',id,'created',null,{countId:source?.id})});return respond(res,201,{id})}
    if(p[1]){const req=own('stock_requisitions',p[1]);if(method==='GET'&&!p[2])return respond(res,200,{requisition:req,items:requestDetail(db,s,req)});
     if(method==='PUT'&&p[2]==='items'){requirePermission(user,'operations.stock.requisition');if(req.status!=='draft')fail(409,'This requisition has already been submitted.');if(!Array.isArray(b.items)||b.items.length>500)fail(400,'Enter purchasing items.');transaction(db,()=>{
      if(own('stock_requisitions',req.id).status!=='draft')fail(409,'This requisition has already been submitted.');
@@ -221,6 +334,7 @@ export function handleStockControl(url,method,res,db,user,body){
       const pack=previous?.pack_snapshot_json?JSON.parse(previous.pack_snapshot_json):packSnapshot(db,row);
       const purchaseQuantity=e.unit==='purchase'?quantity(e.quantity):null;
       const base=purchaseQuantity===null?toBase(pack,e.quantity,e.unit):factorRound(purchaseQuantity*pack.pack_factor);
+      if(policy(db,s,row.id)?.requisition_enabled===0&&(!previous||base>previous.requested_base))fail(409,'This item is not enabled for requisitions.');
       return {id:row.id,base,pack:{...pack,requested_packs:purchaseQuantity??factorRound(base/pack.pack_factor)},urgent:yes(e.urgent),notes:text(e.notes,500)};
      });
      db.prepare('DELETE FROM stock_requisition_items WHERE requisition_id=?').run(req.id);
@@ -228,7 +342,7 @@ export function handleStockControl(url,method,res,db,user,body){
      for(const r of rows)add.run(req.id,r.id,null,r.base,r.urgent,r.notes,JSON.stringify(r.pack));audit(db,s,user,'requisition',req.id,'items_changed',before,rows);
     });return respond(res,200,{ok:true})}
     if(method==='POST'&&['approve','reject'].includes(p[2])){requirePermission(user,'operations.stock.approve');if(req.status!=='submitted')fail(409,'Only submitted requisitions can be reviewed.');const next=p[2]==='approve'?'approved':'rejected',reason=text(b.reason,500);if(next==='rejected'&&!reason)fail(400,'Enter a rejection reason.');transaction(db,()=>{db.prepare('UPDATE stock_requisitions SET status=? WHERE id=?').run(next,req.id);audit(db,s,user,'requisition',req.id,next,req.status,{status:next,reason})});return respond(res,200,{requisition:own('stock_requisitions',req.id)})}
-    if(method==='POST'&&p[2]==='submit'){requirePermission(user,'operations.stock.requisition');if(req.status==='submitted')return respond(res,200,{requisition:req});if(req.status!=='draft')fail(409,'This requisition cannot be submitted.');transaction(db,()=>{db.prepare("UPDATE stock_requisitions SET status='submitted',submitted_at=? WHERE id=?").run(now(),req.id);audit(db,s,user,'requisition',req.id,'submitted',req.status,'submitted')});return respond(res,200,{requisition:own('stock_requisitions',req.id)})}
+    if(method==='POST'&&p[2]==='submit'){requirePermission(user,'operations.stock.requisition');if(req.status==='submitted')return respond(res,200,{requisition:req});if(req.status!=='draft')fail(409,'This requisition cannot be submitted.');transaction(db,()=>{const latest=own('stock_requisitions',req.id);if(latest.status==='submitted')return;if(latest.status!=='draft')fail(409,'This requisition cannot be submitted.');for(const row of db.prepare('SELECT item_id FROM stock_requisition_items WHERE requisition_id=? AND requested_base>0').all(req.id)){item(db,s,row.item_id);if(policy(db,s,row.item_id)?.requisition_enabled===0)fail(409,'This requisition contains an item that is no longer enabled. Remove it first.');}db.prepare("UPDATE stock_requisitions SET status='submitted',submitted_at=? WHERE id=?").run(now(),req.id);audit(db,s,user,'requisition',req.id,'submitted',latest.status,'submitted')});return respond(res,200,{requisition:own('stock_requisitions',req.id)})}
    }
   }
   if(p[0]==='purchases'){
@@ -238,7 +352,60 @@ export function handleStockControl(url,method,res,db,user,body){
  if(linked&&!terms&&entry.unit==='purchase')fail(409,'This older request has no recorded pack. Use a verified base quantity.');
  const purchased=entry.unit==='purchase'&&terms?factorRound(quantity(entry.quantity)*terms.pack_factor):toBase(terms||product,entry.quantity,entry.unit),requested=linked?.requested_base??0;if(!purchased)fail(400,'Enter a purchased quantity.');if(requisition){if(!linked)fail(409,'Add this item to the requisition before purchase.');const already=db.prepare("SELECT COALESCE(SUM(l.purchased_base-l.rejected_base),0) n FROM stock_purchase_lines l JOIN stock_purchases p ON p.id=l.purchase_id WHERE p.requisition_id=? AND p.status!='cancelled' AND l.item_id=?").get(requisition.id,product.id).n;if(purchased>linked.requested_base-already+1e-6)fail(409,'Purchased quantity exceeds the remaining requisition. Update the requisition first.')}const price=Number(entry.totalPriceMinor);if(!Number.isSafeInteger(price)||price<0||price>1e11)fail(400,'Enter the actual purchase price.');const supplier=entry.supplierId||(terms?terms.supplier_id:product.supplier_id);if(supplier&&!db.prepare('SELECT 1 FROM purchasing_suppliers WHERE id=?').get(supplier))fail(400,'Choose an existing supplier.');return {product,requested,purchased,price,supplier}});const id=randomUUID();transaction(db,()=>{db.prepare('INSERT INTO stock_purchases VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,requisition?.id||null,'purchased',key,digest({lines:b.lines,requisitionId:b.requisitionId||null,notes:b.notes||''}),user.id,now(),text(b.notes,500));const add=db.prepare('INSERT INTO stock_purchase_lines VALUES(?,?,?,?,?,?,?,?,?)');for(const l of lines)add.run(randomUUID(),id,l.product.id,l.requested,l.purchased,0,0,l.price,l.supplier);if(requisition)refreshRequisition(db,requisition.id);audit(db,s,user,'purchase',id,'recorded',null,lines.map(l=>({itemId:l.product.id,purchased:l.purchased,price:l.price})))});return respond(res,201,{purchase:own('stock_purchases',id)})}
    if(p[1]){const purchase=own('stock_purchases',p[1]);if(method==='GET'&&!p[2]){if(!allowed(user,'operations.stock.purchase')&&!allowed(user,'operations.stock.receive'))fail(403,'Purchasing access is required.');const lines=db.prepare('SELECT * FROM stock_purchase_lines WHERE purchase_id=?').all(purchase.id);return respond(res,200,{purchase,lines:allowed(user,'operations.stock.purchase')?lines:lines.map(({total_price_minor,...line})=>line)})}requirePermission(user,p[2]==='receive'?'operations.stock.receive':'operations.stock.purchase');
-    if(method==='POST'&&p[2]==='receive'){if(purchase.status==='cancelled')fail(409,'A cancelled purchase cannot be received.');const key=text(b.idempotencyKey,120),line=db.prepare('SELECT * FROM stock_purchase_lines WHERE id=? AND purchase_id=?').get(b.lineId,purchase.id);if(!key||!line)fail(400,'Choose a purchase line and request identifier.');const prior=db.prepare('SELECT * FROM stock_receipts WHERE tenant_id=? AND location_id=? AND request_key=?').get(s.tenant,s.location,key);if(prior){if(prior.line_id!==line.id||prior.usable_base!==toBase(item(db,s,line.item_id),b.usableQuantity,b.unit)||prior.rejected_base!==toBase(item(db,s,line.item_id),b.rejectedQuantity??0,b.unit))fail(409,'This request identifier belongs to another receipt.');return respond(res,200,{receipt:prior})}const product=item(db,s,line.item_id),usable=toBase(product,b.usableQuantity,b.unit),rejected=toBase(product,b.rejectedQuantity??0,b.unit);if(!usable&&!rejected)fail(400,'Enter a received or rejected quantity.');const id=randomUUID();transaction(db,()=>{const latest=db.prepare('SELECT * FROM stock_purchase_lines WHERE id=?').get(line.id);if(latest.received_base+latest.rejected_base+usable+rejected>latest.purchased_base+1e-6)fail(409,'Receipt exceeds the purchased quantity.');db.prepare('INSERT INTO stock_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,purchase.id,line.id,usable,rejected,key,user.id,now(),text(b.notes,500));db.prepare('UPDATE stock_purchase_lines SET received_base=received_base+?,rejected_base=rejected_base+? WHERE id=?').run(usable,rejected,line.id);if(usable){db.prepare('INSERT INTO stock_movements VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,b.shiftId||null,line.item_id,'receipt',usable,'receipt:'+id,user.id,'Confirmed usable goods',now());if(latest.received_base===0&&line.total_price_minor>0){const before=product.pack_cost_minor,after=Math.round(line.total_price_minor/latest.purchased_base*purchasePackBase(product));db.prepare('UPDATE food_ingredients SET pack_cost_minor=?,last_updated=?,updated_at=? WHERE id=?').run(after,now().slice(0,10),now(),product.id);if(before!==after)db.prepare('INSERT INTO purchasing_price_history VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),product.id,before,after,after-before,before?Math.round((after-before)/before*10000)/100:null,now().slice(0,10),now(),user.id,'confirmed purchase receipt')}}const pending=db.prepare('SELECT 1 FROM stock_purchase_lines WHERE purchase_id=? AND received_base+rejected_base<purchased_base-0.000001 LIMIT 1').get(purchase.id);db.prepare('UPDATE stock_purchases SET status=? WHERE id=?').run(pending?'partially_received':'completed',purchase.id);if(purchase.requisition_id)refreshRequisition(db,purchase.requisition_id);audit(db,s,user,'receipt',id,'confirmed',null,{lineId:line.id,usable,rejected})});return respond(res,201,{receipt:db.prepare('SELECT * FROM stock_receipts WHERE id=?').get(id)})}
+    if(method==='POST'&&p[2]==='receive'){
+     const result=transaction(db,()=>{
+      const current=own('stock_purchases',purchase.id);if(current.status==='cancelled')fail(409,'A cancelled purchase cannot be received.');
+      const key=text(b.idempotencyKey,120),line=db.prepare('SELECT * FROM stock_purchase_lines WHERE id=? AND purchase_id=?').get(b.lineId,current.id);
+      if(!key||!line)fail(400,'Choose a purchase line and request identifier.');
+      const shiftId=b.shiftId||null;if(shiftId)closingShift(db,s,shiftId);
+      const unit=String(b.unit||''),usableInput=quantity(b.usableQuantity),rejectedInput=quantity(b.rejectedQuantity??0),notes=text(b.notes,500);
+      const requestHash=digest({purchaseId:current.id,lineId:line.id,shiftId,unit,usableInput,rejectedInput,notes});
+      let terms=null;
+      if(current.requisition_id){
+       const parent=db.prepare('SELECT * FROM stock_requisitions WHERE id=? AND tenant_id=? AND location_id=?').get(current.requisition_id,s.tenant,s.location);
+       if(!parent)fail(409,'The purchase requisition scope could not be verified.');
+       try{closingShift(db,s,parent.shift_id)}catch(e){if(e.status)fail(409,'The purchase requisition shift could not be verified.');throw e}
+       const linked=db.prepare('SELECT pack_snapshot_json FROM stock_requisition_items WHERE requisition_id=? AND item_id=?').get(parent.id,line.item_id);
+       if(!linked)fail(409,'The purchase requisition item could not be verified.');
+       if(linked.pack_snapshot_json)try{terms=JSON.parse(linked.pack_snapshot_json)}catch{fail(409,'The original purchase pack could not be verified.')}
+       if(!terms&&unit==='purchase')fail(409,'This older request has no recorded pack. Use a verified base quantity.');
+      }
+      const prior=db.prepare('SELECT * FROM stock_receipts WHERE tenant_id=? AND location_id=? AND request_key=?').get(s.tenant,s.location,key);
+      if(prior){
+       if(prior.purchase_id!==current.id||prior.line_id!==line.id)fail(409,'This request identifier belongs to another receipt.');
+       const proofs=db.prepare("SELECT next_json FROM stock_audit WHERE tenant_id=? AND location_id=? AND entity='receipt' AND entity_id=? AND action='confirmed'").all(s.tenant,s.location,prior.id);
+       if(proofs.length>1)fail(409,'The original receipt evidence is ambiguous.');
+       let proof=null;if(proofs.length)try{proof=JSON.parse(proofs[0].next_json)}catch{fail(409,'The original receipt evidence is invalid.')}
+       if(proof?.receiptRequestHash!==undefined){
+        if(proof.receiptRequestHash!==requestHash||proof.shiftId!==shiftId||proof.lineId!==line.id||proof.usable!==prior.usable_base||proof.rejected!==prior.rejected_base)fail(409,'This request identifier belongs to another receipt.');
+        return {status:200,receipt:prior};
+       }
+       // No historical request hash: use only recorded base quantities and movement shift, never invent a lost shift for rejected-only goods.
+       const legacyProduct=terms||item(db,s,line.item_id);
+       if(prior.usable_base!==toBase(legacyProduct,usableInput,unit)||prior.rejected_base!==toBase(legacyProduct,rejectedInput,unit)||prior.notes!==notes)fail(409,'This request identifier belongs to another receipt.');
+       const movements=db.prepare("SELECT shift_id,quantity_base FROM stock_movements WHERE tenant_id=? AND location_id=? AND source_ref=? AND item_id=? AND kind='receipt'").all(s.tenant,s.location,'receipt:'+prior.id,line.item_id);
+       if(prior.usable_base>0?(movements.length!==1||movements[0].shift_id!==shiftId||movements[0].quantity_base!==prior.usable_base):(movements.length!==0||shiftId!==null))fail(409,'The original receipt shift could not be verified.');
+       return {status:200,receipt:prior};
+      }
+      const product=item(db,s,line.item_id),conversion=terms||product;
+      if(!['each','g','ml'].includes(conversion.base_unit)||conversion.base_unit!==product.base_unit)fail(409,'The purchased item base unit changed. Review the original purchase before receiving.');
+      const usable=toBase(conversion,usableInput,unit),rejected=toBase(conversion,rejectedInput,unit);
+      if(!usable&&!rejected)fail(400,'Enter a received or rejected quantity.');
+      if(line.received_base+line.rejected_base+usable+rejected>line.purchased_base+1e-6)fail(409,'Receipt exceeds the purchased quantity.');
+      const id=randomUUID(),at=now();
+      db.prepare('INSERT INTO stock_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,current.id,line.id,usable,rejected,key,user.id,at,notes);
+      db.prepare('UPDATE stock_purchase_lines SET received_base=received_base+?,rejected_base=rejected_base+? WHERE id=?').run(usable,rejected,line.id);
+      if(usable){
+       db.prepare('INSERT INTO stock_movements VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,shiftId,line.item_id,'receipt',usable,'receipt:'+id,user.id,'Confirmed usable goods',at);
+       if(line.received_base===0&&line.total_price_minor>0){const before=product.pack_cost_minor,after=Math.round(line.total_price_minor/line.purchased_base*purchasePackBase(product));db.prepare('UPDATE food_ingredients SET pack_cost_minor=?,last_updated=?,updated_at=? WHERE id=?').run(after,now().slice(0,10),now(),product.id);if(before!==after)db.prepare('INSERT INTO purchasing_price_history VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),product.id,before,after,after-before,before?Math.round((after-before)/before*10000)/100:null,now().slice(0,10),now(),user.id,'confirmed purchase receipt')}
+      }
+      const pending=db.prepare('SELECT 1 FROM stock_purchase_lines WHERE purchase_id=? AND received_base+rejected_base<purchased_base-0.000001 LIMIT 1').get(current.id);
+      db.prepare('UPDATE stock_purchases SET status=? WHERE id=?').run(pending?'partially_received':'completed',current.id);
+      if(current.requisition_id)refreshRequisition(db,current.requisition_id);
+      audit(db,s,user,'receipt',id,'confirmed',null,{lineId:line.id,usable,rejected,shiftId,receiptRequestHash:requestHash,receiptBaseUnit:conversion.base_unit,receiptItemName:String(terms?.name||product.name)});
+      return {status:201,receipt:db.prepare('SELECT * FROM stock_receipts WHERE id=?').get(id)};
+     });return respond(res,result.status,{receipt:result.receipt})
+    }
    }
   }
   if(p[0]==='variance'){
