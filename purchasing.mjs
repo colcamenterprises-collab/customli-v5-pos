@@ -1,3 +1,4 @@
+import {purchasingAuthorityReference} from './purchasing-authority-reference.mjs';
 import {localizedStockItems} from './menu-translations.mjs';
 import {randomUUID} from 'node:crypto';
 
@@ -113,6 +114,7 @@ export function handlePurchasing(url,method,res,db,user,body){
   if(user.permissions?!user.permissions.has('operations.purchasing'):user.role!=='Owner')error(403,'Purchasing access is required.');
   if(user.tenantId&&process.env.PLATFORM_TENANT_ID&&user.tenantId!==process.env.PLATFORM_TENANT_ID)error(403,'This restaurant is unavailable.');
   const p=path.slice('/purchasing'.length).split('/').filter(Boolean),b=body||{};
+  if(p[0]==='authority'&&p.length===1){if(method!=='GET')error(405,'Purchasing authority is read only.');send(res,200,purchasingAuthorityReference(user,url.searchParams.get('includeInactive')==='1'));return true}
   if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db),canManageCategories:user.role==='Owner'});return true}
   if(p[0]==='categories'||p[0]==='suppliers'){
    const categories=p[0]==='categories',table=categories?'purchasing_categories':'purchasing_suppliers';
