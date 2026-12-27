@@ -710,6 +710,12 @@ test('closing purchase declaration preserves actual receipts, manual evidence an
   assert.equal(call(db,path+'/history','GET',{},staff).status,403);
   assert.equal(call(db,path,'PUT',{expectedRevision:2,fingerprint:stale.fingerprint,decision:'none',entries:[]},staff).status,409);
   assert.throws(()=>db.prepare("UPDATE stock_closing_purchase_declarations SET decision='additional' WHERE shift_id='shift'").run(),/immutable/);
+  db.exec('PRAGMA recursive_triggers=OFF');
+  const finalRow=db.prepare("SELECT * FROM stock_closing_purchase_declarations WHERE shift_id='shift'").get(),finalCols=Object.keys(finalRow),finalVals=Object.values(finalRow);
+  const marks=finalCols.map(()=>'?').join(',');
+  assert.throws(()=>db.prepare('INSERT OR REPLACE INTO stock_closing_purchase_declarations VALUES('+marks+')').run(...finalCols.map(k=>k==='revision'?999:finalRow[k])),/immutable/);
+  assert.throws(()=>db.prepare('INSERT INTO stock_closing_purchase_declarations VALUES('+marks+') ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET revision=excluded.revision').run(...finalVals),/immutable/);
+  assert.deepEqual(db.prepare("SELECT * FROM stock_closing_purchase_declarations WHERE shift_id='shift'").get(),finalRow);
   assert.equal(db.prepare('SELECT count(*) n FROM stock_closing_purchase_declarations').get().n,1);
   assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,movementCount+1);
   assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:false,expectedRevision:1}).status,200);
@@ -817,7 +823,19 @@ test('shift-close wastage evidence and stale review, atomic real movements, exac
  assert.throws(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,{...base,closingWaste:none},wasteEnv),e=>e.status===409);
  assert.throws(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,base,wasteEnv),e=>e.status===400);
  assert.equal(db.prepare("SELECT closed_at FROM shifts WHERE id='next'").get().closed_at,null);assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,4);
- assert.throws(()=>db.exec("DELETE FROM stock_shift_waste_closures"),/Immutable/);assert.throws(()=>db.exec("UPDATE stock_shift_waste_closures SET decision='none'"),/Immutable/);db.close();
+ assert.throws(()=>db.exec("DELETE FROM stock_shift_waste_closures"),/Immutable/);assert.throws(()=>db.exec("UPDATE stock_shift_waste_closures SET decision='none'"),/Immutable/);
+ // SQLite REPLACE can bypass delete triggers while recursive_triggers is off.
+ // Both scoped identity and scoped request collisions must be caught by BEFORE INSERT.
+ db.exec('PRAGMA recursive_triggers=OFF');
+ const before=db.prepare('SELECT * FROM stock_shift_waste_closures').get(),cols=Object.keys(before),vals=Object.values(before),insert='INSERT OR REPLACE INTO stock_shift_waste_closures VALUES('+cols.map(()=>'?').join(',')+')';
+ for(const patch of [{payload_hash:'forged'},{request_id:'different-request'},{shift_id:'next'}]){
+  const candidate={...before,...patch};
+  assert.throws(()=>db.prepare(insert).run(...cols.map(c=>candidate[c])),/Immutable/);
+ }
+ assert.throws(()=>db.prepare('INSERT INTO stock_shift_waste_closures VALUES('+cols.map(()=>'?').join(',')+') ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET payload_hash=excluded.payload_hash').run(...vals),/Immutable/);
+ assert.deepEqual(db.prepare('SELECT * FROM stock_shift_waste_closures').get(),before);
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_shift_waste_closures').get().n,1);
+ db.close();
 });
 test('explicit no additional wastage retained without movement and legacy units shown unverified',()=>{
  const db=setupWaste(),get=()=>readShiftClosingWaste(db,wasteUser,'shift',wasteEnv);
