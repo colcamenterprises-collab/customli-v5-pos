@@ -51,8 +51,9 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path.startsWith('/daily-close/shift/')) return read && dashboard && ['operations.closing.reconcile','operations.stock.count','operations.stock.requisition'].some(has);
   if (path === '/shift/open') return pos && has('pos.shift.open');
   if (path === '/shift/cash-movements') return pos && mode==='POS' && has('pos.cash.manage') && (read || method==='POST');
+  if (path === '/shift/closing-waste') return mode==='POS' && pos && has('pos.shift.close') && has('operations.stock.waste') && read;
   if (path === '/shift/close') {
-    return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage'));
+    return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage')) && (!Object.hasOwn(body||{},'closingWaste') || mode==='POS' && has('operations.stock.waste'));
   }
   if (path === '/refunds') return read ? dashboard && has('reporting.refunds') : pos && has('pos.refund.process');
   if (path === '/payment-corrections') return pos && has('pos.payment.change');
