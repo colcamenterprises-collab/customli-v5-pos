@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {recordTicketClear} from './ticket-journal.mjs';
 
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
@@ -12,18 +13,22 @@ export function migrateClearedTickets(db){
  created_at TEXT NOT NULL, snapshot TEXT NOT NULL, total_minor INTEGER,
  UNIQUE(tenant_id,location_id,actor_id,request_id));
  CREATE INDEX IF NOT EXISTS cleared_ticket_scope_shift ON cleared_ticket_audit(tenant_id,location_id,shift_id,created_at);
+ CREATE TRIGGER IF NOT EXISTS cleared_ticket_no_replace BEFORE INSERT ON cleared_ticket_audit
+ WHEN EXISTS(SELECT 1 FROM cleared_ticket_audit WHERE id=NEW.id OR (tenant_id=NEW.tenant_id AND location_id=NEW.location_id AND actor_id=NEW.actor_id AND request_id=NEW.request_id))
+ BEGIN SELECT RAISE(ABORT,'Cleared ticket audit is immutable'); END;
  CREATE TRIGGER IF NOT EXISTS cleared_ticket_no_update BEFORE UPDATE ON cleared_ticket_audit
  BEGIN SELECT RAISE(ABORT,'Cleared ticket audit is immutable'); END;
  CREATE TRIGGER IF NOT EXISTS cleared_ticket_no_delete BEFORE DELETE ON cleared_ticket_audit
  BEGIN SELECT RAISE(ABORT,'Cleared ticket audit is immutable'); END;`);
 }
-function normalizeSnapshot(s){
- if(!s||!Array.isArray(s.items)||!s.items.length||s.items.length>500)fail(400,'A cleared ticket must contain items');
+export function normalizeSnapshot(s,{allowEmpty=false,requireLineId=false}={}){
+ if(!s||!Array.isArray(s.items)||!allowEmpty&&!s.items.length||s.items.length>500)fail(400,'A cleared ticket must contain items');
  if(!uuid(s.ticketId)||!uuid(s.clientDeviceId))fail(400,'Invalid ticket or device reference');
  if(s.expectedShiftId!==null&&!uuid(s.expectedShiftId))fail(400,'Invalid shift');
  const items=s.items.map(x=>{
   if(!x||!Number.isSafeInteger(x.quantity)||x.quantity<1||x.quantity>10000||!Array.isArray(x.modifiers)||x.modifiers.length>100)fail(400,'Invalid ticket items');
-  return {productId:text(x.productId,100,true),name:text(x.name,300,true),quantity:x.quantity,unitPriceMinor:amount(x.unitPriceMinor),itemDiscountMinor:amount(x.itemDiscountMinor),instructions:text(x.instructions,2000),modifiers:x.modifiers.map(m=>{
+  if((requireLineId||x.lineId!==undefined)&&!uuid(x.lineId))fail(400,'Invalid ticket line reference');
+  return {...(x.lineId!==undefined?{lineId:x.lineId}:{}),productId:text(x.productId,100,true),name:text(x.name,300,true),quantity:x.quantity,unitPriceMinor:amount(x.unitPriceMinor),itemDiscountMinor:amount(x.itemDiscountMinor),instructions:text(x.instructions,2000),modifiers:x.modifiers.map(m=>{
    if(!Number.isSafeInteger(m.quantity)||m.quantity<1||m.quantity>10000)fail(400,'Invalid modifier quantity');
    return {optionId:text(m.optionId,100,true),name:text(m.name,300),quantity:m.quantity,priceMinor:amount(m.priceMinor)};
   })};
@@ -58,14 +63,16 @@ export function handleClearedTickets({db,p,method,b,user,url,res,send,getShift,e
  if(!['Owner','Manager','Cashier'].includes(user.role))fail(403,'POS staff access required');
  if(!uuid(b?.requestId))fail(400,'Invalid capture reference');
  const snapshot=normalizeSnapshot(b.snapshot),encoded=JSON.stringify(snapshot);
+ const previousRequestId=b.previousRequestId??null;if(previousRequestId!==null&&!uuid(previousRequestId))fail(400,'Invalid previous ticket revision');
  db.exec('BEGIN IMMEDIATE');
  try{
-  const existing=db.prepare('SELECT id,snapshot,created_at FROM cleared_ticket_audit WHERE tenant_id=? AND location_id=? AND actor_id=? AND request_id=?').get(scope.tenantId,scope.locationId,user.id,b.requestId);
-  if(existing){if(existing.snapshot!==encoded)fail(409,'Capture reference belongs to a different ticket');db.exec('COMMIT');send(res,200,{id:existing.id,recorded:true,createdAt:existing.created_at});return true;}
+  const existing=db.prepare('SELECT id,snapshot,created_at,device_id,client_device_id FROM cleared_ticket_audit WHERE tenant_id=? AND location_id=? AND actor_id=? AND request_id=?').get(scope.tenantId,scope.locationId,user.id,b.requestId);
+  if(existing){if(existing.snapshot!==encoded||existing.device_id!==(user.device?.id||null)||existing.client_device_id!==snapshot.clientDeviceId)fail(409,'Capture reference belongs to a different ticket');const journal=db.prepare('SELECT request_payload FROM pos_ticket_journal WHERE tenant_id=? AND location_id=? AND actor_id=? AND request_id=?').get(scope.tenantId,scope.locationId,user.id,b.requestId);if(journal&&JSON.parse(journal.request_payload).previousRequestId!==previousRequestId)fail(409,'Capture reference belongs to a different ticket revision');db.exec('COMMIT');send(res,200,{id:existing.id,recorded:true,createdAt:existing.created_at});return true;}
   const shift=getShift();
   if((shift?.id||null)!==snapshot.expectedShiftId)fail(409,'Shift changed. Refresh the shift before clearing this ticket.');
   const id=randomUUID(),createdAt=new Date().toISOString();
   db.prepare(`INSERT INTO cleared_ticket_audit(id,tenant_id,location_id,request_id,ticket_id,actor_id,actor_name,device_id,client_device_id,shift_id,created_at,snapshot,total_minor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,scope.tenantId,scope.locationId,b.requestId,snapshot.ticketId,user.id,user.username||user.id,user.device?.id||null,snapshot.clientDeviceId,shift?.id||null,createdAt,encoded,snapshot.totalMinor);
+  recordTicketClear(db,user,{requestId:b.requestId,snapshot,shiftId:shift?.id||null,previousRequestId},env);
   db.exec('COMMIT');send(res,201,{id,recorded:true,createdAt});return true;
  }catch(e){db.exec('ROLLBACK');throw e;}
 }

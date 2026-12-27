@@ -35,6 +35,7 @@ jobs:
           cp -a dist release-package/dist
           SOURCE_SHA="$(git rev-parse HEAD)"
           printf '%s\n' "$SOURCE_SHA" > release-package/CUSTOMLI_V5_SOURCE_COMMIT
+          python3 scripts/generate-fraud-capability.py release-package
           if find release-package/node_modules -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
             echo 'Unexpected dependency symlink in runtime package' >&2
             exit 1

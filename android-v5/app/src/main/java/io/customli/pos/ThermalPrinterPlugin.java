@@ -136,9 +136,87 @@ public class ThermalPrinterPlugin extends Plugin {
   @PluginMethod public void disconnect(PluginCall call){disconnectInternal();JSObject ret=new JSObject();ret.put("connected",false);call.resolve(ret);}
   @PluginMethod public void getStatus(PluginCall call){JSObject ret=new JSObject();boolean active=socket!=null&&socket.isConnected();BluetoothAdapter a=adapter();ret.put("connected",active);ret.put("bridgeOpen",true);ret.put("bluetoothSupported",a!=null);ret.put("bluetoothEnabled",a!=null&&a.isEnabled());ret.put("permissionGranted",hasBluetoothPermission());ret.put("textToSpeechReady",textToSpeechReady);if(active&&connectedDevice!=null){ret.put("name",connectedDevice.getName()==null?"Bluetooth printer":connectedDevice.getName());ret.put("address",connectedDevice.getAddress());ret.put("connectionMethod",connectionMethod);}call.resolve(ret);}
   @PluginMethod public void speak(PluginCall call){String value=call.getString("text");if(value==null||value.trim().isEmpty()){call.reject("Speech text is required");return;}if(textToSpeech==null||!textToSpeechReady){call.reject("Android text to speech is not ready");return;}String language=call.getString("language","en-US");textToSpeech.setLanguage(language.toLowerCase().startsWith("th")?new Locale("th","TH"):Locale.US);int result=textToSpeech.speak(value,TextToSpeech.QUEUE_FLUSH,null,"customli-pos-order");if(result==TextToSpeech.ERROR){call.reject("Android text to speech could not start");return;}JSObject ret=new JSObject();ret.put("ok",true);call.resolve(ret);}
-  @PluginMethod public void printRaw(PluginCall call){String encoded=call.getString("base64");if(encoded==null||encoded.isEmpty()){call.reject("Print data is required");return;}try{write(call,Base64.decode(encoded,Base64.DEFAULT));}catch(Exception e){call.reject("Print data is invalid",e);}}
+  @PluginMethod public void printRaw(PluginCall call){
+    String encoded=call.getString("base64"),permit=call.getString("printPermit");
+    if(encoded==null||encoded.isEmpty()||encoded.length()>800010||!validId(permit)){call.reject("Authenticated receipt data is required. Update Customli POS and the server together.");return;}
+    final byte[] bytes;
+    try{bytes=Base64.decode(encoded,Base64.DEFAULT);if(!EscPosRasterGuard.allowed(bytes))throw new IOException("Unrecognized receipt format");}
+    catch(Exception e){call.reject("Print data is invalid",e);return;}
+    new Thread(()->{synchronized(printWriteLock){
+      try{
+        BluetoothSocket active=socket;
+        if(active==null||!active.isConnected())throw new IOException("Printer is not connected");
+        org.json.JSONObject body=new org.json.JSONObject().put("permitId",permit).put("digest",hex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)));
+        org.json.JSONObject verified=drawerServer(call,"print-permit",body);
+        if(!verified.optBoolean("permitted",false)||!permit.equals(verified.optString("permitId"))||socket!=active||!active.isConnected())throw new IOException("Receipt authorization unavailable");
+        writeBytes(active,bytes);
+        JSObject result=new JSObject();result.put("ok",true);result.put("connectionMethod",connectionMethod);call.resolve(result);
+      }catch(Exception e){disconnectInternal();call.reject("Receipt not verified or print interrupted. Check the paper before retrying.",e);}
+    }}).start();
+  }
   @PluginMethod public void printTest(PluginCall call){write(call,("\u001b@\u001ba\u0001CUSTOMLI POS\nBLUETOOTH PRINTER TEST\n\u001ba\u0000\nESC/POS DIRECT CONNECTION\n\n\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));}
-  @PluginMethod public void openCashDrawer(PluginCall call){write(call,new byte[]{0x1B,0x70,0x00,0x32,(byte)0xFA});}
+  // Retain legacy bridge name only to explicitly reject unauthorized manual pulses.
+  @PluginMethod public void openCashDrawer(PluginCall call){call.reject("Drawer requires an authorized saved cash event.");}
+  private static boolean validId(String value){return value!=null&&value.matches("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");}
+  private static String hex(byte[] data){StringBuilder s=new StringBuilder();for(byte v:data)s.append(String.format(java.util.Locale.ROOT,"%02x",v&255));return s.toString();}
+  private org.json.JSONObject drawerServer(PluginCall call,String action,org.json.JSONObject data) throws Exception {
+    if(!action.equals("claim")&&!action.equals("report")&&!action.equals("print-permit"))throw new IOException("Unsupported drawer action");
+    String token=call.getString("token"),deviceToken=call.getString("deviceToken"),location=call.getString("locationId"),installation=call.getString("installationId");
+    if(token==null||!token.matches("[A-Za-z0-9_-]{40,100}")||deviceToken==null||!deviceToken.matches("[A-Za-z0-9_-]{40,100}")||location==null||!location.matches("[A-Za-z0-9._:-]{1,100}")||installation==null||!installation.matches("[A-Za-z0-9-]{16,80}"))throw new IOException("Registered POS account and device session required");
+    // Never send a session token to an arbitrary caller-supplied URL.
+    String packageName=getContext().getPackageName();
+    if(!packageName.equals("io.customli.v5pos")&&!packageName.equals("io.customli.v5pos.test"))throw new IOException("Unsupported POS application identity");
+    String api=packageName.endsWith(".test")?"https://customli.io/v5-test/api/":"https://customli.io/v5/api/";
+    javax.net.ssl.HttpsURLConnection conn=(javax.net.ssl.HttpsURLConnection)new java.net.URL(api+"fraud/drawer/"+action).openConnection();
+    conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(6000);conn.setReadTimeout(8000);
+    conn.setRequestMethod("POST");conn.setDoOutput(true);conn.setRequestProperty("Authorization","Bearer "+token);
+    conn.setRequestProperty("Content-Type","application/json");conn.setRequestProperty("Accept","application/json");
+    conn.setRequestProperty("X-Customli-Device-Token",deviceToken);
+    conn.setRequestProperty("X-Customli-Location",location);
+    conn.setRequestProperty("X-Customli-Installation",installation);
+    conn.setRequestProperty("X-Customli-Mode","POS");
+    try{
+      try(OutputStream out=conn.getOutputStream()){out.write(data.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));}
+      if(conn.getResponseCode()!=200)throw new IOException("Server refused drawer or print authorization");
+      try(java.io.InputStream in=conn.getInputStream();java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()){
+        byte[] buf=new byte[1024];int n;
+        while((n=in.read(buf))!=-1){if(out.size()+n>8192)throw new IOException("Invalid authorization response");out.write(buf,0,n);}
+        return new org.json.JSONObject(out.toString("UTF-8"));
+      }
+    }finally{conn.disconnect();}
+  }
+  @PluginMethod public void openAuthorizedDrawer(PluginCall call){
+    final String command=call.getString("commandId");
+    if(!validId(command)){call.reject("Saved cash event authorization is required");return;}
+    new Thread(()->{synchronized(printWriteLock){
+      String claimId=null,delivery="uncertain";
+      try{
+        final BluetoothSocket active=socket;final BluetoothDevice device=connectedDevice;
+        if(active==null||!active.isConnected()||device==null)throw new IOException("Connect the configured drawer printer");
+        final String address=device.getAddress();
+        long started=android.os.SystemClock.elapsedRealtime();
+        org.json.JSONObject claim=drawerServer(call,"claim",new org.json.JSONObject().put("commandId",command).put("printerAddress",address));
+        if(!claim.optBoolean("permitted",false)||!command.equals(claim.optString("commandId"))||!address.equals(claim.optString("printerAddress"))||!validId(claim.optString("claimId")))throw new IOException("Drawer authorization could not be validated");
+        claimId=claim.optString("claimId");
+        if(android.os.SystemClock.elapsedRealtime()-started>12000||socket!=active||connectedDevice!=device||!active.isConnected())throw new IOException("Drawer command became uncertain; do not retry");
+        // One write only; do not resend on socket, API or process failure.
+        OutputStream out=active.getOutputStream();out.write(new byte[]{0x1B,0x70,0x00,0x32,(byte)0xFA});out.flush();
+        delivery="bytes_sent";
+      }catch(Exception ex){disconnectInternal();}
+      if(claimId!=null){
+        try{drawerServer(call,"report",new org.json.JSONObject().put("commandId",command).put("claimId",claimId).put("outcome",delivery));}
+        catch(Exception ignored){/* Unreported consumed claim remains unknown in owner exceptions. */}
+      }
+      JSObject result=new JSObject();result.put("commandStatus",delivery);result.put("physicalMovement","unknown");call.resolve(result);
+    }}).start();
+  }
+  private void writeBytes(BluetoothSocket active,byte[] bytes) throws IOException {
+    OutputStream output=active.getOutputStream();
+    for(int offset=0;offset<bytes.length;offset+=256){
+      output.write(bytes,offset,Math.min(256,bytes.length-offset));output.flush();
+      try{Thread.sleep(24);}catch(InterruptedException error){Thread.currentThread().interrupt();throw new IOException("Printer write interrupted",error);}
+    }
+  }
   private final Object printWriteLock = new Object();
   private void write(PluginCall call, byte[] bytes) {
     new Thread(() -> {
@@ -149,17 +227,7 @@ public class ThermalPrinterPlugin extends Plugin {
             call.reject("Printer is not connected");
             return;
           }
-          OutputStream output = active.getOutputStream();
-          for (int offset = 0; offset < bytes.length; offset += 256) {
-            output.write(bytes, offset, Math.min(256, bytes.length - offset));
-            output.flush();
-            try {
-              Thread.sleep(24);
-            } catch (InterruptedException error) {
-              Thread.currentThread().interrupt();
-              throw new IOException("Printer write interrupted", error);
-            }
-          }
+          writeBytes(active,bytes);
           JSObject result = new JSObject();
           result.put("ok", true);
           result.put("connectionMethod", connectionMethod);

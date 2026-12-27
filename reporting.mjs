@@ -1,3 +1,4 @@
+import {createReviewedStockProjector} from './manual-stock-link-review.mjs';
 import { createGrabSettlementReader } from "./grab-settlement-source.mjs";
 import { randomUUID } from 'node:crypto';
 import {deliveryLedger} from './delivery-fee-reporting.mjs';
@@ -77,7 +78,7 @@ const cents = n => Number(n || 0);
 // Source identity stays distinct from the display subtotal. A single linked ID
 // plus the exact same saved unlinked name/unit can be subtotalled for reading,
 // but never treated as a stock mapping. Multiple linked IDs stay separate.
-const reportSourceKey=(id,name,unit)=>JSON.stringify(id?['id',id,unit]:['unlinked',name,unit]);
+const reportSourceKey=(id,name,unit,reviewedSource)=>JSON.stringify(id?(reviewedSource?['reviewed',id,unit,reviewedSource]:['id',id,unit]):['unlinked',name,unit]);
 function ingredientUsageRows(sourceMap){
  const groups=new Map();
  for(const [key,source] of sourceMap){
@@ -88,15 +89,18 @@ function ingredientUsageRows(sourceMap){
   const first=entries[0].source,linked=entries.filter(e=>e.source.ingredient_id),unlinked=entries.filter(e=>!e.source.ingredient_id);
   const lineQty=new Map();for(const {source} of entries)for(const [lineId,qty] of source.lines)lineQty.set(lineId,qty);
   const linkedQuantity=linked.reduce((n,e)=>n+e.source.quantity_used,0),unlinkedQuantity=unlinked.reduce((n,e)=>n+e.source.quantity_used,0);
-  const source_rows=entries.map(({source})=>({ingredient_id:source.ingredient_id,name:source.name,unit:source.unit,quantity_used:source.quantity_used,items_count:[...source.lines.values()].reduce((n,v)=>n+v,0)}));
-  result.push({id:'ingredient-usage:'+JSON.stringify(entries.map(e=>e.key).sort()),ingredient_id:linked.length===1&&!unlinked.length?linked[0].source.ingredient_id:null,
+  const linkedIds=new Set(linked.map(e=>e.source.ingredient_id)),reviewedQuantity=entries.reduce((n,e)=>n+(e.source.reviewed?e.source.quantity_used:0),0),hasReviewed=entries.some(e=>e.source.reviewed);
+  const source_rows=entries.map(({source})=>({ingredient_id:source.ingredient_id,name:source.name,unit:source.unit,quantity_used:source.quantity_used,items_count:[...source.lines.values()].reduce((n,v)=>n+v,0),...(source.reviewed?{original_ingredient_id:null,original_name:source.reviewedSource,review_event_ids:[...source.reviewEvents].slice(0,20),review_event_count:source.reviewEvents.size}: {})}));
+  result.push({id:'ingredient-usage:'+JSON.stringify(entries.map(e=>e.key).sort()),ingredient_id:linkedIds.size===1&&!unlinked.length?linked[0].source.ingredient_id:null,
    name:first.name,unit:first.unit,quantity_used:linkedQuantity+unlinkedQuantity,items_count:[...lineQty.values()].reduce((n,v)=>n+v,0),
-   identity_status:linked.length&&unlinked.length?'mixed':linked.length?(distinct?'linked_distinct':'linked'):'unlinked',
-   linked_quantity_used:linkedQuantity,unlinked_quantity_used:unlinkedQuantity,source_rows});
+   identity_status:linked.length&&unlinked.length?'mixed':linked.length?(distinct?'linked_distinct':hasReviewed?'reviewed':'linked'):'unlinked',
+   linked_quantity_used:linkedQuantity,unlinked_quantity_used:unlinkedQuantity,...(hasReviewed?{reviewed_quantity_used:reviewedQuantity}:{}),source_rows});
  }
  for(const entries of groups.values()){
-  if(entries.filter(e=>e.source.ingredient_id).length>1){for(const e of entries)row([e],true);}
-  else row(entries);
+  if(new Set(entries.filter(e=>e.source.ingredient_id).map(e=>e.source.ingredient_id)).size>1){
+   const identities=new Map();for(const e of entries){const id=e.source.ingredient_id??null,list=identities.get(id)||[];list.push(e);identities.set(id,list);}
+   for(const group of identities.values())row(group,true);
+  }else row(entries);
  }
  return result.sort((a,b)=>a.name.localeCompare(b.name)||a.unit.localeCompare(b.unit)||a.id.localeCompare(b.id));
 }
@@ -221,7 +225,8 @@ export function handleReporting(url, method, res, db, user) {
     const costJoin=hasCostSnapshots?'LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=oi.id':'';
     const saleLines=rows(db,`SELECT oi.id,oi.product_id,oi.name,COALESCE(oi.category,'Category unavailable') AS category,oi.quantity,COALESCE((SELECT SUM(r.quantity) FROM refunds r WHERE r.item_id=oi.id),0) AS refunded_quantity,${costColumns} FROM order_items oi JOIN orders o ON o.id=oi.order_id ${costJoin} WHERE ${completed} ORDER BY o.created_at,oi.id`,args);
     const costByItem=new Map(),ingredientMap=new Map();
-    let uncostedLines=0,stockIncompleteLines=0,quantityIncompleteLines=0,unlinkedLines=0,snapshotIncompleteLines=0,refundedUnits=0;
+    let uncostedLines=0,stockIncompleteLines=0,quantityIncompleteLines=0,unlinkedLines=0,snapshotIncompleteLines=0,refundedUnits=0,reviewedLines=0;
+    const projector=type==='ingredients'?createReviewedStockProjector(db):null;
     for(const line of saleLines){
       const key=[line.product_id||'',line.name,line.category].join('|'),item=costByItem.get(key)||{known_cogs_minor:0,cogs_complete:true};
       const netQty=Math.max(0,Number(line.quantity||0)-Number(line.refunded_quantity||0));
@@ -233,7 +238,8 @@ export function handleReporting(url, method, res, db, user) {
       const soldQty=Number(line.quantity||0);
       refundedUnits+=soldQty-netQty;
       let components=[];
-      try{components=JSON.parse(line.components_json||'[]');if(!Array.isArray(components))components=[];}catch{}
+      try{if(projector){const projected=projector(line.id,line.components_json||'[]');components=projected.components;if(projected.reviewed.length)reviewedLines++;}
+       else {components=JSON.parse(line.components_json||'[]');if(!Array.isArray(components))components=[];}}catch{components=[];}
       const perLine=new Map();let physicalLines=0,quantityIncomplete=false,unlinked=false;
       const snapshotIncomplete=!line.complete;
       for(const c of components){
@@ -246,13 +252,16 @@ export function handleReporting(url, method, res, db, user) {
         if(!name||!['g','ml','each'].includes(unit)||!Number.isFinite(amount)||amount<0&&c.line_type!=='modifier'){quantityIncomplete=true;continue;}
         const ingredient_id=typeof c.ingredient_id==='string'&&c.ingredient_id.trim()?c.ingredient_id:null;
         if(!ingredient_id)unlinked=true;
-        const key=reportSourceKey(ingredient_id,name,unit),entry=perLine.get(key)||{ingredient_id,name,unit,quantity_used:0};
+        const reviewed=typeof c.stock_review_event_id==='string',reviewedSource=reviewed?String(c.source_name||name):null;
+        const key=reportSourceKey(ingredient_id,name,unit,reviewedSource),entry=perLine.get(key)||{ingredient_id,name,unit,quantity_used:0,reviewed,reviewedSource,reviewEvents:new Set()};
+        if(reviewed)entry.reviewEvents.add(c.stock_review_event_id);
         entry.name=name;entry.quantity_used+=amount;perLine.set(key,entry);
       }
       for(const [key,component] of perLine){
         // A deduction cannot offset a different stock ID, even if names match.
         if(component.quantity_used < -1e-6){quantityIncomplete=true;continue;}
-        const entry=ingredientMap.get(key)||{...component,quantity_used:0,lines:new Map()};
+        const entry=ingredientMap.get(key)||{...component,quantity_used:0,lines:new Map(),reviewEvents:new Set()};
+        for(const id of component.reviewEvents)entry.reviewEvents.add(id);
         entry.name=component.name;entry.quantity_used+=Math.max(0,component.quantity_used)*soldQty;entry.lines.set(line.id,soldQty);ingredientMap.set(key,entry);
       }
       quantityIncomplete=quantityIncomplete||!physicalLines;
@@ -276,7 +285,7 @@ export function handleReporting(url, method, res, db, user) {
     if(p.endsWith('/export')) {
       const map={channels:{columns:['name','orders','gross_sales','delivery_fee','delivery_fee_refunds','discounts','refunds','net_sales'],rows:channelSummary.map(c=>({...c,gross_sales:c.gross_sales/100,delivery_fee:(c.delivery_fee_minor||0)/100,delivery_fee_refunds:(c.delivery_fee_refund_minor||0)/100,discounts:c.discounts/100,refunds:c.refunds/100,net_sales:c.net_sales/100}))},transactions:{columns:['receipt_number','created_at','shift_id','channel_id','partner_reference','partner_item_discount','partner_order_discount','status','payment_method','subtotal','delivery_fee_minor','discount_total','refund_total','total'],rows:orders.map(o=>({...o,subtotal:o.subtotal/100,delivery_fee_minor:o.delivery_fee_minor/100,discount_total:o.discount_total/100,partner_item_discount:(o.partner_item_discount||0)/100,partner_order_discount:(o.partner_order_discount||0)/100,refund_total:o.refund_total/100,total:(o.total-o.discount_total-o.refund_total)/100}))},
       items:{columns:['product_id','name','category','gross_quantity','refunded_quantity','net_quantity','cogs_minor','known_cogs_minor','cogs_complete','gross_revenue','discount_allocated','refunded_value','net_revenue'],rows:itemRows.map(i=>({...i,cogs_minor:i.cogs_minor===null?'':i.cogs_minor/100,known_cogs_minor:i.known_cogs_minor/100,gross_revenue:i.gross_revenue/100,discount_allocated:i.discount_allocated/100,refunded_value:i.refunded_value/100,net_revenue:i.net_revenue/100}))},
-      ingredients:{columns:['ingredient_id','name','quantity_used','unit','items_count','identity_status','linked_quantity_used','unlinked_quantity_used','source_rows_json'],rows:ingredientRows.map(r=>({...r,source_rows_json:JSON.stringify(r.source_rows)}))},
+      ingredients:{columns:['ingredient_id','name','quantity_used','unit','items_count','identity_status','linked_quantity_used','unlinked_quantity_used','reviewed_quantity_used','source_rows_json'],rows:ingredientRows.map(r=>({...r,source_rows_json:JSON.stringify(r.source_rows)}))},
       discounts:{columns:['receipt_number','created_at','amount','reason','related_products','staff','approver'],rows:discounts.map(d=>({...d,amount:d.amount/100}))},
       refunds:{columns:['receipt_number','created_at','product_name','quantity','amount','reason','approver','payment_method'],rows:refunds.map(r=>({...r,amount:r.amount/100}))},
       payments:{columns:['method','count','payment_total','refund_adjustments'],rows:Object.entries(paymentTotals).map(([method,v])=>({method,count:v.count,payment_total:(v.total||0)/100,refund_adjustments:(v.refunds||0)/100}))},
@@ -293,7 +302,7 @@ export function handleReporting(url, method, res, db, user) {
     else if(type==='payments') data={methods:paymentTotals,corrections:rows(db,`SELECT pc.*,o.receipt_number FROM payment_corrections pc JOIN orders o ON o.id=pc.order_id WHERE ${filter.shiftId?'o.shift_id=?':filter.shiftBasis?'o.shift_id IN (SELECT id FROM shifts WHERE opened_at>=? AND opened_at<?)':'pc.created_at>=? AND pc.created_at<?'} ORDER BY pc.created_at DESC`,args)};
     else data=shiftRows;
     if(type==='ingredients'){
-      headers(res,200,{filter,data,usage_coverage:{sale_lines:saleLines.length,incomplete_lines:stockIncompleteLines,unlinked_lines:unlinkedLines,quantity_incomplete_lines:quantityIncompleteLines,snapshot_incomplete_lines:snapshotIncompleteLines,refunded_units_included:refundedUnits,basis:'sale_time_recipe_estimate'}});
+      headers(res,200,{filter,data,usage_coverage:{sale_lines:saleLines.length,incomplete_lines:stockIncompleteLines,unlinked_lines:unlinkedLines,quantity_incomplete_lines:quantityIncompleteLines,snapshot_incomplete_lines:snapshotIncompleteLines,...(reviewedLines?{reviewed_lines:reviewedLines}:{}),refunded_units_included:refundedUnits,basis:'sale_time_recipe_estimate'}});
     }else headers(res,200,{filter,data});
     return true;
   } catch(e) { headers(res,e.status||500,{message:e.status?e.message:'Reports could not be loaded. Refresh and try again.'}); return true; }

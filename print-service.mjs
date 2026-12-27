@@ -1,3 +1,4 @@
+import {registerNativePrintPermit} from './drawer-control.mjs';
 import {paymentRequest} from './print-payments.mjs';
 import {randomUUID,randomBytes} from 'node:crypto';
 import {audit,createDocuments,defaults,enqueuePrint,fail,hash,location,now,purposes,resolvePacking,sampleOrder,simplePacking,templates,validatePackingRule,validateTemplate,readPrintPolicy,validatePrintPolicy,receiptTemplateVersion,activeCustomerReceipt,publicCustomerReceipt,pinCurrentCustomerReceipt,activateCustomerReceipt,defaultPrintTemplate} from './print-model.mjs';
@@ -187,7 +188,8 @@ export async function printRoute({db,p,method,b,user,res,send,getOrder}){
   try{
    const document=JSON.parse(job.snapshot);document.template={...document.template,width};
    const bytes=await encodeDocument(document,{language:'escpos',transport:'bluetooth',width,height:0,dpi:203,media:'continuous'},assetsFor(db,document,loc));
-   return send(res,200,{job:{id:job.id,lease,orderId:job.order_id,receiptNumber:document.order.receipt_number,purpose:job.purpose,base64:bytes.toString('base64')}});
+   const printPermit=registerNativePrintPermit(db,user,bytes);
+   return send(res,200,{job:{id:job.id,lease,orderId:job.order_id,receiptNumber:document.order.receipt_number,purpose:job.purpose,base64:bytes.toString('base64'),...(printPermit?{printPermit}:{})}});
   }catch(error){db.prepare("UPDATE native_auto_jobs SET status='uncertain' WHERE id=?").run(job.id);throw error;}
  }
  if((p==='/print/native-receipt'||p==='/print/native-test')&&post){
@@ -213,7 +215,8 @@ export async function printRoute({db,p,method,b,user,res,send,getOrder}){
   const bytes=await encodeDocument(document,{language:'escpos',transport:'bluetooth',width:paperWidth,height:0,dpi:203,media:'continuous'},assetsFor(db,document,loc));
   if(bytes.length>600000)fail(422,'Receipt is too large for the printer.');
   audit(db,loc,user.id,'native.payload.prepared',{receiptId:orderId,width:paperWidth,bytes:bytes.length});
-  return send(res,200,{format:'escpos',base64:bytes.toString('base64'),bytes:bytes.length,receiptNumber:o.receipt_number,templateId:t.id,templateVersion:t.version,paperWidth,purpose,printed:false});
+  const printPermit=registerNativePrintPermit(db,user,bytes);
+  return send(res,200,{format:'escpos',base64:bytes.toString('base64'),bytes:bytes.length,receiptNumber:o.receipt_number,templateId:t.id,templateVersion:t.version,paperWidth,purpose,printed:false,...(printPermit?{printPermit}:{})});
  }
  if(p==='/print/policy'&&method==='GET')return send(res,200,readPrintPolicy(db,loc));
  if(p==='/print/policy'&&post){owner(user);const config=validatePrintPolicy(b,db,loc);db.prepare('INSERT INTO print_policies(location_id,config,updated_at,actor_id) VALUES(?,?,?,?) ON CONFLICT(location_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at,actor_id=excluded.actor_id').run(loc,JSON.stringify(config),now(),user.id);audit(db,loc,user.id,'policy.updated',config);return send(res,200,config);}

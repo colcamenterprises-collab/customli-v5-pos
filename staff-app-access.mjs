@@ -1,6 +1,6 @@
 const salePermissions = ['pos.order.create', 'pos.payment.process'];
 const reportPermissions = new Map([
-  ['overview', 'sales'], ['channels', 'sales'], ['items', 'items'], ['transactions', 'transactions'],
+  ['overview', 'sales'], ['channels', 'sales'], ['items', 'items'], ['modifiers','items'], ['ingredients','items'], ['transactions', 'transactions'],
   ['discounts', 'discounts'], ['refunds', 'refunds'], ['payments', 'payments'], ['shifts', 'shifts'],
 ]);
 
@@ -34,7 +34,9 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   }
   if (['/partners/intake/checkout','/partners/intake/claim','/partners/intake/release'].includes(path)) return pos && mode==='POS' && salePermissions.every(has) && (path.endsWith('/checkout') ? read : method==='POST');
   if (path==='/delivery-charge-refunds'||path==='/delivery-charge-refunds/status') return pos && mode==='POS' && has('pos.refund.process') && (path.endsWith('/status')?read:method==='POST');
-  if (path === '/cleared-tickets') return method === 'POST' && pos && has('pos.order.create');
+  if (['/cleared-tickets','/ticket-journal','/ticket-journal/status'].includes(path)) return method === 'POST' && pos && has('pos.order.create');
+  if (path === '/fraud/drawer/print-permit') return method==='POST' && pos;
+  if (['/fraud/drawer/claim','/fraud/drawer/report'].includes(path)) return method==='POST' && pos && (has('pos.order.create')||has('pos.cash.manage'));
   if (path === '/orders' && method === 'POST') {
     if (!pos || !salePermissions.every(has)) return false;
     const discounted = body?.discountId || body?.membership?.offerId || body?.partnerOrderDiscountMinor ||
@@ -48,6 +50,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path === '/shift') return (pos && has('pos.order.create')) || (dashboard && (has('reporting.shifts') || ['operations.closing.reconcile', 'operations.closing.checklist', 'operations.stock.count', 'operations.stock.requisition'].some(has)));
   if (path.startsWith('/daily-close/shift/')) return read && dashboard && ['operations.closing.reconcile','operations.stock.count','operations.stock.requisition'].some(has);
   if (path === '/shift/open') return pos && has('pos.shift.open');
+  if (path === '/shift/cash-movements') return pos && mode==='POS' && has('pos.cash.manage') && (read || method==='POST');
   if (path === '/shift/close') {
     return pos && has('pos.shift.close') && (!body?.movements?.length || has('pos.cash.manage'));
   }
