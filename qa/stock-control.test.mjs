@@ -5,7 +5,7 @@ import {migrateFoodModel} from '../food-model.mjs';
 import {migrateMenuAdmin,handleMenuAdmin} from '../menu-admin.mjs';
 import {migratePurchasing} from '../purchasing.mjs';
 import {migrateRecipeCosting,handleRecipeCosting} from '../recipe-costing.mjs';
-import {migrateStockControl,handleStockControl,stockVariance} from '../stock-control.mjs';
+import {migrateStockControl,handleStockControl,stockVariance,readShiftClosingWaste,recordShiftClosingWaste,verifyShiftClosingWasteReplay,shiftCloseWasteEnabled} from '../stock-control.mjs';
 import {migrateShiftReconciliation} from '../shift-reconciliation.mjs';
 import {toBase,purchasePackBase,variance,suggestPurchase,consumptionFromSnapshots} from '../stock-math.mjs';
 import {migrateSaleCosts,snapshotSaleCost} from '../sales-costs.mjs';
@@ -769,4 +769,75 @@ test('closing receipt projection proves frozen unit, refuses legacy unknown or c
   assert.equal(db.prepare("SELECT count(*) n FROM stock_receipts").get().n,1);
   assert.equal(db.prepare("SELECT SUM(quantity_base) n FROM stock_movements").get().n,2000);
  }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
+
+const wasteEnv={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one',V5_SHIFT_CLOSE_WASTE_SCOPE:'a/one',V5_FRAUD_FINANCE_SCOPE:'a/one',V5_FRAUD_FINANCE_CURRENCY:'THB'};
+const wasteUser={id:'cashier',role:'Cashier',tenantId:'a',device:{id:'device',tenantId:'a',locationId:'one',mode:'POS'},permissions:new Set(['applications.pos','pos.shift.close','operations.stock.waste'])};
+function setupWaste(){
+ const db=fixture();db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a';");
+ assert.equal(call(db,'/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+ return db;
+}
+function wasteTx(db,fn){db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}}
+test('shift-close wastage default off and exact device, permission and active shift scope',()=>{
+ const db=setupWaste(),get=(u=wasteUser,id='shift',env=wasteEnv)=>readShiftClosingWaste(db,u,id,env);
+ assert.deepEqual(get(wasteUser,'not-found',{}),{enabled:false});
+ assert.throws(()=>get(wasteUser,'shift',{...wasteEnv,V5_SHIFT_CLOSE_WASTE_SCOPE:'a/other'}),e=>e.status===503);
+ assert.throws(()=>get({...wasteUser,tenantId:'b'}),e=>e.status===403);
+ assert.throws(()=>get({...wasteUser,device:{...wasteUser.device,locationId:'other'}}),e=>e.status===403);
+ assert.throws(()=>get({...wasteUser,permissions:new Set(['applications.pos','pos.shift.close'])}),e=>e.status===403);
+ assert.throws(()=>get({...wasteUser,role:'Manager',permissions:undefined}),e=>e.status===403);
+ const view=get();assert.deepEqual(view.items.map(r=>({...r})),[{itemId:'beef',name:'Beef',baseUnit:'g'},{itemId:'roll',name:'Roll',baseUnit:'each'}]);assert.deepEqual(view.recorded,[]);
+ assert.equal(Object.hasOwn(view,'expected'),false);assert.equal(JSON.stringify(view).includes('pack_cost'),false);
+ db.exec("UPDATE shifts SET tenant_id='b'");assert.throws(()=>get(),e=>e.status===404);
+ db.exec("UPDATE shifts SET tenant_id='a',closed_at='2026-11-21T00:00:00Z'");assert.throws(()=>get(),e=>e.status===409);db.close();
+});
+test('shift-close wastage evidence and stale review, atomic real movements, exact replay, no inferred stock',()=>{
+ const db=setupWaste(),get=()=>readShiftClosingWaste(db,wasteUser,'shift',wasteEnv),record=db.prepare("SELECT * FROM shifts WHERE id='shift'").get(),base={requestId:'close-0001',shiftId:'shift'},original=get();
+ const existing=call(db,'/movements','POST',{kind:'waste',itemId:'beef',quantity:100,unit:'g',reason:'Prep trim',shiftId:'shift',idempotencyKey:'already-1'});assert.equal(existing.status,201);
+ const unassigned=call(db,'/movements','POST',{kind:'waste',itemId:'roll',quantity:1,unit:'each',reason:'Unassigned',idempotencyKey:'not-assigned'});assert.equal(unassigned.status,201);
+ const latest=get();assert.equal(latest.recorded.length,1);assert.equal(latest.recorded[0].baseUnit,'g');assert.equal(latest.recorded[0].quantityBase,100);assert.equal(latest.recorded[0].reason,'Prep trim');assert.notEqual(latest.fingerprint,original.fingerprint);
+ const submit=(p,fn=()=>{})=>wasteTx(db,()=>{const x=recordShiftClosingWaste(db,wasteUser,record,{...base,closingWaste:p},wasteEnv);fn();return x});
+ const none={decision:'none',entries:[],fingerprint:latest.fingerprint};
+ assert.throws(()=>submit({...none,fingerprint:original.fingerprint}),e=>e.status===409);
+ assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'beef',quantity:100,unit:'g',reason:'Prep trim'}]}),e=>e.status===409);
+ assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'roll',quantity:1.5,unit:'each',reason:'test'}]}),e=>e.status===400);
+ assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'beef',quantity:10,unit:'ml',reason:'test'}]}),e=>e.status===400);
+ const additional={...none,decision:'additional',entries:[{itemId:'beef',quantity:50,unit:'g',reason:'Dropped after prep'},{itemId:'roll',quantity:2,unit:'each',reason:'Burnt'}]};
+ assert.throws(()=>submit(additional,()=>{throw Error('cash close failed')}),/cash close failed/);
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,2);assert.equal(db.prepare('SELECT count(*) n FROM stock_shift_waste_closures').get().n,0);
+ const saved=submit(additional,()=>db.exec("UPDATE shifts SET closed_at='2026-11-21T00:00:00Z' WHERE id='shift'"));
+ assert.equal(saved.recorded.length,2);assert.equal(db.prepare("SELECT sum(quantity_base) n FROM stock_movements WHERE shift_id='shift' AND item_id='beef'").get().n,150);
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_shift_waste_closures').get().n,1);
+ assert.equal(JSON.parse(db.prepare('SELECT previous_entries_json FROM stock_shift_waste_closures').get().previous_entries_json).length,1);
+ const closed=db.prepare("SELECT * FROM shifts WHERE id='shift'").get();
+ db.exec("INSERT INTO shifts(id,opened_at,opening_cash,tenant_id) VALUES('next','2026-11-22T00:00:00Z',0,'a')");
+ assert.doesNotThrow(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,{...base,closingWaste:additional},wasteEnv));
+ assert.doesNotThrow(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,{...base,closingWaste:additional},{...wasteEnv,V5_SHIFT_CLOSE_WASTE_SCOPE:''}));
+ assert.throws(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,{...base,closingWaste:none},wasteEnv),e=>e.status===409);
+ assert.throws(()=>verifyShiftClosingWasteReplay(db,wasteUser,closed,base,wasteEnv),e=>e.status===400);
+ assert.equal(db.prepare("SELECT closed_at FROM shifts WHERE id='next'").get().closed_at,null);assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,4);
+ assert.throws(()=>db.exec("DELETE FROM stock_shift_waste_closures"),/Immutable/);assert.throws(()=>db.exec("UPDATE stock_shift_waste_closures SET decision='none'"),/Immutable/);db.close();
+});
+test('explicit no additional wastage retained without movement and legacy units shown unverified',()=>{
+ const db=setupWaste(),get=()=>readShiftClosingWaste(db,wasteUser,'shift',wasteEnv);
+ const r=call(db,'/movements','POST',{kind:'waste',itemId:'beef',quantity:100,unit:'g',reason:'Trim',shiftId:'shift',idempotencyKey:'legacy'});assert.equal(r.status,201);
+ db.prepare("UPDATE stock_audit SET next_json=json_remove(next_json,'$.baseUnit','$.itemName') WHERE entity='movement' AND entity_id=?").run(r.body.movement.id);
+ assert.equal(get().recorded[0].baseUnit,null);assert.equal(get().recorded[0].unitBasis,'unverified');
+ const record=db.prepare("SELECT * FROM shifts WHERE id='shift'").get(),b={requestId:'close-none',shiftId:'shift',closingWaste:{decision:'none',entries:[],fingerprint:get().fingerprint}};
+ assert.throws(()=>wasteTx(db,()=>recordShiftClosingWaste(db,wasteUser,record,{requestId:'close-none',shiftId:'shift'},wasteEnv)),e=>e.status===400);
+ assert.throws(()=>wasteTx(db,()=>recordShiftClosingWaste(db,wasteUser,record,b,{})),e=>e.status===409);
+ wasteTx(db,()=>recordShiftClosingWaste(db,wasteUser,record,b,wasteEnv));
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,1);assert.equal(db.prepare('SELECT decision FROM stock_shift_waste_closures').get().decision,'none');db.close();
+});
+test('shift close wastage requests enforce POS and explicit grant',async()=>{
+ const {permitsStaffRequest}=await import('../staff-app-access.mjs');
+ const permits=(permissions,mode,method,path,body)=>permitsStaffRequest({permissions:new Set(permissions),mode,method,path,body});
+ const all=['applications.pos','pos.shift.close','operations.stock.waste'];
+ assert.equal(permits(all,'POS','GET','/shift/closing-waste'),true);
+ assert.equal(permits(all,'POS','POST','/shift/close',{closingWaste:{decision:'none'}}),true);
+ assert.equal(permits(all.slice(0,2),'POS','GET','/shift/closing-waste'),false);
+ assert.equal(permits(all.slice(0,2),'POS','POST','/shift/close',{closingWaste:{decision:'none'}}),false);
+ assert.equal(permits(all,'KDS','GET','/shift/closing-waste'),false);
+ assert.equal(permits(all.slice(0,2),'POS','POST','/shift/close',{}),true);
 });

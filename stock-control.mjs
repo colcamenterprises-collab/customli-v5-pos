@@ -104,6 +104,87 @@ function finalizeClosingPurchases(db,s,user,count){
  audit(db,s,user,'closing_purchase_declaration',count.shift_id,'finalized',{revision:draft.revision},{countId:count.id,fingerprint:draft.receipt_fingerprint});
 }
 
+
+/* POS last-chance wastage: explicit independent confirmation, no expected stock values. */
+export function shiftCloseWasteEnabled(env=process.env){
+ const tenant=env.PLATFORM_TENANT_ID,location=env.PLATFORM_LOCATION_ID,configured=env.V5_SHIFT_CLOSE_WASTE_SCOPE;
+ if(!configured)return false;
+ if(!tenant||!location||configured!==tenant+'/'+location||env.V5_FRAUD_FINANCE_SCOPE!==configured||env.V5_FRAUD_FINANCE_CURRENCY!=='THB')fail(503,'Shift-close wastage requires its exact compatible financial scope.');
+ return true;
+}
+function wasteCloseScope(user,env=process.env){
+ const tenant=env.PLATFORM_TENANT_ID,location=env.PLATFORM_LOCATION_ID,d=user?.device;
+ if(!tenant||!location||user?.tenantId!==tenant||!user.id||d?.tenantId!==tenant||d?.locationId!==location||d?.mode!=='POS'||!d.id||!['Owner','Manager','Cashier'].includes(user.role))fail(403,'Use an authorised POS at this restaurant.');
+ if(user.permissions? !['applications.pos','pos.shift.close','operations.stock.waste'].every(p=>user.permissions.has(p)):user.role!=='Owner')fail(403,'Shift-close wastage is not assigned to your account.');
+ return {tenant,location};
+}
+function liveWasteShift(db,s,id){
+ if(typeof id!=='string'||!id)fail(400,'Original active shift is required.');
+ const record=closingShift(db,s,id);
+ if(record.tenant_id!==s.tenant||record.closed_at||db.prepare('SELECT COUNT(*) n FROM shifts WHERE closed_at IS NULL').get().n!==1)fail(409,'Original scoped shift is no longer open.');
+ return record;
+}
+function wasteCloseProjection(db,s,record){
+ const cfg=db.prepare('SELECT model FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location);
+ if(!cfg||cfg.model==='disabled')fail(409,'Ask the owner to enable stock control before closing with wastage.');
+ const sc=catalogueScope(db,s,'i.');
+ const items=db.prepare('SELECT i.id itemId,i.name,i.base_unit baseUnit FROM food_ingredients i WHERE i.active=1 AND i.base_unit IN (\'each\',\'g\',\'ml\') AND '+sc.sql+' ORDER BY i.id').all(...sc.args);
+ const raw=db.prepare(`SELECT m.id,m.item_id,m.quantity_base,m.reason,m.created_at,i.name,a.id proof_id,a.next_json proof_json
+  FROM stock_movements m LEFT JOIN food_ingredients i ON i.id=m.item_id AND ${sc.sql}
+  LEFT JOIN stock_audit a ON a.tenant_id=m.tenant_id AND a.location_id=m.location_id AND a.entity='movement' AND a.entity_id=m.id AND a.action='recorded'
+  WHERE m.tenant_id=? AND m.location_id=? AND m.shift_id=? AND m.kind='waste' ORDER BY m.id,a.id`).all(...sc.args,s.tenant,s.location,record.id);
+ const seen=new Set(),recorded=[];
+ for(const r of raw){if(!r.name||seen.has(r.id))fail(409,'Existing wastage requires owner review.');seen.add(r.id);
+  let proof=null;try{if(r.proof_json)proof=JSON.parse(r.proof_json)}catch{fail(409,'Existing wastage requires owner review.')}
+  const known=proof&&proof.kind==='waste'&&proof.base===r.quantity_base&&['each','g','ml'].includes(proof.baseUnit)&&typeof proof.itemName==='string'&&proof.itemName.trim();
+  recorded.push({movementId:r.id,itemId:r.item_id,name:known?proof.itemName:r.name,nameBasis:known?'recorded':'current',quantityBase:r.quantity_base,baseUnit:known?proof.baseUnit:null,unitBasis:known?'recorded':'unverified',reason:r.reason,recordedAt:r.created_at});
+ }
+ return {enabled:true,shiftId:record.id,items,recorded,fingerprint:digest({items,recorded})};
+}
+export function readShiftClosingWaste(db,user,shiftId,env=process.env){
+ if(!shiftCloseWasteEnabled(env))return {enabled:false};
+ const s=wasteCloseScope(user,env);return wasteCloseProjection(db,s,liveWasteShift(db,s,shiftId));
+}
+function wasteClosePayload(b){
+ if(!b||typeof b!=='object'||typeof b.fingerprint!=='string'||!/^[a-f0-9]{64}$/.test(b.fingerprint)||!['none','additional'].includes(b.decision)||!Array.isArray(b.entries)||b.entries.length>100||b.decision==='none'&&b.entries.length||b.decision==='additional'&&!b.entries.length)fail(400,'Confirm whether additional wastage occurred.');
+ const entries=b.entries.map(e=>{
+  if(!e||typeof e.itemId!=='string'||!e.itemId||e.itemId.length>200||typeof e.quantity!=='number'||!Number.isFinite(e.quantity)||e.quantity<=0||e.quantity>1e9||!['each','g','ml'].includes(e.unit)||typeof e.reason!=='string'||!e.reason.trim()||e.reason.trim().length>500)fail(400,'Enter the actual wasted item, quantity, unit and reason.');
+  return {itemId:e.itemId,quantity:e.quantity,unit:e.unit,reason:e.reason.trim()};
+ });
+ return {fingerprint:b.fingerprint,decision:b.decision,entries};
+}
+/* Called only within the existing shift-close BEGIN IMMEDIATE transaction. */
+export function recordShiftClosingWaste(db,user,record,b,env=process.env){
+ if(!shiftCloseWasteEnabled(env)){if(Object.hasOwn(b,'closingWaste'))fail(409,'Shift-close wastage is no longer enabled; refresh the shift report.');return null;}
+ const s=wasteCloseScope(user,env),shift=liveWasteShift(db,s,record.id),requestId=b.requestId;
+ if(b.shiftId!==shift.id||typeof requestId!=='string'||!/^[A-Za-z0-9_.:-]{8,100}$/.test(requestId))fail(409,'Original shift close request is required.');
+ const payload=wasteClosePayload(b.closingWaste),view=wasteCloseProjection(db,s,shift);
+ if(payload.fingerprint!==view.fingerprint)fail(409,'Recorded wastage has changed. Review the latest wastage and confirm again.');
+ const seen=new Set(),lines=payload.entries.map(e=>{
+  const product=item(db,s,e.itemId),base=e.quantity;
+  if(product.base_unit!==e.unit||e.unit==='each'&&!Number.isSafeInteger(base))fail(400,'Use the current recorded base unit and a valid quantity.');
+  const token=JSON.stringify([e.itemId,base,e.reason.toLowerCase()]);if(seen.has(token)||view.recorded.some(r=>r.itemId===e.itemId&&r.quantityBase===base&&r.reason.trim().toLowerCase()===e.reason.toLowerCase()))fail(409,'This wastage is already listed; enter only missed events with a distinct reason.');seen.add(token);
+  return {...e,name:product.name,quantityBase:base,baseUnit:e.unit};
+ });
+ const at=now(),recordedLines=[];
+ for(const [index,line] of lines.entries()){const id=randomUUID(),ref='pos-close-waste:'+requestId+':'+index;
+  db.prepare('INSERT INTO stock_movements VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,shift.id,line.itemId,'waste',line.quantityBase,ref,user.id,line.reason,at);
+  audit(db,s,user,'movement',id,'recorded',null,{kind:'waste',base:line.quantityBase,ref,reason:line.reason,baseUnit:line.baseUnit,itemName:line.name,shiftId:shift.id,deviceId:user.device.id});
+  recordedLines.push({...line,movementId:id});
+ }
+ db.prepare('INSERT INTO stock_shift_waste_closures VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(s.tenant,s.location,shift.id,requestId,user.id,user.device.id,digest(payload),payload.fingerprint,payload.decision,JSON.stringify(view.recorded),JSON.stringify(recordedLines),at);
+ audit(db,s,user,'shift_waste_closure',shift.id,'confirmed',null,{decision:payload.decision,requestId,fingerprint:payload.fingerprint,deviceId:user.device.id,movementIds:recordedLines.map(r=>r.movementId)});
+ return {decision:payload.decision,recorded:recordedLines};
+}
+/* Called for a verified finance-close replay, even if the feature has since been disabled. */
+export function verifyShiftClosingWasteReplay(db,user,record,b,env=process.env){
+ const tenant=env.PLATFORM_TENANT_ID,location=env.PLATFORM_LOCATION_ID;
+ const row=tenant&&location?db.prepare('SELECT * FROM stock_shift_waste_closures WHERE tenant_id=? AND location_id=? AND shift_id=?').get(tenant,location,record.id):null;
+ if(!row){if(Object.hasOwn(b,'closingWaste'))fail(409,'Original shift-close wastage confirmation is unavailable.');return;}
+ wasteCloseScope(user,env);
+ if(row.actor_id!==user.id||row.device_id!==user.device.id||row.request_id!==b.requestId||row.payload_hash!==digest(wasteClosePayload(b.closingWaste)))fail(409,'Shift close request already used with different wastage.');
+}
+
 function nightlySnapshot(db,s){
  const scope=catalogueScope(db,s,'i.');
  const rows=db.prepare('SELECT i.*,p.count_unit,h.placeholder AS count_placeholder FROM stock_item_policies p JOIN food_ingredients i ON i.id=p.item_id LEFT JOIN stock_count_hints h ON h.tenant_id=p.tenant_id AND h.location_id=p.location_id AND h.item_id=p.item_id WHERE p.tenant_id=? AND p.location_id=? AND p.count_enabled=1 AND i.active=1 AND '+scope.sql+' ORDER BY p.sort_order,i.name COLLATE NOCASE,i.id').all(s.tenant,s.location,...scope.args);
@@ -183,7 +264,10 @@ export function migrateStockControl(db){migrateDailyCloseArchives(db);
  if(!db.prepare('PRAGMA table_info(stock_counts)').all().some(column=>column.name==='nightly_snapshot_json'))db.exec('ALTER TABLE stock_counts ADD COLUMN nightly_snapshot_json TEXT');
  if(!db.prepare('PRAGMA table_info(stock_requisition_items)').all().some(column=>column.name==='pack_snapshot_json'))db.exec('ALTER TABLE stock_requisition_items ADD COLUMN pack_snapshot_json TEXT');
  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS stock_requisitions_request_key ON stock_requisitions(tenant_id,location_id,request_key) WHERE request_key IS NOT NULL');
- db.exec(`CREATE TABLE IF NOT EXISTS stock_closing_purchase_policies(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),revision INTEGER NOT NULL,actor_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id));
+ db.exec(`CREATE TABLE IF NOT EXISTS stock_shift_waste_closures(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),request_id TEXT NOT NULL,actor_id TEXT NOT NULL,device_id TEXT NOT NULL,payload_hash TEXT NOT NULL,recorded_fingerprint TEXT NOT NULL,decision TEXT NOT NULL CHECK(decision IN('none','additional')),previous_entries_json TEXT NOT NULL,added_entries_json TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id,shift_id),UNIQUE(tenant_id,location_id,request_id));
+ CREATE TRIGGER IF NOT EXISTS stock_shift_waste_closure_no_update BEFORE UPDATE ON stock_shift_waste_closures BEGIN SELECT RAISE(ABORT,'Immutable shift wastage confirmation'); END;
+ CREATE TRIGGER IF NOT EXISTS stock_shift_waste_closure_no_delete BEFORE DELETE ON stock_shift_waste_closures BEGIN SELECT RAISE(ABORT,'Immutable shift wastage confirmation'); END;
+ CREATE TABLE IF NOT EXISTS stock_closing_purchase_policies(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),revision INTEGER NOT NULL,actor_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id));
  CREATE TABLE IF NOT EXISTS stock_closing_purchase_declarations(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),status TEXT NOT NULL CHECK(status IN('draft','finalized')),revision INTEGER NOT NULL,decision TEXT NOT NULL CHECK(decision IN('none','additional')),entries_json TEXT NOT NULL,receipts_json TEXT NOT NULL,receipt_fingerprint TEXT NOT NULL,unassigned_count INTEGER NOT NULL,actor_id TEXT NOT NULL,confirmed_at TEXT NOT NULL,count_id TEXT REFERENCES stock_counts(id),finalized_at TEXT,PRIMARY KEY(tenant_id,location_id,shift_id));
  CREATE TRIGGER IF NOT EXISTS stock_closing_purchase_finalized_immutable BEFORE UPDATE ON stock_closing_purchase_declarations WHEN OLD.status='finalized' BEGIN SELECT RAISE(ABORT,'Finalized closing purchase declaration is immutable'); END;
  CREATE TRIGGER IF NOT EXISTS stock_closing_purchase_finalized_retain BEFORE DELETE ON stock_closing_purchase_declarations WHEN OLD.status='finalized' BEGIN SELECT RAISE(ABORT,'Finalized closing purchase declaration must be retained'); END;`);
@@ -319,7 +403,7 @@ export function handleStockControl(url,method,res,db,user,body){
   }
   if(p[0]==='movements'){
    if(method==='GET'){requirePermission(user,'operations.stock.history');return respond(res,200,{movements:db.prepare('SELECT * FROM stock_movements WHERE tenant_id=? AND location_id=? ORDER BY created_at DESC LIMIT 300').all(s.tenant,s.location)})}
-   if(method==='POST'){const kind=text(b.kind,20);if(!['waste','addition','reduction'].includes(kind))fail(400,'Choose a stock movement.');requirePermission(user,kind==='waste'?'operations.stock.waste':'operations.stock.adjust');const row=item(db,s,b.itemId),base=toBase(row,b.quantity,b.unit),ref=text(b.idempotencyKey,120),reason=text(b.reason,500);if(!base||!ref||!reason)fail(400,'Enter quantity, reason and a request identifier.');if(b.shiftId)shift(db,b.shiftId);const prior=db.prepare('SELECT * FROM stock_movements WHERE tenant_id=? AND location_id=? AND source_ref=? AND item_id=? AND kind=?').get(s.tenant,s.location,ref,row.id,kind);if(prior){if(prior.quantity_base!==base||prior.reason!==reason||prior.shift_id!==(b.shiftId||null))fail(409,'A different stock movement already uses this request identifier.');return respond(res,200,{movement:prior})}const id=randomUUID(),at=now();transaction(db,()=>{db.prepare('INSERT INTO stock_movements VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,b.shiftId||null,row.id,kind,base,ref,user.id,reason,at);audit(db,s,user,'movement',id,'recorded',null,{kind,base,ref,reason})});return respond(res,201,{movement:db.prepare('SELECT * FROM stock_movements WHERE id=?').get(id)})}
+   if(method==='POST'){const kind=text(b.kind,20);if(!['waste','addition','reduction'].includes(kind))fail(400,'Choose a stock movement.');requirePermission(user,kind==='waste'?'operations.stock.waste':'operations.stock.adjust');const row=item(db,s,b.itemId),base=toBase(row,b.quantity,b.unit),ref=text(b.idempotencyKey,120),reason=text(b.reason,500);if(!base||!ref||!reason||ref.startsWith('pos-close-waste:'))fail(400,'Enter quantity, reason and a request identifier.');if(b.shiftId)shift(db,b.shiftId);const prior=db.prepare('SELECT * FROM stock_movements WHERE tenant_id=? AND location_id=? AND source_ref=? AND item_id=? AND kind=?').get(s.tenant,s.location,ref,row.id,kind);if(prior){if(prior.quantity_base!==base||prior.reason!==reason||prior.shift_id!==(b.shiftId||null))fail(409,'A different stock movement already uses this request identifier.');return respond(res,200,{movement:prior})}const id=randomUUID(),at=now();transaction(db,()=>{if(kind==='waste'&&b.shiftId&&shiftCloseWasteEnabled())liveWasteShift(db,s,b.shiftId);db.prepare('INSERT INTO stock_movements VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,b.shiftId||null,row.id,kind,base,ref,user.id,reason,at);audit(db,s,user,'movement',id,'recorded',null,{kind,base,ref,reason,baseUnit:row.base_unit,itemName:row.name,shiftId:b.shiftId||null})});return respond(res,201,{movement:db.prepare('SELECT * FROM stock_movements WHERE id=?').get(id)})}
   }
   if(p[0]==='requisitions'){
    if(!allowed(user,'operations.stock.requisition')&&!allowed(user,'operations.stock.approve'))fail(403,'Purchasing access is required.');

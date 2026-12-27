@@ -1,0 +1,9 @@
+.root{display:grid;gap:8px;text-align:left}
+.root h3,.root h4,.root p{margin:0}
+.recorded{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.recorded li{display:flex;flex-wrap:wrap;gap:4px 12px;justify-content:space-between;border-bottom:1px solid #e3e8e4;padding:6px 0;overflow-wrap:anywhere}
+.choices{display:flex;flex-wrap:wrap;gap:8px}.choices button[aria-pressed=true]{outline:2px solid currentColor;font-weight:700}
+.line{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,.9fr);gap:8px;align-items:end}
+.line label{min-width:0}.line label:nth-child(3){grid-column:1/-1}.line button{justify-self:start}
+.confirm{display:flex!important;align-items:center;gap:8px}.confirm input{width:auto!important;min-width:20px}
+@media(max-width:450px){.line{grid-template-columns:minmax(0,1fr)}}
