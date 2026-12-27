@@ -77,6 +77,12 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
   if (path.startsWith('/stock-control')) {
     const parts = path.slice('/stock-control/'.length).split('/');
     const resource = parts[0], action = parts[2];
+    if(resource==='closing-purchases'){
+      if(!dashboard||mode==='KDS')return false;
+      if(parts[1]==='settings'&&parts.length===2)return (method==='GET'||method==='PUT')&&has('operations.stock.configure');
+      if(parts[1]&&parts.length===3&&action==='history')return read&&(has('operations.stock.history')||has('operations.closing.financial'));
+      return !!parts[1]&&parts.length===2&&(method==='GET'||method==='PUT')&&has('operations.stock.count');
+    }
     if (resource === 'shift' && read) return (pos || dashboard) && has('operations.closing.checklist');
     if (resource === 'purchases' && read) return (pos || dashboard) &&
       (has('operations.stock.purchase') || has('operations.stock.receive'));

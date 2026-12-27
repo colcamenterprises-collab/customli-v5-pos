@@ -653,3 +653,120 @@ test('receiving checks scoped requisition parent before writing stock',()=>{
  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,0);
  assert.equal(db.prepare('SELECT count(*) n FROM stock_receipts').get().n,0);db.close();
 });
+
+test('closing purchases feature is exact-scope default off and preserves ordinary stock settings',()=>{
+ const db=fixture(),staff={id:'cook',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;
+ try{
+  process.env.PLATFORM_TENANT_ID='a';process.env.PLATFORM_LOCATION_ID='one';
+  assert.deepEqual(call(db,'/closing-purchases/unknown','GET',{},staff).body,{enabled:false});
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0},staff).status,403);
+  assert.equal(call(db,'/closing-purchases/unknown','GET',{}, {id:'manager',role:'Manager',tenantId:'a',device:{locationId:'one'}}).status,403);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,409);
+  assert.equal(call(db,'/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+  const original=db.prepare("SELECT * FROM stock_settings WHERE tenant_id='a' AND location_id='one'").get();
+  assert.equal(call(db,'/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'shift',countUnit:'kg'}).status,200);
+  if(!db.prepare('PRAGMA table_info(food_ingredients)').all().some(c=>c.name==='tenant_id'))db.exec('ALTER TABLE food_ingredients ADD COLUMN tenant_id TEXT');
+  db.exec("UPDATE food_ingredients SET tenant_id='foreign'");
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,409);
+  db.exec("UPDATE food_ingredients SET tenant_id='a'");
+  assert.deepEqual(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).body,{enabled:1,revision:1});
+  assert.deepEqual(db.prepare("SELECT * FROM stock_settings WHERE tenant_id='a' AND location_id='one'").get(),original);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:false,expectedRevision:0}).status,409);
+  assert.equal(call(db,'/closing-purchases/unknown','GET',{},staff).status,404);
+  assert.equal(call(db,'/closing-purchases/shift','GET',{},staff).status,409);
+ }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
+test('closing purchase declaration preserves actual receipts, manual evidence and physical count on stale confirmation',()=>{
+ const db=fixture(),staff={id:'cook',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;
+ try{
+  process.env.PLATFORM_TENANT_ID='a';process.env.PLATFORM_LOCATION_ID='one';
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-21T00:00:00Z' WHERE id='shift';");
+  assert.equal(call(db,'/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+  assert.equal(call(db,'/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'shift',countUnit:'kg'}).status,200);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,200);
+  const path='/closing-purchases/shift',get=()=>call(db,path,'GET',{},staff);
+  assert.equal(get().body.projectionStatus,'available');assert.deepEqual(get().body.receipts,[]);
+  const receive=(key,quantity,rejected,shiftId)=>{const p=call(db,'/purchases','POST',{idempotencyKey:key+'buy',lines:[{itemId:'beef',quantity:quantity+rejected,unit:'kg',totalPriceMinor:12500}]});assert.equal(p.status,201);const pp='/purchases/'+p.body.purchase.id,line=call(db,pp).body.lines[0];const r=call(db,pp+'/receive','POST',{lineId:line.id,usableQuantity:quantity,rejectedQuantity:rejected,unit:'kg',idempotencyKey:key,shiftId});assert.equal(r.status,201);return r.body.receipt};
+  const initial=receive('first',2,1,'shift');const unassigned=receive('unknown',1,0,null);
+  db.prepare('UPDATE stock_receipts SET received_at=? WHERE id=?').run('2026-11-20T03:00:00Z',unassigned.id);
+  const view=get().body;assert.deepEqual(view.receipts,[{receiptId:initial.id,itemId:'beef',name:'Beef',quantityBase:2000,baseUnit:'g',unitBasis:'recorded'}]);assert.equal(view.unassignedCount,1);
+  const count=call(db,'/counts','POST',{shiftId:'shift'},staff).body.count,countPath='/counts/'+count.id;
+  assert.equal(call(db,countPath+'/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:2}]},staff).status,200);
+  assert.equal(call(db,countPath+'/submit','POST',{mode:'manual'},staff).status,409);
+  const movementCount=db.prepare('SELECT count(*) n FROM stock_movements').get().n;
+  const declared=call(db,path,'PUT',{expectedRevision:0,fingerprint:view.fingerprint,decision:'additional',entries:[{itemId:'beef',quantity:1,unit:'kg'}]},staff);
+  assert.equal(declared.status,200);assert.equal(declared.body.declaration.entries[0].quantityBase,1000);assert.equal(declared.body.declaration.status,'draft');
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,movementCount);
+  const late=receive('late',1,0,'shift');assert.equal(call(db,countPath+'/submit','POST',{mode:'manual'},staff).status,409);
+  const stale=get().body;assert.notEqual(stale.fingerprint,view.fingerprint);assert.equal(stale.declaration.entries[0].quantityBase,1000);
+  assert.equal(call(db,countPath+'?shiftId=shift','GET',{},staff).body.entries[0].quantity_base,2000);
+  assert.equal(call(db,path,'PUT',{expectedRevision:1,fingerprint:view.fingerprint,decision:'none',entries:[]},staff).status,409);
+  assert.equal(call(db,path,'PUT',{expectedRevision:1,fingerprint:stale.fingerprint,decision:'none',entries:[]},staff).status,200);
+  assert.equal(call(db,countPath+'/submit','POST',{mode:'manual'},staff).status,200);
+  assert.equal(call(db,countPath+'/submit','POST',{mode:'manual'},staff).status,200);
+  const saved=call(db,path+'/history').body.declaration;assert.equal(saved.status,'finalized');assert.equal(saved.countId,count.id);assert.equal(saved.decision,'none');assert.deepEqual(new Set(saved.receipts.map(r=>r.receiptId)),new Set([initial.id,late.id]));assert.equal(saved.unassignedCount,1);
+  assert.equal(call(db,path+'/history','GET',{},staff).status,403);
+  assert.equal(call(db,path,'PUT',{expectedRevision:2,fingerprint:stale.fingerprint,decision:'none',entries:[]},staff).status,409);
+  assert.throws(()=>db.prepare("UPDATE stock_closing_purchase_declarations SET decision='additional' WHERE shift_id='shift'").run(),/immutable/);
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_closing_purchase_declarations').get().n,1);
+  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,movementCount+1);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:false,expectedRevision:1}).status,200);
+  assert.deepEqual(call(db,path+'/history').body.declaration,saved);
+  assert.deepEqual(get().body,{enabled:false});
+ }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
+test('closing purchases route permits only scoped Dashboard grants',async()=>{
+ const {permitsStaffRequest}=await import('../staff-app-access.mjs');
+ const permits=(permissions,mode,method,path)=>permitsStaffRequest({permissions:new Set(permissions),mode,method,path});
+ const staff=['applications.dashboard','operations.stock.count'];
+ assert.equal(permits(staff,undefined,'GET','/stock-control/closing-purchases/shift'),true);
+ assert.equal(permits(staff,undefined,'PUT','/stock-control/closing-purchases/shift'),true);
+ assert.equal(permits(staff,'POS','GET','/stock-control/closing-purchases/shift'),false);
+ assert.equal(permits(['applications.pos','operations.stock.count'],'POS','GET','/stock-control/closing-purchases/shift'),false);
+ assert.equal(permits(staff,undefined,'PUT','/stock-control/closing-purchases/settings'),false);
+ assert.equal(permits(['applications.dashboard','operations.stock.configure'],undefined,'PUT','/stock-control/closing-purchases/settings'),true);
+ assert.equal(permits(staff,undefined,'GET','/stock-control/closing-purchases/shift/history'),false);
+ assert.equal(permits(['applications.dashboard','operations.closing.financial'],undefined,'GET','/stock-control/closing-purchases/shift/history'),true);
+});
+
+test('closing receipt projection proves frozen unit, refuses legacy unknown or changed dimension and preserves exact replay',()=>{
+ const db=fixture(),staff={id:'cook',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;
+ try{
+  process.env.PLATFORM_TENANT_ID='a';process.env.PLATFORM_LOCATION_ID='one';
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-21T00:00:00Z' WHERE id='shift'; UPDATE food_ingredients SET pack_quantity=2,pack_cost_minor=12500 WHERE id='beef';");
+  assert.equal(call(db,'/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+  assert.equal(call(db,'/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'shift',countUnit:'kg'}).status,200);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,200);
+  const req=call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual',idempotencyKey:'r'}).body.id,path='/requisitions/'+req;
+  assert.equal(call(db,path+'/items','PUT',{items:[{itemId:'beef',quantity:2,unit:'purchase'}]}).status,200);
+  assert.equal(call(db,path+'/submit','POST').status,200);
+  const buy=key=>{const p=call(db,'/purchases','POST',{requisitionId:req,idempotencyKey:key,lines:[{itemId:'beef',quantity:1,unit:'purchase',totalPriceMinor:12500}]});assert.equal(p.status,201);const url='/purchases/'+p.body.purchase.id,lineId=call(db,url).body.lines[0].id;return {url:url+'/receive',payload:{lineId,usableQuantity:1,unit:'purchase',shiftId:'shift',idempotencyKey:key+'-receipt'}}};
+  const first=buy('first'),second=buy('second');
+  db.exec("UPDATE food_ingredients SET pack_quantity=3,name='Current catalogue name' WHERE id='beef'");
+  const r=call(db,first.url,'POST',first.payload);assert.equal(r.status,201);
+  const get=()=>call(db,'/closing-purchases/shift','GET',{},staff).body;
+  const proof=get();assert.equal(proof.projectionStatus,'available');assert.deepEqual(proof.receipts,[{receiptId:r.body.receipt.id,itemId:'beef',name:'Beef',quantityBase:2000,baseUnit:'g',unitBasis:'recorded'}]);
+  const audit=db.prepare("SELECT id,next_json FROM stock_audit WHERE entity='receipt' AND entity_id=?").get(r.body.receipt.id);
+  db.exec("UPDATE food_ingredients SET base_unit='ml',pack_unit='L',pack_quantity=3 WHERE id='beef'");
+  assert.equal(call(db,first.url,'POST',first.payload).status,200);
+  assert.equal(call(db,second.url,'POST',second.payload).status,409);
+  let changed=get();assert.equal(changed.projectionStatus,'unavailable');assert.equal(changed.fingerprint,null);assert.deepEqual(changed.receipts,[]);assert.equal(changed.needsReview[0].reason,'catalogue_unit_changed');
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_receipts").get().n,1);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_movements").get().n,1);
+  db.exec("UPDATE food_ingredients SET base_unit='g',pack_unit='kg',pack_quantity=4 WHERE id='beef'");
+  assert.equal(get().fingerprint,proof.fingerprint);
+  db.prepare("UPDATE stock_audit SET next_json=json_remove(next_json,'$.receiptBaseUnit','$.receiptItemName') WHERE id=?").run(audit.id);
+  const legacy=get();assert.equal(legacy.projectionStatus,'unavailable');assert.equal(legacy.fingerprint,null);assert.equal(legacy.needsReview[0].reason,'legacy_unit_unverified');assert.equal(legacy.receipts.length,0);
+  assert.equal(call(db,'/closing-purchases/shift','PUT',{expectedRevision:0,fingerprint:null,decision:'none',entries:[]},staff).status,409);
+  db.prepare('UPDATE stock_audit SET next_json=? WHERE id=?').run(audit.next_json,audit.id);
+  assert.equal(get().fingerprint,proof.fingerprint);
+  db.prepare("UPDATE stock_audit SET next_json=json_set(next_json,'$.usable',999) WHERE id=?").run(audit.id);
+  assert.equal(get().needsReview[0].reason,'receipt_proof_conflict');
+  assert.equal(call(db,first.url,'POST',first.payload).status,409);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_receipts").get().n,1);
+  assert.equal(db.prepare("SELECT SUM(quantity_base) n FROM stock_movements").get().n,2000);
+ }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
