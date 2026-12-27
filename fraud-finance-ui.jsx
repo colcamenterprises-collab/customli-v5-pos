@@ -48,7 +48,7 @@ export function FraudFinanceSettings({request,onClose,toast}){
 // account installation reference, not proof of registered physical hardware.
 let volatileBrowserReference;
 export function fraudFinanceHeaders(path,location){
- if(!location||!['/orders','/shift/open','/shift/close','/shift/cash-movements','/payment-corrections','/fraud-finance/policy'].includes(path))return {};
+ if(!location||!['/orders','/shift/open','/shift/close','/shift/closing-waste','/shift/cash-movements','/payment-corrections','/fraud-finance/policy'].includes(path.startsWith('/shift/closing-waste?')?'/shift/closing-waste':path))return {};
  let ref;
  try{
   const nativeLocation=sessionStorage.getItem('customli-location-id'),installation=sessionStorage.getItem('customli-installation-id');
