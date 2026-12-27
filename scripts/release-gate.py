@@ -34,6 +34,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','--test','qa/cleared-ticket-client.test.mjs')
  run('node','--test','qa/closing-waste-client.test.mjs')
  run('node','--test','qa/purchasing-authority-reference.test.mjs')
+ run('node','--test','qa/intelligence-closure-queue.test.mjs')
  run('node','qa/shift-submitted.e2e.mjs',env={**os.environ,'SHIFT_QA_DIST':'test-dist','SHIFT_QA_ASSET_PREFIX':'/v5-test','SHIFT_QA_NATIVE':'0'})
  run('node','qa/cleared-tickets.http.test.mjs')
  run('node','qa/cleared-tickets.e2e.mjs')
