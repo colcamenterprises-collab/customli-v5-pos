@@ -597,3 +597,59 @@ test('manual requisition rejects conflicting count/request key and explicit disa
  assert.equal(call(db,path+'/submit','POST').status,409);assert.equal(call(db,path).body.requisition.status,'draft');
  assert.equal(call(db,path+'/items','PUT',{items:[]}).status,200);assert.equal(call(db,path+'/submit','POST').status,200);assert.equal(call(db,path+'/submit','POST').status,200);db.close();
 });
+
+test('receipt uses frozen linked pack, exact scope and durable hash without duplicating inventory or sale COGS',()=>{
+ const db=fixture(),buyer={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'one'}};
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;
+ try{
+  process.env.PLATFORM_TENANT_ID='a';process.env.PLATFORM_LOCATION_ID='one';
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; INSERT INTO shifts(id,opened_at,opening_cash,tenant_id) VALUES('next','2026-11-21T00:00:00Z',0,'a'),('foreign','2026-11-21T00:00:00Z',0,'b'); UPDATE food_ingredients SET pack_quantity=2,pack_cost_minor=12500 WHERE id='beef';");
+  db.exec("DROP TABLE order_item_cost_snapshots; INSERT INTO orders VALUES('sale','2026-11-20T01:00:00Z','paid'); INSERT INTO order_items VALUES('line','sale');");migrateSaleCosts(db);
+  db.prepare("INSERT INTO order_item_cost_snapshots(order_item_id,recipe_id,recipe_name,per_item_cost_minor,total_cost_minor,quantity,complete,reason,components_json,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run('line','recipe','Recipe',1000,2000,2,1,'','[]','2026-11-20T01:00:00Z');
+  const beforeSale=db.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='line'").get();
+  const requisition=call(db,'/requisitions','POST',{shiftId:'shift',idempotencyKey:'r',mode:'manual'},buyer);assert.equal(requisition.status,201);const path='/requisitions/'+requisition.body.id;
+  assert.equal(call(db,path+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'},{itemId:'roll',quantity:1,unit:'purchase'}]},buyer).status,200);
+  assert.equal(call(db,path+'/submit','POST',{},buyer).status,200);
+  db.exec("UPDATE food_ingredients SET pack_quantity=3,pack_cost_minor=99999 WHERE id='beef'");
+  const p=call(db,'/purchases','POST',{requisitionId:requisition.body.id,idempotencyKey:'buy',lines:[{itemId:'beef',quantity:1,unit:'purchase',totalPriceMinor:12500},{itemId:'roll',quantity:1,unit:'purchase',totalPriceMinor:12000}]},buyer);assert.equal(p.status,201);const purchase='/purchases/'+p.body.purchase.id;
+  const lines=call(db,purchase,'GET',{},buyer).body.lines,beef=lines.find(x=>x.item_id==='beef'),roll=lines.find(x=>x.item_id==='roll');assert.equal(beef.purchased_base,2000);
+  const b={lineId:beef.id,usableQuantity:1,unit:'purchase',idempotencyKey:'receipt',shiftId:'next'};
+  const r=call(db,purchase+'/receive','POST',b,buyer);assert.equal(r.status,201);assert.equal(r.body.receipt.usable_base,2000);
+  assert.equal(call(db,purchase+'/receive','POST',b,buyer).status,200);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,shiftId:'shift'},buyer).status,409);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,shiftId:'foreign'},buyer).status,404);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,usableQuantity:.5},buyer).status,409);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,lineId:roll.id},buyer).status,409);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,notes:'changed'},buyer).status,409);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_movements WHERE kind='receipt'").get().n,1);
+  assert.equal(db.prepare("SELECT SUM(quantity_base) n FROM stock_movements WHERE kind='receipt'").get().n,2000);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_receipts").get().n,1);
+  assert.deepEqual(db.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='line'").get(),beforeSale);
+  const frozen=call(db,path,'GET',{},buyer).body.items.find(x=>x.item_id==='beef');assert.deepEqual([frozen.pack_quantity,frozen.pack_cost_minor,frozen.requested_base],[2,12500,2000]);
+  assert.equal(db.prepare("SELECT pack_cost_minor FROM food_ingredients WHERE id='beef'").get().pack_cost_minor,18750);
+  // Only the disposable test database emulates a pre-hash legacy receipt.
+  db.prepare("UPDATE stock_audit SET next_json=json_remove(next_json,'$.receiptRequestHash','$.shiftId') WHERE entity='receipt' AND entity_id=?").run(r.body.receipt.id);
+  assert.equal(call(db,purchase+'/receive','POST',b,buyer).status,200);
+  assert.equal(call(db,purchase+'/receive','POST',{...b,shiftId:'shift'},buyer).status,409);
+  const rejected={lineId:roll.id,usableQuantity:0,rejectedQuantity:12,unit:'each',idempotencyKey:'rejected'};
+  const rr=call(db,purchase+'/receive','POST',rejected,buyer);assert.equal(rr.status,201);assert.equal(call(db,purchase+'/receive','POST',rejected,buyer).status,200);
+  assert.equal(call(db,purchase+'/receive','POST',{...rejected,shiftId:'next'},buyer).status,409);
+  db.prepare("UPDATE stock_audit SET next_json=json_remove(next_json,'$.receiptRequestHash','$.shiftId') WHERE entity='receipt' AND entity_id=?").run(rr.body.receipt.id);
+  assert.equal(call(db,purchase+'/receive','POST',rejected,buyer).status,200);
+  assert.equal(call(db,purchase+'/receive','POST',{...rejected,shiftId:'next'},buyer).status,409);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_receipts").get().n,2);
+  assert.equal(db.prepare("SELECT count(*) n FROM stock_movements WHERE kind='receipt'").get().n,1);
+  assert.deepEqual(db.prepare("SELECT * FROM order_item_cost_snapshots WHERE order_item_id='line'").get(),beforeSale);
+ }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
+test('receiving checks scoped requisition parent before writing stock',()=>{
+ const db=fixture();
+ const id=call(db,'/requisitions','POST',{shiftId:'shift',idempotencyKey:'req',mode:'manual'}).body.id,path='/requisitions/'+id;
+ assert.equal(call(db,path+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'}]}).status,200);
+ assert.equal(call(db,path+'/submit','POST').status,200);
+ const p=call(db,'/purchases','POST',{requisitionId:id,idempotencyKey:'buy',lines:[{itemId:'beef',quantity:1,unit:'purchase',totalPriceMinor:10000}]});assert.equal(p.status,201);const purchase='/purchases/'+p.body.purchase.id,lineId=call(db,purchase).body.lines[0].id;
+ db.prepare("UPDATE stock_requisitions SET tenant_id='foreign' WHERE id=?").run(id);
+ assert.equal(call(db,purchase+'/receive','POST',{lineId,usableQuantity:1,unit:'purchase',idempotencyKey:'ignored',shiftId:'shift'}).status,409);
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,0);
+ assert.equal(db.prepare('SELECT count(*) n FROM stock_receipts').get().n,0);db.close();
+});
