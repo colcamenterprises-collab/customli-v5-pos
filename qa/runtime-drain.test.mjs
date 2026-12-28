@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {once} from 'node:events';
+import {DatabaseSync} from 'node:sqlite';
+import {createRuntimeDrain} from '../runtime-drain.mjs';
+const watchdog=setTimeout(()=>{throw new Error('Runtime drain fixture timed out')},10000);
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function gate(){let open;const wait=new Promise(r=>{open=r});return {open,wait};}
+const db=new DatabaseSync(':memory:');
+db.exec('CREATE TABLE synthetic_payments(tenant TEXT,key TEXT,amount INTEGER,PRIMARY KEY(tenant,key))');
+const ready=gate(),payment=gate(),background=gate(),backgroundStarted=gate();
+let calls=0,workerCalls=0,drained=false;
+const runtime=createRuntimeDrain({enabled:true});
+const server=http.createServer(runtime.wrap(async(req,res)=>{
+ const tenant=req.url.slice(1);calls++;if(calls===2)ready.open();await payment.wait;
+ db.prepare('INSERT OR IGNORE INTO synthetic_payments VALUES(?,?,?)').run(tenant,'same-key',100);
+ if(!res.destroyed)res.end('paid');
+}));
+server.listen(0,'127.0.0.1');await once(server,'listening');
+runtime.periodic(async()=>{workerCalls++;backgroundStarted.open();await background.wait;},5);
+const url='http://127.0.0.1:'+server.address().port;
+const a=fetch(url+'/tenant-a');
+const b=http.get(url+'/tenant-b',()=>{});b.on('error',()=>{});
+await ready.wait;await backgroundStarted.wait;b.destroy();
+const closing=runtime.begin(server).then(()=>{drained=true});
+await delay(25);
+assert.equal(drained,false);assert.equal(runtime.state().draining,true);
+assert.equal(workerCalls,1);assert.equal(calls,2);assert.equal(db.prepare('SELECT count(*) AS n FROM synthetic_payments').get().n,0);
+await assert.rejects(fetch(url+'/tenant-c'));
+payment.open();assert.equal(await (await a).text(),'paid');
+await delay(20);assert.equal(drained,false,'inflight background prevents drain completion');
+assert.equal(db.prepare('SELECT count(*) AS n FROM synthetic_payments').get().n,2);
+assert.equal(db.prepare('SELECT sum(amount) AS n FROM synthetic_payments').get().n,200);
+background.open();await closing;assert.deepEqual(runtime.state(),{draining:true,active:0,listenerClosed:true});
+assert.equal(workerCalls,1,'no new periodic work after drain');
+await runtime.begin(server);assert.equal(calls,2);
+db.close();
+console.log('PASS listener drain, admitted tenant writes, disconnected-client handler, background quiescence, reject fresh traffic, idempotent drain');
+const off=createRuntimeDrain();const h=()=>{};assert.equal(off.wrap(h),h);assert.deepEqual(off.state(),{draining:false,active:0,listenerClosed:false});
+console.log('PASS default-off handler identity');
+
+clearTimeout(watchdog);
