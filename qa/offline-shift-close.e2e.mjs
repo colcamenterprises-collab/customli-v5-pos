@@ -17,12 +17,20 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const base='http://127.0.0.1:'+server.address().port;
 const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH||undefined,args:['--no-sandbox','--disable-dev-shm-usage']});
 const shiftId='same-shift';
+// Playwright waitForFunction treats an async predicate's Promise as truthy before
+// it resolves. Await actual IDB reads (and server observations) in Node instead.
+async function until(predicate,label,timeout=25000){
+ const deadline=Date.now()+timeout;
+ do{if(await predicate())return;await new Promise(r=>setTimeout(r,100));}while(Date.now()<deadline);
+ assert.fail(label);
+}
+const savedRows=page=>page.evaluate(async()=>{const db=await new Promise((res,rej)=>{const r=indexedDB.open('customli-native-v1',1);r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});try{return await new Promise((res,rej)=>{const r=db.transaction('commands','readonly').objectStore('commands').getAll();r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});}finally{db.close();}});
 async function verify(initialState){
  const context=await browser.newContext({viewport:{width:834,height:850}});
- let shift={id:shiftId,opened_at:'2026-12-21T11:00:00Z',opening_cash:0},allowed=false,closeCalls=0,attempts=0;const orders=new Map();
+ let shift={id:shiftId,opened_at:'2026-12-21T11:00:00Z',opening_cash:0},allowed=false,closeCalls=0,attempts=0,acceptedCalls=0;const orders=new Map();let releaseResponse;const responseGate=new Promise(resolve=>{releaseResponse=resolve});
  try{
   await context.addInitScript(()=>{sessionStorage.setItem('customli-platform-session','fixture-owner');sessionStorage.setItem('customli-device-id','fixture-pos');sessionStorage.setItem('customli-location-id','fixture-location');});
-  await context.route('**/api/**',route=>{
+  await context.route('**/api/**',async route=>{
    const request=route.request(), p=new URL(request.url()).pathname;
    const json=(data,status=200)=>route.fulfill({status,json:data});
    if(p.endsWith('/me'))return json({id:'fixture-owner',username:'Owner',role:'Owner',device:{id:'fixture-pos',mode:'POS'}});
@@ -31,6 +39,7 @@ async function verify(initialState){
    if(p.endsWith('/orders')&&request.method()==='POST'){
     attempts++;const body=request.postDataJSON();assert.equal(body.expectedShiftId,shiftId);assert.equal(body.idempotencyKey,'offline-payment');
     if(!allowed)return json({message:'Temporarily unavailable'},503);
+    acceptedCalls++;await responseGate; // Keep acknowledgement deliberately in flight.
     if(!orders.has(body.idempotencyKey))orders.set(body.idempotencyKey,{id:'recorded-order',receipt_number:1,total:13750,items:[]});
     return json(orders.get(body.idempotencyKey));
    }
@@ -59,9 +68,16 @@ async function verify(initialState){
   await page.getByRole('heading',{name:'Saved payments'}).waitFor();
   assert.equal(closeCalls,0,'Unsynchronized paid order must block close');
   assert.equal(orders.size,0);
+  const assertRetained=async()=>{const rows=await savedRows(page);assert.equal(rows.length,1);assert.equal(rows[0].body.idempotencyKey,'offline-payment');assert.equal(rows[0].body.expectedShiftId,shiftId);};
+  await assertRetained();
   allowed=true;
   await page.evaluate(()=>window.dispatchEvent(new Event('online')));
-  await page.waitForFunction(async()=>{const db=await new Promise((res,rej)=>{const r=indexedDB.open('customli-native-v1',1);r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});try{return await new Promise((res,rej)=>{const r=db.transaction('commands','readonly').objectStore('commands').count();r.onsuccess=()=>res(r.result===0);r.onerror=()=>rej(r.error);});}finally{db.close();}},{},{timeout:20000});
+  await until(()=>acceptedCalls>0,'Saved payment never reached the available server');
+  assert.equal(orders.size,0,'Fixture has not yet acknowledged the payment');
+  await assertRetained(); // Do not discard the payment while response is outstanding.
+  releaseResponse();
+  await until(async()=>(await savedRows(page)).length===0,'Saved payment not acknowledged');
+  assert.equal(acceptedCalls,1,'One available-server replay required');
   assert.equal(orders.size,1);
   assert(attempts>=1);
   await page.getByRole('button',{name:'Refresh',exact:true}).click();
@@ -73,6 +89,6 @@ async function verify(initialState){
   assert.equal(closeCalls,1);
   assert.equal(orders.size,1);
   console.log('PASS native '+initialState+' payment blocks close; same idempotency key acknowledged exactly once; closing count preserved and close resumes');
- }finally{await context.close();}
+ }finally{releaseResponse();await context.close();}
 }
 try{await verify('pending');await verify('needs_attention')}finally{await browser.close();await new Promise(resolve=>server.close(resolve))}
