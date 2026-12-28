@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {webPaymentScope} from '../web-payment.mjs';
+const account={id:'a',tenantId:'t',printLocationVerified:true,device:null};
+const scope=(overrides={},location='l',browser='browser')=>webPaymentScope('/v5-test/api',{...account,...overrides},location,browser);
+const original=scope();assert(original);
+assert(!scope({printLocationVerified:false}));assert(!scope({},null));assert(!scope({tenantId:null}));assert(!scope({},'l',null));
+assert.notEqual(scope({tenantId:'other'}),original);assert.notEqual(scope({id:'other'}),original);assert.notEqual(scope({},'other'),original);assert.notEqual(scope({},'l','other-browser'),original);
+assert.notEqual(webPaymentScope('/v5/api',account,'l','browser'),original);
+assert(scope({device:{id:'device',tenantId:'t',locationId:'l',mode:'POS'},printLocationVerified:false},null));
+assert(!scope({device:{id:'device',tenantId:'foreign',locationId:'l',mode:'POS'}}));assert(!scope({device:{id:'device',tenantId:'t',locationId:'l',mode:'CDS'}}));assert(!scope({device:{id:'device',tenantId:'t',mode:'POS'}}));
+console.log('PASS verified scope rejects missing/foreign location, account, tenant, device mode and identity; environment separation');
