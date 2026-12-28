@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateShiftReconciliation,handleShiftReconciliation} from '../shift-reconciliation.mjs';
+import {installDailyCloseOwnerAuditGuards} from '../daily-close-owner.mjs';
 import {migrateSalesChannels} from '../sales-channels.mjs';
 import {permitsStaffRequest} from '../staff-app-access.mjs';
 
-function fixture(){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER,opened_at TEXT,closed_at TEXT);
+function fixture({guard=true}={}){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER,opened_at TEXT,closed_at TEXT);
  CREATE TABLE products(id TEXT PRIMARY KEY,price INTEGER NOT NULL);
  CREATE TABLE order_items(id TEXT PRIMARY KEY);
  CREATE TABLE orders(id TEXT PRIMARY KEY,shift_id TEXT NOT NULL,channel_id TEXT,payment_method TEXT NOT NULL,total INTEGER NOT NULL,discount_total INTEGER NOT NULL,status TEXT NOT NULL);
@@ -14,7 +15,7 @@ function fixture(){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE s
  INSERT INTO shifts VALUES('night',10000,12000,'2026-12-05T17:00:00+07:00','2026-12-06T03:00:00+07:00');
  INSERT INTO orders VALUES('cash','night','direct','Cash',10000,1000,'paid'),('partner','night','delivery','Partner',20000,0,'refunded');
  INSERT INTO refunds VALUES('refund','partner','Partner',2000);
- INSERT INTO shift_cash_movements VALUES('expense','night','out',1000);`);migrateSalesChannels(db);migrateShiftReconciliation(db);
+ INSERT INTO shift_cash_movements VALUES('expense','night','out',1000);`);migrateSalesChannels(db);migrateShiftReconciliation(db);if(guard)installDailyCloseOwnerAuditGuards(db);
  db.exec("UPDATE sales_channels SET id='direct',name='Direct' WHERE id='in-store'; INSERT INTO sales_channels(id,name,kind,active,is_default,created_at,updated_at) VALUES('delivery','Delivery','partner',1,0,'now','now'),('disabled','Disabled','partner',0,0,'now','now');");return db}
 const staff={id:'staff',role:'Cashier',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile'])};
 const owner={id:'owner',role:'Owner',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile','operations.closing.financial'])};
@@ -202,4 +203,19 @@ test('owner correction and audited archive affect only the selected form, not th
  assert.deepEqual(call(db,owner,'').body.reconciliations.map(r=>[r.shift_id,r.status]),[['night','archived'],['early','submitted']]);
  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM shifts').get().n,2);
  assert.deepEqual(db.prepare("SELECT action FROM shift_reconciliation_audit WHERE action LIKE 'owner_%' ORDER BY rowid").all().map(r=>r.action),['owner_corrected','owner_archived']);
+});
+
+test('generic reconciliation migration and staff use never install owner audit schema',()=>{
+ const db=fixture({guard:false});
+ const triggerCount=()=>db.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE name LIKE 'daily_close_owner_audit_%'").get().n;
+ assert.equal(triggerCount(),0);
+ assert.equal(call(db,staff,'/night','PUT',payload).status,200);
+ assert.equal(call(db,staff,'/night/submit','POST',payload).status,200);
+ const prior=call(db,owner,'/night/report');assert.equal(prior.status,200);
+ assert.equal(call(db,owner,'/night/manage','PATCH',{expectedUpdatedAt:prior.body.updatedAt,reason:'review',bankMinor:500}).status,503);
+ assert.equal(call(db,owner,'/night/manage/archive','POST',{expectedUpdatedAt:prior.body.updatedAt,reason:'review'}).status,503);
+ assert.equal(triggerCount(),0);assert.deepEqual(call(db,owner,'/night/report'),prior);
+ installDailyCloseOwnerAuditGuards(db);assert.equal(triggerCount(),3);
+ assert.equal(call(db,owner,'/night/manage','PATCH',{expectedUpdatedAt:prior.body.updatedAt,reason:'review',bankMinor:500}).status,200);
+ assert.equal(call(db,owner,'/night/report').body.staff.bankMinor,500);
 });

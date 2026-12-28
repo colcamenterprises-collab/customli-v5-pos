@@ -91,6 +91,8 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('npm','run','test:reporting')
  run('npm','run','test:locale')
  run('node','qa/historical-daily-close.http.mjs')
+ run('node','--test','qa/historical-expense-reconciliation.test.mjs','qa/daily-close-owner.test.mjs')
+ run('node','qa/historical-expense-review.http.mjs')
  run('node','qa/discount-rules.e2e.mjs')
  run('node','qa/native-bluetooth.e2e.mjs')
  run('node','qa/native-storage.e2e.mjs')

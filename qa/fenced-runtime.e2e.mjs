@@ -40,10 +40,20 @@ try{
  const shift=ok(await req(a,'/shift/open','POST',{openingCash:0}),201).shift,sb=ok(await req(b,'/shift/open','POST',{openingCash:0}),201).shift;
  const order=(product,shift,k=randomUUID())=>({idempotencyKey:k,expectedShiftId:shift.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],paymentMethod:'QR'});
  const original=order(product,shift);const receipt=ok(await req(a,'/orders','POST',original),201);ok(await req(b,'/orders','POST',order(pb,sb)),201);
- ok(await req(p,'/products'),200);await until(()=>cursor(a)===0&&cursor(p)===0,'Default workers initialize exact cursor');const before=snap(a),preflight=snap(p);assert.equal(preflight.schema,before.schema,'Candidate default startup schema must match');await stop(p);
+ ok(await req(p,'/products'),200);await until(()=>cursor(a)===0&&cursor(p)===0,'Default workers initialize exact cursor');let before=snap(a);const preflight=snap(p);assert.equal(preflight.schema,before.schema,'Candidate default startup schema must match');await stop(p);
  const missing=await launch(newRuntime,ids[2],fenced({epoch:1,token:randomUUID()}),false);assert.match(missing.log,/No existing writer reservation/);assert.equal(existsSync(path.join(p.dir,'pos.sqlite.writer-fence.sqlite')),false);
  // Legacy process is explicitly stopped and verified before creating new admission; it never enforced the fence.
  await stop(a);assert(a.child.exitCode!==null||a.child.signalCode!==null);
+ // Disposable prior submitted form fixture seeded while no writer is active.
+ // Do not install the explicit owner audit migration: strict fenced requests must
+ // fail closed and must not create schema or modify form/stock/audit/history.
+ const closedId=randomUUID(),reconId=randomUUID(),revision='2026-01-01T03:00:00Z';
+ const seed=new DatabaseSync(path.join(a.dir,'pos.sqlite'));
+ seed.prepare('INSERT INTO shifts(id,opened_at,closed_at,opening_cash,closing_cash,tenant_id) VALUES(?,?,?,?,?,?)').run(closedId,'2026-01-01T00:00:00Z',revision,0,0,a.i.tenantId);
+ seed.prepare("INSERT INTO shift_reconciliations(id,tenant_id,location_id,shift_id,status,actor_id,payload_json,created_at,updated_at,submitted_at) VALUES(?,?,?,?,'submitted',?,?,?,?,?)").run(reconId,a.i.tenantId,a.i.locationId,closedId,a.i.id,JSON.stringify({bankMinor:100,sources:{cash:{minor:100,count:1}}}),revision,revision,revision);
+ seed.close();before=snap(a);
+ const ownerState=()=>{const d=new DatabaseSync(path.join(a.dir,'pos.sqlite'),{readOnly:true});try{return {guards:d.prepare("SELECT name,sql FROM sqlite_master WHERE name LIKE 'daily_close_owner_audit_%' ORDER BY name").all(),records:d.prepare("SELECT * FROM shift_reconciliations WHERE id=?").all(reconId),audit:d.prepare("SELECT * FROM shift_reconciliation_audit WHERE reconciliation_id=?").all(reconId),archives:d.prepare("SELECT * FROM daily_close_archives WHERE shift_id=?").all(closedId)}}finally{d.close()}};
+ const priorOwner=ownerState();assert.equal(priorOwner.guards.length,0);
  const c=writerFenceConfig(config(ids[0]));f=openWriterFence(c);f.acquire();
  assert.throws(()=>f.reserve({candidate,expectedSchema:'0'.repeat(64)}),/schema incompatible/);
  const cred=f.reserve({candidate,expectedSchema:preflight.schema});
@@ -56,6 +66,12 @@ try{
  const duplicate=await launch(newRuntime,ids[0],fenced(cred),false);assert.match(duplicate.log,/Expected starting phase/);
  event(ids[0],receipt.id,1);await sleep(2300);assert.equal(cursor(a2),0,'ready-only worker must not consume');f.activate(cred);assert.equal(f.canAdmit(cred),true);await until(()=>cursor(a2)===1,'Active worker failed to consume KDS fixture');
  assert.equal(ok(await req(a2,'/shift'),200).shift.id,shift.id);
+ const deniedOwner=await req(a2,'/shift-reconciliation/'+closedId+'/manage','PATCH',{expectedUpdatedAt:revision,reason:'Fixture owner review',bankMinor:80});
+ assert.equal(deniedOwner.status,503,JSON.stringify(deniedOwner));assert.match(deniedOwner.data.message,/audit protection is unavailable/i);
+ const deniedArchive=await req(a2,'/shift-reconciliation/'+closedId+'/manage/archive','POST',{expectedUpdatedAt:revision,reason:'Fixture owner archive'});
+ assert.equal(deniedArchive.status,503,JSON.stringify(deniedArchive));assert.match(deniedArchive.data.message,/audit protection is unavailable/i);
+ assert.deepEqual(ownerState(),priorOwner);assert.equal(snap(a2).schema,before.schema);
+ console.log('PASS strict fenced owner correction/archive without explicit guard migration returns 503; no lazy schema, audit, archive or form mutation');
  assert.equal(ok(await req(a2,'/orders','POST',original),200).id,receipt.id);
  const newOrder=order(product,shift);const receipt2=ok(await req(a2,'/orders','POST',newOrder),201);
  assert.notEqual(receipt.id,receipt2.id);assert.equal(snap(a2).orders.length,2);assert.equal(snap(a2).outbox.length,2);assert.equal(snap(a2).schema,before.schema);
@@ -68,7 +84,7 @@ try{
  const a3=await launch(newRuntime,ids[0],{...fenced(cred2),...kdsCfg(ids[0])});assert.equal((await req(a3,'/shift')).status,503);f.activate(cred2);await until(()=>cursor(a3)===2,'New worker failed to resume durable KDS cursor');
  assert.equal(ok(await req(a3,'/orders','POST',newOrder),200).id,receipt2.id);
  const receipt3=ok(await req(a3,'/orders','POST',order(product,shift)),201);assert.notEqual(receipt3.id,receipt2.id);
- const final=snap(a3);assert.equal(final.orders.length,3);assert.equal(final.outbox.length,3);assert.equal(final.integrity,'ok');assert.equal(final.schema,before.schema);assert.deepEqual(final.shifts.map(r=>({...r})),[{id:shift.id,closed_at:null}]);
+ const final=snap(a3);assert.equal(final.orders.length,3);assert.equal(final.outbox.length,3);assert.equal(final.integrity,'ok');assert.equal(final.schema,before.schema);assert.deepEqual(final.shifts,before.shifts);assert.deepEqual(ownerState(),priorOwner);
  const report=ok(await req(a3,'/reports?type=transactions&shiftId='+shift.id),200).data;assert.deepEqual(report.map(r=>r.id).sort(),final.orders.map(r=>r.id).sort());assert.equal(ok(await req(b,'/shift'),200).shift.id,sb.id);assert.equal(snap(b).orders.length,2);
  console.log('PASS actual legacy→fenced→fenced V5 startup with active shifts, exact candidate schema, no startup data mutation, invalid reservation/duplicate/async-worker denied, ready-only admission, stop-before-start, one idempotent replay/new order, exact outbox/report, fenced real KDS cursor continuation and tenant isolation');
 }finally{await Promise.all(children.map(stop));f?.close();kd.close();await new Promise(r=>auth.close(r));rmSync(root,{recursive:true,force:true})}
