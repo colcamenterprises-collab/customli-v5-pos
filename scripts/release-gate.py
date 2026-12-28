@@ -33,7 +33,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  for test in ['qa/intelligence-api.test.mjs','qa/intelligence-data.test.mjs','qa/intelligence-insights.test.mjs','qa/intelligence-acceptance.http.mjs','qa/universal-api.test.mjs','qa/recipe-financial.e2e.mjs','qa/native-print-queue.test.mjs','qa/platform-auth.test.mjs','qa/native-bluetooth.test.mjs','qa/menu-costs.test.mjs','qa/recipe-costing.test.mjs','qa/stock-control.test.mjs','qa/shift-stock-review.test.mjs','qa/historical-daily-close.test.mjs','qa/historical-expenses-rebase.test.mjs','qa/shift-reconciliation.test.mjs','qa/shift-tasks.test.mjs','qa/shift-food.test.mjs','qa/onboarding.test.mjs','qa/onboarding.http.test.mjs','qa/expenses.test.mjs','qa/expenses.http.test.mjs','qa/phase1.integration.mjs','qa/modifier-migration.test.mjs','qa/print-studio.test.mjs','qa/print-contracts.test.mjs','qa/native-auto.test.mjs','qa/native-receipt-encoding.test.mjs','qa/receipt-layout-regression.test.mjs','qa/sales-channels.test.mjs'] :run('node',test)
  run('node','--test','qa/cleared-ticket-client.test.mjs')
  run('node','--test','qa/closing-waste-client.test.mjs')
- run('node','--test','qa/purchasing-authority-reference.test.mjs')
+ run('node','--test','qa/purchasing-authority-reference.test.mjs','qa/commercial-capability.test.mjs','qa/android-update-policy.test.mjs','qa/android-staged-release-contract.test.mjs','qa/ingredient-meal-deal-acceptance.test.mjs','qa/stock-action-items.test.mjs')
  run('node','qa/shift-submitted.e2e.mjs',env={**os.environ,'SHIFT_QA_DIST':'test-dist','SHIFT_QA_ASSET_PREFIX':'/v5-test','SHIFT_QA_NATIVE':'0'})
  run('node','qa/cleared-tickets.http.test.mjs')
  run('node','qa/cleared-tickets.e2e.mjs')
@@ -66,9 +66,19 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','qa/partner-positive-fee-paired.e2e.mjs',env={**os.environ,'PARTNER_QA_PAYMENT':'QR'})
  run('node','--test','qa/partner-fee-presentation.test.mjs','qa/partner-fee-cds.test.mjs')
  with tempfile.TemporaryDirectory(prefix='v5-fee-cds-') as cds_dist:
-  run('node','node_modules/vite/bin/vite.js','build','--config','vite.android.config.mjs','--outDir',cds_dist,env={**os.environ,'VITE_PLATFORM_ORIGIN':'https://customli.io','VITE_ANDROID_ENV':'test','VITE_API_BASE':'https://customli.io/v5-test/api','VITE_AUTH_API_BASE':'https://customli.io/v5-auth-test/api/auth'})
+  run('node','node_modules/vite/bin/vite.js','build','--config','vite.android.config.mjs','--outDir',cds_dist,env={**os.environ,'VITE_PLATFORM_ORIGIN':'https://customli.io','VITE_ANDROID_ENV':'test','VITE_API_BASE':'https://customli.io/v5-test/api','VITE_AUTH_API_BASE':'https://customli.io/v5-auth-test/api/auth','VITE_ANDROID_UPDATE_PUBLIC_KEY':''})
   pathlib.Path(cds_dist,'index.html').write_bytes(pathlib.Path(cds_dist,'universal.html').read_bytes())
   run('node','qa/partner-fee-native-cds.e2e.mjs',env={**os.environ,'NATIVE_DIST':cds_dist})
+  # Default-off compiled universal shell must not fetch an update manifest.
+  with tempfile.TemporaryDirectory(prefix='v5-android-update-fixture-') as update_fixture:
+   run('node','qa/android-update-fixture.mjs',update_fixture)
+   manifest=str(pathlib.Path(update_fixture,'fixture-manifest.json'))
+   run('node','qa/android-update-availability.e2e.mjs',env={**os.environ,'QA_ANDROID_DIST':cds_dist,'QA_ANDROID_MANIFEST':manifest,'QA_UPDATE_EXPECTED':'0'})
+   with tempfile.TemporaryDirectory(prefix='v5-android-update-dist-') as update_dist:
+    key=pathlib.Path(update_fixture,'fixture-public.txt').read_text()
+    run('node','node_modules/vite/bin/vite.js','build','--config','vite.android.config.mjs','--outDir',update_dist,env={**os.environ,'VITE_PLATFORM_ORIGIN':'https://customli.io','VITE_ANDROID_ENV':'test','VITE_API_BASE':'https://customli.io/v5-test/api','VITE_AUTH_API_BASE':'https://customli.io/v5-auth-test/api/auth','VITE_ANDROID_UPDATE_PUBLIC_KEY':key})
+    pathlib.Path(update_dist,'index.html').write_bytes(pathlib.Path(update_dist,'universal.html').read_bytes())
+    run('node','qa/android-update-availability.e2e.mjs',env={**os.environ,'QA_ANDROID_DIST':update_dist,'QA_ANDROID_MANIFEST':manifest,'QA_UPDATE_EXPECTED':'1'})
  run('node','qa/membership-checkout.e2e.mjs',env={**os.environ,'MEMBER_QA_DIST':'test-dist'})
  run('node','qa/membership-paired.e2e.mjs',env={**os.environ,'MEMBER_QA_DIST':'test-dist'})
  run('node','qa/receipt-variants.test.mjs')

@@ -1,3 +1,4 @@
+import './intelligence-closure-queue.test.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {DatabaseSync} from 'node:sqlite';

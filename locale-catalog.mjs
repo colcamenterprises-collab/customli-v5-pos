@@ -1,5 +1,7 @@
 // Presentation-only language catalog. Original system values remain unchanged.
 export const catalogs=Object.freeze({en:Object.freeze({}),th:Object.freeze({
+  "Update available": "มีอัปเดตใหม่",
+  "Continue using Customli. Installation requires a safe device handoff and manager confirmation.": "ใช้งาน Customli ต่อได้ การติดตั้งต้องส่งมอบงานของอุปกรณ์อย่างปลอดภัยและได้รับการยืนยันจากผู้จัดการ",
   "Saved payment": "การชำระเงินที่บันทึกไว้",
   "Do not collect payment again. Retry only the original saved payment.": "ห้ามเรียกเก็บเงินซ้ำ กรุณาลองส่งเฉพาะการชำระเงินเดิมที่บันทึกไว้",
   "Original payment reference": "เลขอ้างอิงการชำระเงินเดิม",

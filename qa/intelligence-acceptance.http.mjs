@@ -39,7 +39,7 @@ const child=spawn(process.execPath,['server.mjs'],{cwd,env:{...process.env,PORT:
  V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',V5_PRINT_KDS_DB:'',V5_KDS_ROUTING_ENABLED:'0',
  PLATFORM_AUTH_INTROSPECT_URL:'http://127.0.0.1:'+auth.address().port+'/api/auth/introspect',
  PLATFORM_AUTH_SERVICE_SECRET:secret,PLATFORM_TENANT_ID:scope.tenantId,PLATFORM_LOCATION_ID:scope.locationId,
- V5_REQUIRE_STAFF_ACCESS:'false',V5_INTELLIGENCE_PAID_ENABLED:'false',V5_INTELLIGENCE_AUTO_BRIEFING:'1',V5_INTELLIGENCE_ENTITLEMENT:'trial',V5_INTELLIGENCE_DISABLED:'0'},stdio:['ignore','ignore','pipe']});
+ V5_REQUIRE_STAFF_ACCESS:'false',V5_INTELLIGENCE_PAID_ENABLED:'false',V5_INTELLIGENCE_CLOSURE_QUEUE_SCOPE:undefined,V5_INTELLIGENCE_CLOSURE_QUEUE_FROM:undefined,V5_INTELLIGENCE_AUTO_BRIEFING:'1',V5_INTELLIGENCE_ENTITLEMENT:'trial',V5_INTELLIGENCE_DISABLED:'0'},stdio:['ignore','ignore','pipe']});
 let logs='';child.stderr.on('data',chunk=>logs+=String(chunk));
 const call=async(route,{method='GET',body,actor='owner',location=scope.locationId,headers={}}={})=>{
  const r=await fetch(base+route,{method,headers:{...(actor?{Authorization:'Bearer '+tokens[actor]}:{}),
@@ -158,6 +158,7 @@ try {
  safeResponse(liveAsk);assert.equal(liveAsk.period.shiftId,shift.id);assert.equal(liveAsk.period.status,'open');
  assert.equal(liveDefault.initialBriefing,null);assert.equal(liveExact.initialBriefing,null);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM intelligence_shift_briefings WHERE shift_id=?').get(shift.id).n,0);
+ deny(await call('/intelligence/closure-status?shiftId='+encodeURIComponent(shift.id)),[404]);
  console.log('PASS current open shift matches actual checkout totals and shift list, previous empty close does not override current sales');
  // Restore fixture chronology before standard close/paired tests so the
  // ordinary post-close latest-by-business-date assertions remain comparable.
@@ -165,6 +166,22 @@ try {
 
 
  ok(await call('/shift/close',{method:'POST',body:{closingCash:0}}));
+ // Exercise the exact metadata-only route through the real POS HTTP dispatcher.
+ const metadataRoute='/intelligence/closure-status?shiftId='+encodeURIComponent(shift.id);
+ const auditBefore=db.prepare('SELECT COUNT(*) n FROM intelligence_request_audit').get().n;
+ const stateBeforeMetadata=readLedger(db);
+ const meta=ok(await call(metadataRoute));
+ assert.equal(meta.period.shiftId,shift.id);assert.equal(meta.period.status,'closed');assert.equal(meta.period.timezone,'Asia/Bangkok');
+ assert.equal(meta.period.businessDate,new Date(Date.parse(meta.period.fromTime)+7*60*60*1000).toISOString().slice(0,10));
+ assert.equal(meta.closureBriefing,null);assert.equal(meta.closureQueueCoverage,null);assert.equal(meta.cost.paidUsageMinor,0);assert.equal(meta.cost.paidEnabled,false);
+ assert(!('metrics' in meta)&&!('alerts' in meta)&&!('summary' in meta));
+ for(const actor of ['staff','manager','foreign','wrongLocation','noLocation','pos','cds','kds'])deny(await call(metadataRoute,{actor,location:null}),[401,403]);
+ deny(await call(metadataRoute+'&shiftId='+encodeURIComponent(shift.id)),[400]);
+ deny(await call('/intelligence/closure-status?shiftId=unknown-fixture-shift'),[404]);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM intelligence_request_audit').get().n,auditBefore);
+ assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name LIKE 'intelligence_closure_%'").get().n,0);
+ assert.deepEqual(readLedger(db),stateBeforeMetadata);
+ console.log('PASS actual HTTP closure metadata exact owner/closed shift, no paid quota or queue migration, no ledger changes');
  // Actual deployments have legacy NULL data; canonical fixture tags the exact known test records.
  setScope(db,'shifts',shift.id,scope.tenantId,scope.locationId);
  setScope(db,'orders',sale.id,scope.tenantId,scope.locationId);
