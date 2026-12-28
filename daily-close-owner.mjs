@@ -1,3 +1,4 @@
+import {schemaFingerprintConnection} from './schema-fingerprint.mjs';
 export function migrateDailyCloseArchives(db){db.exec('CREATE TABLE IF NOT EXISTS daily_close_archives(tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),actor_id TEXT NOT NULL,archived_at TEXT NOT NULL,PRIMARY KEY(tenant_id,location_id,shift_id));')}
 const invalid=(message,status=400)=>{throw Object.assign(Error(message),{status})};
 const num=(value,max,label,whole=true)=>{
@@ -29,14 +30,16 @@ function auditGuardState(db){
 // Explicit migration/preflight entry point. Never called from a request or the
 // generic runtime startup migration. A protected release caller must fence
 // old writers, rehearse on a database copy, and verify rollback before use.
-export function installDailyCloseOwnerAuditGuards(db){
+export function installDailyCloseOwnerAuditGuards(db,{expectedBefore,expectedAfter}={}){
  if(db.isTransaction)throw Error('Owner audit guard migration requires a dedicated transaction.');
  db.exec('BEGIN IMMEDIATE');
  try{
+  if(expectedBefore!==undefined&&schemaFingerprintConnection(db)!==expectedBefore)throw Error('Owner audit guard migration before-schema mismatch.');
   const state=auditGuardState(db);
   if(state==='invalid')throw Error('Owner reconciliation audit guard schema is invalid or incomplete.');
   if(state==='absent')for(const sql of Object.values(auditGuardDefinitions))db.exec(sql);
   if(auditGuardState(db)!=='ready')throw Error('Owner reconciliation audit guard verification failed.');
+  if(expectedAfter!==undefined&&schemaFingerprintConnection(db)!==expectedAfter)throw Error('Owner audit guard migration after-schema mismatch.');
   db.exec('COMMIT');
   return {status:'ready',installed:state==='absent'};
  }catch(e){db.exec('ROLLBACK');throw e}
