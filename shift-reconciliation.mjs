@@ -24,7 +24,7 @@ const summary=(db,shiftId,sources,s)=>{
 
 export function migrateShiftReconciliation(db){migrateDailyCloseArchives(db);db.exec(`CREATE TABLE IF NOT EXISTS shift_reconciliations(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,shift_id TEXT NOT NULL REFERENCES shifts(id),status TEXT NOT NULL CHECK(status IN ('draft','submitted')),actor_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,submitted_at TEXT,UNIQUE(tenant_id,location_id,shift_id));
  CREATE TABLE IF NOT EXISTS shift_reconciliation_audit(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,location_id TEXT NOT NULL,reconciliation_id TEXT NOT NULL REFERENCES shift_reconciliations(id),actor_id TEXT NOT NULL,action TEXT NOT NULL,previous_json TEXT NOT NULL,next_json TEXT NOT NULL,created_at TEXT NOT NULL);`)}
-const audit=(db,s,user,r,action,previous,next)=>db.prepare('INSERT INTO shift_reconciliation_audit VALUES(?,?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,r,user.id,action,JSON.stringify(previous??null),JSON.stringify(next??null),new Date().toISOString());
+const audit=(db,s,user,r,action,previous,next)=>db.prepare('INSERT INTO shift_reconciliation_audit(id,tenant_id,location_id,reconciliation_id,actor_id,action,previous_json,next_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(randomUUID(),s.tenant,s.location,r,user.id,action,JSON.stringify(previous??null),JSON.stringify(next??null),new Date().toISOString());
 
 export function handleShiftReconciliation(url,method,res,db,user,body){
  const path=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');if(!path.startsWith('/shift-reconciliation'))return false;
@@ -105,7 +105,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    const payload={...sales,cashMinor:sales.sources?(shift.closed_at?shift.closing_cash:null):b.cashMinor==null&&!posting?null:integer(b.cashMinor,'cash count')};
    const id=old?.id||randomUUID(),at=new Date().toISOString(),status=posting?'submitted':'draft';
    db.exec('BEGIN IMMEDIATE');try{
-    db.prepare(`INSERT INTO shift_reconciliations VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET status=excluded.status,actor_id=excluded.actor_id,payload_json=excluded.payload_json,updated_at=excluded.updated_at,submitted_at=excluded.submitted_at`).run(id,s.tenant,s.location,shiftId,status,user.id,JSON.stringify(payload),old?.created_at||at,at,posting?at:null);
+    db.prepare(`INSERT INTO shift_reconciliations(id,tenant_id,location_id,shift_id,status,actor_id,payload_json,created_at,updated_at,submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET status=excluded.status,actor_id=excluded.actor_id,payload_json=excluded.payload_json,updated_at=excluded.updated_at,submitted_at=excluded.submitted_at`).run(id,s.tenant,s.location,shiftId,status,user.id,JSON.stringify(payload),old?.created_at||at,at,posting?at:null);
     audit(db,s,user,id,posting?'submitted':'draft_saved',prior,payload);
     db.exec('COMMIT');
    }catch(e){db.exec('ROLLBACK');throw e}

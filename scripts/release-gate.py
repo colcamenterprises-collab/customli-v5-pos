@@ -76,6 +76,9 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','qa/zero-disruption-rolling.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT),'QA_AUDIT_ONLY':'0'})
  run('node','qa/one-writer-handoff.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT)})
  run('node','--test','qa/kds-print-cursor-concurrency.test.mjs')
+ run('node','--test','qa/rolling-durable-column-writers.test.mjs')
+ run('node','qa/checkout-retry.test.mjs')
+ run('node','qa/checkout-recovery.e2e.mjs',env={**os.environ,'CHECKOUT_QA_DIST':'test-dist','CHECKOUT_QA_NATIVE':'0'})
  run('node','qa/intelligence-period.test.mjs')
  run('node','qa/intelligence-provisioning-scope.test.mjs')
  run('npm','run','test:reporting')
@@ -87,6 +90,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  with tempfile.TemporaryDirectory(prefix='v5-offline-close-') as native_dist:
   run('node','node_modules/vite/bin/vite.js','build','--base=./','--outDir',native_dist,env={**os.environ,'VITE_API_BASE':'/v5-test/api','VITE_NATIVE_APP':'1'})
   run('node','qa/offline-shift-close.e2e.mjs',env={**os.environ,'OFFLINE_QA_DIST':native_dist})
+  run('node','qa/checkout-recovery.e2e.mjs',env={**os.environ,'CHECKOUT_QA_DIST':native_dist,'CHECKOUT_QA_NATIVE':'1'})
   run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
   run('node','qa/ticket-journal.e2e.mjs',env={**os.environ,'TICKET_QA_NATIVE':'1','TICKET_QA_DIST':native_dist})
  visual_gate_failures=[]
