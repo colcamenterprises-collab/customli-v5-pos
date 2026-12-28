@@ -38,7 +38,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','qa/cleared-tickets.http.test.mjs')
  run('node','qa/cleared-tickets.e2e.mjs')
  run('node','--test','qa/ticket-journal-client.test.mjs')
- run('node','--test','qa/fraud-audit.test.mjs','qa/fraud-drawer-control.test.mjs','qa/fraud-kitchen-stock.test.mjs','qa/fraud-finance-reconcile.test.mjs','qa/fraud-finance-rollback.test.mjs','qa/manual-stock-link-review.test.mjs','qa/fraud-exceptions.test.mjs','qa/grok-fraud-monitor.test.mjs','qa/native-drawer.test.mjs')
+ run('node','--test','qa/fraud-audit.test.mjs','qa/fraud-drawer-control.test.mjs','qa/fraud-kitchen-stock.test.mjs','qa/fraud-finance-reconcile.test.mjs','qa/grab-settlement.test.mjs','qa/grab-settlement-source.test.mjs','qa/fraud-finance-rollback.test.mjs','qa/manual-stock-link-review.test.mjs','qa/fraud-exceptions.test.mjs','qa/grok-fraud-monitor.test.mjs','qa/native-drawer.test.mjs')
  run('node','qa/ticket-journal.http.test.mjs')
  run('node','qa/fraud-finance-portable.http.test.mjs')
  run('node','qa/ticket-journal.e2e.mjs')
