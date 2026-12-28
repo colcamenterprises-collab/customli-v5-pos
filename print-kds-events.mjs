@@ -1,9 +1,9 @@
 import {randomUUID} from 'node:crypto';
 import {audit,enqueuePrint,location,resolvePacking} from './print-model.mjs';
-export function publishKitchenPrintEvents({db,kds,tenantId,getOrder,fromBeginning=false}){
+export function publishKitchenPrintEvents({db,kds,tenantId,getOrder,fromBeginning=false,initialize=true}){
  if(!tenantId)throw Error('Configure the KDS tenant identity.');const loc=location(db);
- db.exec('CREATE TABLE IF NOT EXISTS print_kds_cursor(location_id TEXT PRIMARY KEY,seq INTEGER NOT NULL)');
- const last=kds.prepare('SELECT COALESCE(MAX(seq),0) n FROM events WHERE tenant_id=?').get(tenantId).n;db.prepare('INSERT OR IGNORE INTO print_kds_cursor(location_id,seq) VALUES(?,?)').run(loc,fromBeginning?0:last);
+ if(initialize){db.exec('CREATE TABLE IF NOT EXISTS print_kds_cursor(location_id TEXT PRIMARY KEY,seq INTEGER NOT NULL)');
+ const last=kds.prepare('SELECT COALESCE(MAX(seq),0) n FROM events WHERE tenant_id=?').get(tenantId).n;db.prepare('INSERT OR IGNORE INTO print_kds_cursor(location_id,seq) VALUES(?,?)').run(loc,fromBeginning?0:last);}
  const cursor=db.prepare('SELECT seq FROM print_kds_cursor WHERE location_id=?').get(loc).seq;
  const events=kds.prepare('SELECT e.*,o.source_order_id FROM events e JOIN orders o ON o.id=e.order_id WHERE e.tenant_id=? AND e.seq>? ORDER BY e.seq LIMIT 100').all(tenantId,cursor);let processed=0;
  for(const e of events){db.exec('BEGIN IMMEDIATE');try{
