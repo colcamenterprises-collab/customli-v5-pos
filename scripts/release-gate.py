@@ -74,6 +74,8 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','qa/runtime-drain.test.mjs')
  # Two processes of this exact source over disposable tenant-isolated DBs; not mixed-binary deployment proof.
  run('node','qa/zero-disruption-rolling.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT),'QA_AUDIT_ONLY':'0'})
+ run('node','qa/one-writer-handoff.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT)})
+ run('node','--test','qa/kds-print-cursor-concurrency.test.mjs')
  run('node','qa/intelligence-period.test.mjs')
  run('node','qa/intelligence-provisioning-scope.test.mjs')
  run('npm','run','test:reporting')
