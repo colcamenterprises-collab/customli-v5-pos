@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {configuredClosureQueue,migrateIntelligenceClosureQueue,discoverIntelligenceClosures,claimIntelligenceClosure,finishIntelligenceClosure,failIntelligenceClosure,readIntelligenceClosureState,readIntelligenceClosureCoverage} from './intelligence-closure-queue.mjs';
 
 const PERIODS=new Set(['latest-shift','today','yesterday','7d','month','lastMonth','custom']);
 const INPUT_FIELDS=new Set(['period','fromTime','toTime','shiftId','locale']);
@@ -81,7 +82,7 @@ export function deterministicProvider({buildBriefing,answerQuestion}){
 }
 async function loadModules(){
  const [data,insights]=await Promise.all([import('./intelligence-data.mjs'),import('./intelligence-insights.mjs')]);
- return {buildIntelligenceSnapshot:data.buildIntelligenceSnapshot,resolveIntelligencePeriod:data.resolveIntelligencePeriod,listIntelligenceShifts:data.listIntelligenceShifts,provider:deterministicProvider(insights)};
+ return {buildIntelligenceSnapshot:data.buildIntelligenceSnapshot,resolveIntelligencePeriod:data.resolveIntelligencePeriod,listIntelligenceShifts:data.listIntelligenceShifts,proveScope:data.proveIntelligenceScope,provider:deterministicProvider(insights)};
 }
 function snapshotStatus(snapshot){
  if(!snapshot||typeof snapshot!=='object'||!snapshot.period||typeof snapshot.currency!=='string'||!Array.isArray(snapshot.metrics)||!Array.isArray(snapshot.sources)||!Array.isArray(snapshot.missing))throw new Error('Invalid intelligence snapshot.');
@@ -143,13 +144,35 @@ function verifyBriefing(result){
  if(typeof result?.summary!=='string'||!Array.isArray(result.alerts)||!Array.isArray(result.recommendations))throw new Error('Invalid briefing.');
  return result;
 }
-export function createIntelligenceHandler({db,tenantId,locationId,send,settlementReader,load=loadModules,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1',entitlement=configuredIntelligenceEntitlement,limits={perMinute:20,perDay:200}}){
+function readClosureProjection({db,scope,period,started,disabled,env}){
+ let closureBriefing=null,closureCoverage=null;
+ try{if(period.shiftId&&period.status==='closed')closureBriefing=readIntelligenceClosureState({db,scope,shiftId:period.shiftId});closureCoverage=readIntelligenceClosureCoverage({db,scope});}catch{closureCoverage={coverage:'unavailable',checkedAt:null};}
+ const queueConfig=configuredClosureQueue(scope,env,started);
+ const activeQueue=queueConfig.state==='enabled'&&env.V5_INTELLIGENCE_AUTO_BRIEFING==='1'&&!disabled();
+ if(closureCoverage){const checked=Date.parse(closureCoverage.checkedAt),fresh=Number.isFinite(checked)&&checked<=started&&started-checked<=3*MINUTE,mismatch=activeQueue&&closureCoverage.activationFrom!==queueConfig.from;closureCoverage={...closureCoverage,...(mismatch?{coverage:'unavailable'}:{}),monitorState:mismatch?'configuration_mismatch':activeQueue?(fresh?'checked':'stale'):'not_enabled'};}
+ else if(queueConfig.state!=='unconfigured')closureCoverage={coverage:'unavailable',checkedAt:null,monitorState:activeQueue?'not_checked':'not_enabled'};
+ const closureState=closureBriefing||(period.shiftId&&period.status==='closed'&&queueConfig.state!=='unconfigured'?{status:queueConfig.state==='enabled'&&Date.parse(period.toTime)>=Date.parse(queueConfig.from)?'not_discovered':'unavailable',coverage:queueConfig.state==='enabled'&&Date.parse(period.toTime)>=Date.parse(queueConfig.from)?'pending':'unavailable',businessDate:period.businessDate??null,generatedAt:null}:null);
+ return {closureBriefing:closureState,closureQueueCoverage:closureCoverage};
+}
+function closureStatusParams(url){
+ const keys=[...url.searchParams.keys()],id=url.searchParams.get('shiftId');
+ if(keys.length!==1||keys[0]!=='shiftId'||typeof id!=='string'||!/^[A-Za-z0-9._-]{1,128}$/.test(id))fail(400,'Choose exactly one verified closed shift.');
+ return id;
+}
+function closedMetadataPeriod(period,shiftId){
+ if(period?.shiftId!==shiftId||period.status!=='closed'||period.timezone!=='Asia/Bangkok')fail(404,'Closed shift not found.');
+ let fromTime,toTime;
+ try{fromTime=timestamp(period.fromTime);toTime=timestamp(period.toTime);}catch{fail(409,'Shift timing could not be verified.');}
+ if(Date.parse(toTime)<Date.parse(fromTime)||period.businessDate!==new Date(Date.parse(fromTime)+7*60*60*1000).toISOString().slice(0,10))fail(409,'Shift timing could not be verified.');
+ return {key:'shift',shiftId,status:'closed',fromTime,toTime,businessDate:period.businessDate,timezone:'Asia/Bangkok'};
+}
+export function createIntelligenceHandler({db,tenantId,locationId,send,settlementReader,load=loadModules,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1',entitlement=configuredIntelligenceEntitlement,limits={perMinute:20,perDay:200},closureQueueEnvironment=()=>process.env}){
  if(!Number.isInteger(limits.perMinute)||limits.perMinute<1||limits.perMinute>60||!Number.isInteger(limits.perDay)||limits.perDay<1||limits.perDay>1000)throw new Error('Invalid intelligence quota.');
- let loaded;
+ let loaded,metadataReads=[];
  return async function handleIntelligence({p,url,method,b,user,res}){
   let scope,id;
   try{
-   if(!['/intelligence/briefing','/intelligence/ask','/intelligence/feature','/intelligence/shifts'].includes(p))return send(res,404,{message:'Not found.'});
+   if(!['/intelligence/briefing','/intelligence/ask','/intelligence/feature','/intelligence/shifts','/intelligence/closure-status'].includes(p))return send(res,404,{message:'Not found.'});
    scope=permittedScope(user,tenantId,locationId);
    if(p==='/intelligence/feature'){
     if(!['GET','POST'].includes(method))return send(res,405,{message:'This action uses a different request method.'});
@@ -161,6 +184,24 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
    const action=p.endsWith('/ask')?'ask':'briefing';
    if(method!==(action==='ask'?'POST':'GET'))return send(res,405,{message:'This action uses a different request method.'});
    requireEnabled(db,scope,entitlement,disabled);
+   if(p==='/intelligence/closure-status'){
+    const shiftId=closureStatusParams(url),started=now();
+    if(!Number.isSafeInteger(started)||started<0)throw new Error('Invalid metadata time.');
+    // Metadata-only reads neither reserve nor spend the report/question quota.
+    // A separate constant-memory service limit bounds aggregate payload checks.
+    metadataReads=metadataReads.filter(time=>time>started-MINUTE);
+    if(metadataReads.length>=12)fail(429,'Closure status is being checked too frequently. Try again later.');
+    metadataReads.push(started);
+    const {resolveIntelligencePeriod}=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
+    requireEnabled(db,scope,entitlement,disabled);
+    if(typeof resolveIntelligencePeriod!=='function')throw new Error('Closure scope unavailable.');
+    const selected=await resolveIntelligencePeriod({db,user,tenantId,locationId,period:'latest-shift',shiftId,closedOnly:true,now:new Date(started)});
+    requireEnabled(db,scope,entitlement,disabled);
+    const period=closedMetadataPeriod(selected,shiftId);
+    const projection=readClosureProjection({db,scope,period,started,disabled,env:closureQueueEnvironment()});
+    requireEnabled(db,scope,entitlement,disabled);
+    return send(res,200,{period,...projection,mode:'deterministic',cost:{currency:'USD',paidUsageMinor:0,paidEnabled:false}});
+   }
    if(p==='/intelligence/shifts'){
     const params=shiftListParams(url);
     const {listIntelligenceShifts}=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
@@ -183,7 +224,8 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
    const {period,currency,deliveryFeeMinor,deliveryFeeRefundMinor,metrics,comparisons=[],channels=[],paymentVariances=[],menu=[],stock=[],purchasing=[],missing,sources}=snapshot;
    const initial=period.shiftId?db.prepare('SELECT generated_at,outcome FROM intelligence_shift_briefings WHERE tenant_id=? AND location_id=? AND shift_id=?').get(tenantId,locationId,period.shiftId):null;
    // Response allowlist; never echo question, identity or raw business rows.
-   const base={period,currency,sources,mode:provider.id,status,initialBriefing:initial?{status:initial.outcome,generatedAt:initial.generated_at?new Date(initial.generated_at).toISOString():null}:null,cost:{currency:'USD',paidUsageMinor:0,paidEnabled:false},requestId:id};
+   const {closureBriefing:closureState,closureQueueCoverage:closureCoverage}=readClosureProjection({db,scope,period,started,disabled,env:closureQueueEnvironment()});
+   const base={period,currency,sources,mode:provider.id,status,initialBriefing:initial?{status:initial.outcome,generatedAt:initial.generated_at?new Date(initial.generated_at).toISOString():null}:null,closureBriefing:closureState,closureQueueCoverage:closureCoverage,cost:{currency:'USD',paidUsageMinor:0,paidEnabled:false},requestId:id};
    let response,outcome=status;
    if(action==='briefing'){
     const result=verifyBriefing(await provider.briefing(snapshot,locale));
@@ -209,7 +251,7 @@ export function createIntelligenceHandler({db,tenantId,locationId,send,settlemen
 // Opt-in post-close worker. Scoped, idempotent, bounded, no paid calls or
 // changes to business records. Initial briefing persisted once per closed
 // shift; owner endpoints always calculate fresh data for later amendments.
-export function createIntelligenceClosureWorker({db,tenantId,locationId,settlementReader,load=loadModules,hasOpenShift=()=>true,closureMarker=()=>undefined,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1'||process.env.V5_INTELLIGENCE_AUTO_BRIEFING!=='1',entitlement=configuredIntelligenceEntitlement}){
+function createLegacyIntelligenceClosureWorker({db,tenantId,locationId,settlementReader,load=loadModules,hasOpenShift=()=>true,closureMarker=()=>undefined,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1'||process.env.V5_INTELLIGENCE_AUTO_BRIEFING!=='1',entitlement=configuredIntelligenceEntitlement}){
  let busy=false,loaded,lastMarker,finishedMarker,preClaimFailures=0,retryAfter=0;
  const serviceUser=Object.freeze({id:'intelligence-system',tenantId,role:'Owner',intelligenceLocationVerified:true});
  const scope={tenantId,locationId};
@@ -236,6 +278,10 @@ export function createIntelligenceClosureWorker({db,tenantId,locationId,settleme
    const period=await modules.resolveIntelligencePeriod(base);
    shiftId=period?.shiftId;
    if(!shiftId||hasOpenShift()||!enabled())return {status:'skipped'};
+   // A retained ready row may have an immutable queue witness. Do not attempt
+   // a redundant upsert against it; exact legacy replay remains unchanged.
+   const ready=db.prepare("SELECT 1 FROM intelligence_shift_briefings WHERE tenant_id=? AND location_id=? AND shift_id=? AND outcome='ready'").get(tenantId,locationId,shiftId);
+   if(ready){if(marker!==undefined)finishedMarker=marker;return {status:'unchanged'};}
    const result=db.prepare(`INSERT INTO intelligence_shift_briefings(tenant_id,location_id,shift_id,outcome,attempts,attempted_at) VALUES(?,?,?,'running',1,?)
     ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET outcome='running',attempts=attempts+1,attempted_at=excluded.attempted_at
     WHERE intelligence_shift_briefings.outcome!='ready' AND intelligence_shift_briefings.attempts<3 AND intelligence_shift_briefings.attempted_at<=?`).run(tenantId,locationId,shiftId,started,started-5*MINUTE);
@@ -260,6 +306,57 @@ export function createIntelligenceClosureWorker({db,tenantId,locationId,settleme
    if(claimed)try{db.prepare(`UPDATE intelligence_shift_briefings SET outcome='error' WHERE tenant_id=? AND location_id=? AND shift_id=? AND outcome='running' AND attempted_at=?`).run(tenantId,locationId,shiftId,started);}catch{}
    else{preClaimFailures++;retryAfter=now()+5*MINUTE;}
    return {status:'error'};
+  }finally{busy=false;}
+ };
+ return Object.freeze({run});
+}
+
+// Explicit opt-in queue. Same scheduled service tick, no notification or
+// business close-transaction coupling. Its persisted activation boundary
+// prevents a changed environment from silently skipping retained work.
+export function createIntelligenceClosureWorker(options={}){
+ const {tenantId,locationId}=options,scope={tenantId,locationId};
+ const clock=options.now||Date.now,config=options.closureQueueConfig||(()=>configuredClosureQueue(scope,process.env,clock()));
+ const initial=config();
+ if(initial.state==='unconfigured')return createLegacyIntelligenceClosureWorker(options);
+ return createQueuedIntelligenceClosureWorker({...options,closureQueueConfig:config});
+}
+function createQueuedIntelligenceClosureWorker({db,tenantId,locationId,settlementReader,load=loadModules,now=Date.now,disabled=()=>process.env.V5_INTELLIGENCE_DISABLED==='1'||process.env.V5_INTELLIGENCE_AUTO_BRIEFING!=='1',entitlement=configuredIntelligenceEntitlement,closureQueueConfig}){
+ const scope={tenantId,locationId};
+ const serviceUser=Object.freeze({id:'intelligence-system',tenantId,role:'Owner',intelligenceLocationVerified:true});
+ let busy=false,loaded,retryAfter=0,sourceFailures=0;
+ const enabled=()=>{try{return !!tenantId&&!!locationId&&!disabled()&&featureState(db,scope,entitlement).enabled;}catch{return false;}};
+ const run=async()=>{
+  if(busy||!enabled())return {status:'skipped'};
+  const config=closureQueueConfig();if(config.state!=='enabled')return {status:'unavailable',coverage:'unavailable'};
+  if(now()<retryAfter)return {status:'unavailable',coverage:'unavailable'};
+  busy=true;let job,discovered;
+  try{
+   const modules=await (loaded??=Promise.resolve().then(load).catch(e=>{loaded=undefined;throw e;}));
+   if(!enabled()||closureQueueConfig().from!==config.from)return {status:'skipped'};
+   if(typeof modules.proveScope!=='function'||typeof modules.buildIntelligenceSnapshot!=='function')throw new Error('Dedicated data source unavailable.');
+   const prove=input=>modules.proveScope(input)===true;
+   if(!prove({db,...scope}))throw new Error('Dedicated data source unavailable.');
+   migrateIntelligenceClosureQueue(db);
+   discovered=discoverIntelligenceClosures({db,scope,from:config.from,now:now(),prove});
+   sourceFailures=0;retryAfter=0;
+   job=claimIntelligenceClosure({db,scope,from:config.from,now:now(),prove});
+   if(!job)return {status:'unchanged',discovery:discovered};
+   if(job.status!=='claimed')return {...job,discovery:discovered};
+   verifyProvider(modules.provider);
+   const snapshot={...await modules.buildIntelligenceSnapshot({db,user:serviceUser,...scope,period:'latest-shift',shiftId:job.id,closedOnly:true,settlementReader,now:new Date(job.attemptedAt)}),...scope};
+   if(!enabled()||closureQueueConfig().from!==config.from)throw new Error('Closure queue disabled during generation.');
+   const p=snapshot?.period;
+   if(p?.shiftId!==job.id||p.status!=='closed'||p.businessDate!==job.businessDate||Date.parse(p.fromTime)!==Date.parse(job.openedAt)||Date.parse(p.toTime)!==Date.parse(job.closedAt)||p.timezone!=='Asia/Bangkok')throw new Error('Exact closure scope mismatch.');
+   const status=snapshotStatus(snapshot),briefing=verifyBriefing(await modules.provider.briefing(snapshot));
+   if(!enabled()||closureQueueConfig().from!==config.from)throw new Error('Closure queue disabled during generation.');
+   const period={key:'shift',shiftId:job.id,fromTime:job.openedAt,toTime:job.closedAt,timezone:'Asia/Bangkok',businessDate:job.businessDate,status:'closed',empty:false,basis:'shift-opening-date',shiftCount:1,closedShiftCount:1,openShiftCount:0};
+   const payload={period,currency:snapshot.currency,deliveryFeeMinor:Number.isSafeInteger(snapshot.deliveryFeeMinor)?snapshot.deliveryFeeMinor:null,deliveryFeeRefundMinor:Number.isSafeInteger(snapshot.deliveryFeeRefundMinor)?snapshot.deliveryFeeRefundMinor:null,status,metrics:snapshot.metrics,comparisons:Array.isArray(snapshot.comparisons)?snapshot.comparisons:[],summary:briefing.summary,alerts:briefing.alerts,recommendations:briefing.recommendations,missing:snapshot.missing,sources:snapshot.sources,mode:'deterministic'};
+   return {...finishIntelligenceClosure({db,scope,from:config.from,job,payload,now:now(),prove}),discovery:discovered};
+  }catch{
+   if(job?.status==='claimed'){try{return {...failIntelligenceClosure({db,scope,job,now:now()}),discovery:discovered};}catch{return {status:'unavailable',coverage:'unavailable'};}}
+   sourceFailures=Math.min(3,sourceFailures+1);retryAfter=now()+sourceFailures*5*MINUTE;
+   return {status:'unavailable',coverage:'unavailable'};
   }finally{busy=false;}
  };
  return Object.freeze({run});

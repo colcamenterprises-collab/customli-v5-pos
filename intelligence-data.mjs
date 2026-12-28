@@ -45,6 +45,7 @@ function scopeProof(db,tenantId,locationId){
   }
   return settings[0];
 }
+export function proveIntelligenceScope({db,tenantId,locationId}){scopeProof(db,tenantId,locationId);return true;}
 function scopeFor(db,tenantId,locationId,table,alias){
   const columns=tableColumns(db,table), tests=[], args=[];
   // NULL is included only after scopeProof verifies the service-owned single scope.
@@ -63,7 +64,7 @@ function findShift(db,tenantId,locationId,shiftId,priorTo,closedOnly=false,lates
   return db.prepare(sql+' ORDER BY '+ordering+' LIMIT 1').get(...args);
 }
 const exactClosed=(db,t,l,id,priorTo)=>findShift(db,t,l,id,priorTo,true);
-const shiftMetadata=row=>row?{id:row.id,openedAt:row.opened_at,closedAt:row.closed_at,status:row.closed_at?'closed':'open',businessDate:iso(parse(row.opened_at)+offset).slice(0,10)}:null;
+const shiftMetadata=row=>{if(!row)return null;const opened=Date.parse(row.opened_at),closed=row.closed_at===null?null:Date.parse(row.closed_at);if(!Number.isFinite(opened)||closed!==null&&(!Number.isFinite(closed)||closed<opened))return null;return {id:row.id,openedAt:row.opened_at,closedAt:row.closed_at,status:row.closed_at?'closed':'open',businessDate:iso(opened+offset).slice(0,10)};};
 
 // Dedicated owner-scoped shift picker (open and closed). The cursor is a shift ID in this
 // same proven location, never a caller-supplied timestamp/tenant or data fallback.
@@ -84,16 +85,17 @@ export function listIntelligenceShifts({db,user,tenantId,locationId,limit=100,be
   }
   const rows=db.prepare(sql+' ORDER BY (closed_at IS NULL) DESC,opened_at DESC,id DESC LIMIT ?').all(...args,limit+1);
   const page=rows.slice(0,limit);
-  return {timezone:'Asia/Bangkok',shifts:page.map(shiftMetadata),nextCursor:rows.length>limit?page[page.length-1].id:null};
+  return {timezone:'Asia/Bangkok',shifts:page.map(shiftMetadata).filter(Boolean),nextCursor:rows.length>limit?page[page.length-1].id:null};
 }
 function periodFor({db,tenantId,locationId,period='latest-shift',shiftId,fromTime,toTime,now=new Date(),closedOnly=false}){
   if(shiftId||period==='latest-shift'){
     const row=findShift(db,tenantId,locationId,shiftId,undefined,closedOnly,closedOnly&&!shiftId);
     if(!row&&shiftId)fail(404,closedOnly?'Closed shift not found.':'Shift not found.');
+    const meta=shiftMetadata(row);if(row&&!meta)fail(409,'Shift timing could not be verified.');
     const status=row?(row.closed_at?'closed':'open'):null;
     return {key:shiftId?'shift':'latest-shift',label:shiftId?(status==='open'?'Selected open shift':'Selected closed shift'):(closedOnly?'Latest closed shift':'Latest shift'),
       shiftId:row?.id??null,fromTime:row?.opened_at??null,toTime:row?.closed_at??null,timezone:'Asia/Bangkok',empty:!row,basis:'shift-opening-date',
-      businessDate:shiftMetadata(row)?.businessDate??null,status,shiftCount:row?1:0,closedShiftCount:status==='closed'?1:0,openShiftCount:status==='open'?1:0,
+      businessDate:meta?.businessDate??null,status,shiftCount:row?1:0,closedShiftCount:status==='closed'?1:0,openShiftCount:status==='open'?1:0,
       latestShift:shiftMetadata(findShift(db,tenantId,locationId)),latestClosedShift:shiftMetadata(exactClosed(db,tenantId,locationId)),closedOnly};
   }
   const current=+now;if(!Number.isFinite(current))fail(400,'Invalid reporting time.');

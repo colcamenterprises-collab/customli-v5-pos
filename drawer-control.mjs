@@ -130,7 +130,7 @@ export function registerNativePrintPermit(db,user,bytes,env=process.env){
  const s=scope(env);if(!registered(s,user))return null;
  const id=randomUUID(),expiresAt=new Date(Date.now()+180000).toISOString();
  db.prepare('DELETE FROM fraud_drawer_print_permits WHERE expires_at<=?').run(iso());
- db.prepare('INSERT INTO fraud_drawer_print_permits VALUES(?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,drawerDevice(user).id,hash(bytes),expiresAt);
+ db.prepare('INSERT INTO fraud_drawer_print_permits(permit_id,tenant_id,location_id,actor_id,device_id,digest,expires_at) VALUES(?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,drawerDevice(user).id,hash(bytes),expiresAt);
  return id;
 }
 function usePrintPermit(db,user,b,env){
@@ -155,7 +155,7 @@ function claim(db,user,id,address,env){
    if(!o||o.payment_method!=='Cash'||o.status!=='paid'||db.prepare('SELECT 1 FROM payment_corrections WHERE order_id=?').get(a.reference_id))error(409,'Original cash sale changed; drawer was not authorized');
   }
   const claimId=randomUUID(),claimedAt=iso();
-  db.prepare('INSERT INTO fraud_drawer_claims VALUES(?,?,?)').run(a.id,claimId,claimedAt);
+  db.prepare('INSERT INTO fraud_drawer_claims(command_id,claim_id,claimed_at) VALUES(?,?,?)').run(a.id,claimId,claimedAt);
   appendFraudAudit(db,verifiedActor(user),{type:'drawer.command',requestId:a.id+':claim',shiftId:a.shift_id,referenceId:a.reference_id,revised:{commandId:a.id,claimId,kind:a.kind,amountMinor:a.amount_minor,physicalMovement:'unknown'},authorizedBy:a.authorized_by,outcome:'recorded'},env);
   return {commandId:a.id,claimId,expiresAt:a.expires_at,printerAddress:bound,permitted:true};
  });
@@ -167,7 +167,7 @@ function report(db,user,id,claimId,outcome,env){
   if(!c)error(409,'Drawer command was not claimed');
   const prior=db.prepare('SELECT outcome FROM fraud_drawer_delivery_reports WHERE command_id=?').get(id);
   if(prior){if(prior.outcome!==outcome)error(409,'Drawer report conflicts with existing evidence');return {recorded:true,physicalMovement:'unknown'};}
-  db.prepare('INSERT INTO fraud_drawer_delivery_reports VALUES(?,?,?)').run(id,iso(),outcome);
+  db.prepare('INSERT INTO fraud_drawer_delivery_reports(command_id,reported_at,outcome) VALUES(?,?,?)').run(id,iso(),outcome);
   appendFraudAudit(db,verifiedActor(user),{type:'drawer.command.reported',requestId:id+':report',shiftId:a.shift_id,referenceId:a.reference_id,revised:{commandId:id,delivery:outcome,physicalMovement:'unknown'},outcome:outcome==='bytes_sent'?'recorded':'unknown'},env);
   return {recorded:true,physicalMovement:'unknown'};
  });
@@ -198,7 +198,7 @@ export function drawerSensorRoute({db,p,method,b,req,res,send,env=process.env}){
  });
  return tx(db,()=>{
   const get=db.prepare('SELECT payload_hash FROM fraud_drawer_sensor_events WHERE tenant_id=? AND location_id=? AND sensor_id=? AND sequence=?');
-  const add=db.prepare('INSERT INTO fraud_drawer_sensor_events VALUES(?,?,?,?,?,?,?,?,?,?)');
+  const add=db.prepare('INSERT INTO fraud_drawer_sensor_events(tenant_id,location_id,sensor_id,device_id,sequence,kind,state,observed_at,received_at,payload_hash) VALUES(?,?,?,?,?,?,?,?,?,?)');
   for(const e of rows){const old=get.get(s.tenant,s.location,cfg.sensorId,e.sequence);
    if(old){if(old.payload_hash!==e.payloadHash)error(409,'Sensor sequence conflicts with stored observation');continue}
    add.run(s.tenant,s.location,cfg.sensorId,cfg.deviceId,e.sequence,e.kind,e.state,e.observedAt,now,e.payloadHash);

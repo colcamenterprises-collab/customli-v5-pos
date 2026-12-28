@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {spawn} from 'node:child_process';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -22,7 +22,7 @@ async function reserve(){const s=createServer();s.listen(0,'127.0.0.1');await on
 async function runtime({enabled,subdir}){
  const port=await reserve(),dir=join(data,subdir),base='http://127.0.0.1:'+port+'/v5-test/api';
  // Explicit isolated environment rather than inheriting a live config.
- const env={PATH:process.env.PATH,HOME:data,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:tenantId,PLATFORM_LOCATION_ID:locationId,V5_REQUIRE_STAFF_ACCESS:'true',V5_FRAUD_FINANCE_SCOPE:enabled?tenantId+'/'+locationId:'',V5_FRAUD_FINANCE_CURRENCY:enabled?'THB':'',V5_DRAWER_CONTROL_ENABLED:'0'};
+ const env={PATH:process.env.PATH,HOME:data,PORT:String(port),V5_DATA_DIR:dir,V5_API_PREFIX:'/v5-test/api',V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:identity.url+'/introspect',PLATFORM_AUTH_SERVICE_SECRET:identity.secret,PLATFORM_TENANT_ID:tenantId,PLATFORM_LOCATION_ID:locationId,V5_REQUIRE_STAFF_ACCESS:'true',V5_FRAUD_FINANCE_SCOPE:enabled?tenantId+'/'+locationId:'',V5_FRAUD_FINANCE_CURRENCY:enabled?'THB':'',V5_FRAUD_DEDICATED_SCOPE:enabled?tenantId+'/'+locationId:'',V5_DRAWER_CONTROL_ENABLED:'0'};
  const child=spawn(process.execPath,['server.mjs'],{cwd:root,env,stdio:['ignore','pipe','pipe']});children.push(child);let logs='';child.stdout.on('data',v=>logs+=v);child.stderr.on('data',v=>logs+=v);
  const end=Date.now()+30000;let ready=false;while(Date.now()<end){if(child.exitCode!==null)break;try{if((await fetch(base+'/readyz')).ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,50))}
  assert.ok(ready,'isolated POS readiness: '+logs);
@@ -88,6 +88,33 @@ try{
  assert.equal(db.prepare('SELECT closed_at FROM shifts WHERE id=?').get(next.id).closed_at,null);
  assert.equal(db.prepare('SELECT count(*) n FROM orders').get().n,2);assert.ok(qr.id);assert.equal(db.prepare('SELECT count(*) n FROM payment_corrections').get().n,1);assert.equal(db.prepare('SELECT count(*) n FROM shift_cash_movements').get().n,1);
  assert.equal(db.prepare("SELECT count(*) n FROM fraud_audit_events WHERE event_type='payment.corrected'").get().n,1);
+ // Actual POS Grab checkout + restricted normalized statement source + owner exception/evidence route.
+ setRole('Owner');const grab=eq(await call('/sales-channels','POST',{name:'GrabFood',kind:'partner'}),201,'fixture Grab channel');
+ eq(await call('/sales-channels/prices','POST',{entries:[{channelId:grab.id,productId:product.id,priceMinor:product.price}]}),200,'fixture partner pricing');
+ const partner={idempotencyKey:key(),expectedShiftId:next.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],paymentMethod:'Partner',channelId:grab.id,partnerReference:'GF-778',partnerTicketTotalMinor:product.price};
+ const placed=eq(await call('/orders','POST',partner),201,'real partner checkout');
+ assert.equal(eq(await call('/orders','POST',partner),200,'same-key partner replay').id,placed.id);
+ eq(await call('/orders','POST',{...partner,idempotencyKey:key()}),409,'duplicate exact partner ref denied');
+ const openDate=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Asia/Bangkok'}).format(new Date(next.opened_at));
+ const from=new Date(openDate+'T00:00:00+07:00').toISOString(),to=new Date(Date.parse(from)+86400000).toISOString(),query=new URLSearchParams({from,to});
+ const financeScope={tenantId,locationId,currency:'THB'},file=join(data,'active','grab-settlement-v1.json'),financeRow={...financeScope,id:'fixture-provider-778',type:'order',reference:'GF778',referenceKind:'stable',serviceDate:openDate,grossMinor:product.price,merchantDiscountMinor:100,refundMinor:0,partnerCreditMinor:0,feesMinor:100,feeTaxMinor:7,netMinor:product.price-207};
+ const providerEnvelope={...financeScope,schemaVersion:1,provider:'grab',rows:[financeRow,{...financeRow,id:'fixture-provider-missing',reference:'GF-999'}]};
+ const orderRows=()=>db.prepare('SELECT * FROM orders ORDER BY id').all(),beforeProvider=orderRows();
+ let report=eq(await call('/anti-theft/exceptions?'+query,'GET',undefined,{}),200,'no provider');
+ assert(!report.exceptions.some(r=>r.type==='grab_amount_mismatch'||r.type==='grab_statement_order_unmatched'));
+ writeFileSync(file,JSON.stringify(providerEnvelope),{mode:0o600});
+ report=eq(await call('/anti-theft/exceptions?'+query,'GET',undefined,{}),200,'actual normalized provider fixture');
+ const diff=report.exceptions.find(r=>r.type==='grab_amount_mismatch'&&r.evidence.id===placed.id),unmatched=report.exceptions.find(r=>r.type==='grab_statement_order_unmatched'&&r.evidence.id==='fixture-provider-missing');
+ assert(diff);assert(unmatched);assert.equal(unmatched.financialExposureMinor,null);
+ const evidence=eq(await call('/anti-theft/exceptions/'+diff.id+'/evidence?'+query,'GET',undefined,{}),200,'paired owner evidence').record.record.grabSettlement;
+ assert.equal(evidence.statementStatus,'reconciled');assert.equal(evidence.matchBasis,'short_reference_operational_date_and_gross');assert.equal(evidence.feesMinor,100);assert.equal(evidence.feeTaxMinor,7);assert.equal(evidence.preFeeDifferenceMinor,-100);assert.equal(evidence.netDifferenceMinor,-207);assert.equal(evidence.bankSettlementStatus,'unverified');
+ setRole('Staff');eq(await call('/anti-theft/exceptions?'+query,'GET',undefined,{}),403,'staff cannot access provider evidence');setRole('Owner');
+ assert.deepEqual(orderRows(),beforeProvider);
+ writeFileSync(file,JSON.stringify({...providerEnvelope,rows:[financeRow,financeRow]}),{mode:0o600});
+ report=eq(await call('/anti-theft/exceptions?'+query,'GET',undefined,{}),200,'duplicate provider snapshot denied');
+ assert(!report.exceptions.some(r=>r.type==='grab_amount_mismatch'||r.type==='grab_statement_order_unmatched'));
+ assert.deepEqual(orderRows(),beforeProvider);
+ console.log('PASS actual Grab checkout, exact partner duplicate guard, restricted normalized statement, scoped owner fee evidence, partial unmatched no exposure, invalid provider unavailable, staff denied and orders unchanged.');
  // Separate fresh SQLite for exact default-off backward-compatibility.
  const off=await runtime({enabled:false,subdir:'off'});const plain=(path,method='GET',body)=>off.call(path,method,body,{});
  assert.equal(eq(await plain('/shift'),200,'default-off shift').fraudFinanceEnabled,false);

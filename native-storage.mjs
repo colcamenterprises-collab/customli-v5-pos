@@ -15,3 +15,6 @@ export const printJobs=async()=>(await op('prints','readonly',s=>s.getAll())).fi
 export const savePrintJob=job=>op('prints','readwrite',s=>s.put({...job,scope:scope()}));
 
 export async function resolveCommand(key,resolution){const id=scope()+':'+key,record=await op('commands','readonly',s=>s.get(id));if(record)await op('commands','readwrite',s=>s.put({...record,state:'resolved',resolution,resolvedAt:Date.now()}));}
+
+// Persist server-directed recovery pacing without reintroducing an acknowledged row.
+export async function deferCommand(key,retryAfterMs){const id=scope()+':'+key,db=await database(),delay=Number.isFinite(retryAfterMs)?Math.max(1000,retryAfterMs):1000;return new Promise((resolve,reject)=>{const tx=db.transaction('commands','readwrite'),store=tx.objectStore('commands'),get=store.get(id);get.onsuccess=()=>{const row=get.result;if(row&&row.state!=='resolved')store.put({...row,retryAt:Math.max(row.retryAt||0,Date.now()+delay)})};get.onerror=()=>reject(get.error);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('Local recovery pacing was interrupted'))})}

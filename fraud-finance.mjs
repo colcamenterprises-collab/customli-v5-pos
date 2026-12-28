@@ -79,7 +79,7 @@ export function recordFraudSale(db,user,sale,audit,env=process.env){
  const s=scope(user,env,true);openShift(db,s,sale.shiftId);
  const row=db.prepare('SELECT created_at,total,discount_total,payment_method,tenant_id,shift_id FROM orders WHERE id=?').get(sale.id);
  if(!row||row.shift_id!==sale.shiftId||row.tenant_id!==s.tenant||row.payment_method!==sale.paymentMethod)fail(409,'Sale attribution does not match');
- db.prepare('INSERT INTO fraud_sale_attribution VALUES(?,?,?,?,?,?,?, ?,?)').run(sale.id,s.tenant,s.location,sale.shiftId,user.id,user.device.id,row.payment_method,row.total-row.discount_total,row.created_at);
+ db.prepare('INSERT INTO fraud_sale_attribution(order_id,tenant_id,location_id,shift_id,staff_id,device_id,original_method,amount_minor,created_at) VALUES(?,?,?,?,?,?,?, ?,?)').run(sale.id,s.tenant,s.location,sale.shiftId,user.id,user.device.id,row.payment_method,row.total-row.discount_total,row.created_at);
  mustAudit(audit,db,user,{type:'payment.recorded',requestId:'sale:'+sale.requestId,shiftId:sale.shiftId,referenceId:sale.id,revised:{currency:'THB',paymentMethod:row.payment_method,amountMinor:row.total-row.discount_total,channelId:sale.channelId},outcome:'recorded'},env);
  if(row.discount_total)mustAudit(audit,db,user,{type:'discount.applied',requestId:'discount:'+sale.requestId,shiftId:sale.shiftId,referenceId:sale.id,original:{valueMinor:row.total},revised:{currency:'THB',valueMinor:row.total-row.discount_total,discountMinor:row.discount_total},reason:sale.discountReason||'Configured discount',authorizedBy:sale.discountApprover||user.id,outcome:'recorded'},env);
 }
@@ -91,7 +91,7 @@ function setPolicy(db,s,user,b,audit,env){
  if(b.refundsEnabled)fail(409,'Refunds remain restricted until the independent refund and drawer control is verified');
  const revised={staffCashMovements:b.staffCashMovements,approvalThresholdMinor:minor(b.approvalThresholdMinor),requireMoneyInPhoto:b.requireMoneyInPhoto,refundsEnabled:false,version:previous.version+1};
  return atomic(db,()=>{
-  db.prepare('INSERT INTO fraud_finance_policy VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id) DO UPDATE SET staff_cash_movements=excluded.staff_cash_movements,approval_threshold_minor=excluded.approval_threshold_minor,require_money_in_photo=excluded.require_money_in_photo,refunds_enabled=excluded.refunds_enabled,version=excluded.version').run(s.tenant,s.location,+revised.staffCashMovements,revised.approvalThresholdMinor,+revised.requireMoneyInPhoto,0,revised.version);
+  db.prepare('INSERT INTO fraud_finance_policy(tenant_id,location_id,staff_cash_movements,approval_threshold_minor,require_money_in_photo,refunds_enabled,version) VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id) DO UPDATE SET staff_cash_movements=excluded.staff_cash_movements,approval_threshold_minor=excluded.approval_threshold_minor,require_money_in_photo=excluded.require_money_in_photo,refunds_enabled=excluded.refunds_enabled,version=excluded.version').run(s.tenant,s.location,+revised.staffCashMovements,revised.approvalThresholdMinor,+revised.requireMoneyInPhoto,0,revised.version);
   mustAudit(audit,db,user,{type:'finance.policy.changed',requestId:'finance.policy:'+key(b.requestId),original:previous,revised,authorizedBy:user.id,outcome:'recorded'},env);return revised;
  });
 }
@@ -118,7 +118,7 @@ function movement(db,s,user,b,audit,drawer,env){
   const id=randomUUID(),at=now(),approvedBy=user.role==='Owner'?user.id:null;
   db.prepare('INSERT INTO shift_cash_movements(id,shift_id,direction,amount,description,place,recorded_by,created_at,tenant_id) VALUES(?,?,?,?,?,?,?,?,?)').run(id,shiftId,direction,amount,reason,place,user.id,at,s.tenant);
   if(photo)db.prepare('INSERT INTO shift_movement_receipts(movement_id,image_jpeg,uploaded_by,created_at) VALUES(?,?,?,?)').run(id,photo,user.id,at);
-  db.prepare('INSERT INTO fraud_money_movement_intents VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,shiftId,user.id,user.device.id,requestId,digest,approvedBy,at);
+  db.prepare('INSERT INTO fraud_money_movement_intents(movement_id,tenant_id,location_id,shift_id,actor_id,device_id,request_id,payload_hash,approved_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,shiftId,user.id,user.device.id,requestId,digest,approvedBy,at);
   mustAudit(audit,db,user,{type:'cash.movement',requestId:'cash.movement:'+requestId,shiftId,referenceId:id,revised:{currency:'THB',direction,amountMinor:amount,place,receiptAttached:!!photo},reason,authorizedBy:approvedBy,outcome:'recorded'},env);
   const drawerAuthorization=drawer(db,user,{type:direction==='in'?'money.in':'money.out',referenceId:id,shiftId},env);
   return {id,shiftId,direction,amountMinor:amount,replayed:false,drawerAuthorization};
@@ -141,7 +141,7 @@ function correction(db,s,user,b,audit,env,getOrder){
   const a=db.prepare('SELECT * FROM fraud_sale_attribution WHERE order_id=? AND tenant_id=? AND location_id=?').get(orderId,s.tenant,s.location);
   if(!a)fail(409,'Original staff attribution unavailable; use owner reconciliation for a historical receipt');
   const amount=minor(o.total-o.discount_total),id=randomUUID(),at=now();
-  db.prepare('INSERT INTO fraud_payment_corrections VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,requestId,digest,orderId,o.shift_id,user.id,user.device?.id||null,a.staff_id,a.created_at,o.payment_method,method,amount,o.received,o.change_due,amount,0,reason,at);
+  db.prepare('INSERT INTO fraud_payment_corrections(id,tenant_id,location_id,request_id,payload_hash,order_id,shift_id,actor_id,device_id,original_staff_id,original_created_at,previous_method,new_method,amount_minor,original_received,original_change,revised_received,revised_change,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,requestId,digest,orderId,o.shift_id,user.id,user.device?.id||null,a.staff_id,a.created_at,o.payment_method,method,amount,o.received,o.change_due,amount,0,reason,at);
   db.prepare('INSERT INTO payment_corrections(id,order_id,previous_method,new_method,reason,created_at,approved_by,tenant_id) VALUES(?,?,?,?,?,?,?,?)').run(id,orderId,o.payment_method,method,reason,at,user.username,s.tenant);
   db.prepare('UPDATE orders SET payment_method=?,received=?,change_due=0 WHERE id=? AND tenant_id=?').run(method,amount,orderId,s.tenant);
   db.prepare('INSERT INTO manager_approvals(id,manager_id,requester_id,action,order_id,created_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,user.id,'payment_correction',orderId,at);
@@ -164,7 +164,7 @@ function openFraudShift(db,s,user,b,audit,env){
   if(exception&&(user.role!=='Owner'||!reason))fail(403,'Owner must verify the starting cash and provide a reason');
   const id=randomUUID(),at=now();
   db.prepare('INSERT INTO shifts(id,opened_at,opening_cash,tenant_id) VALUES(?,?,?,?)').run(id,at,opening,s.tenant);
-  db.prepare('INSERT INTO fraud_shift_openings VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,user.device.id,requestId,digest,opening,retained,reason,at);
+  db.prepare('INSERT INTO fraud_shift_openings(shift_id,tenant_id,location_id,actor_id,device_id,request_id,payload_hash,opening_minor,prior_retained_minor,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,user.device.id,requestId,digest,opening,retained,reason,at);
   mustAudit(audit,db,user,{type:'shift.opened',requestId:'finance.open:'+requestId,shiftId:id,referenceId:id,original:{priorRetainedMinor:retained},revised:{currency:'THB',openingCashMinor:opening},reason,authorizedBy:exception?user.id:null,outcome:'recorded'},env);
   return {shift:openShift(db,s,id),replayed:false};
  });
@@ -214,7 +214,7 @@ export function validateFraudClose(db,user,shift,b,env=process.env){
 export function recordFraudClose(db,user,shift,close,expected,audit,env=process.env){
  if(!close)return;
  const {s,requestId,denominations,counted,banked,retained}=close,at=now();
- db.prepare('INSERT INTO fraud_shift_cash_counts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(shift.id,s.tenant,s.location,user.id,user.device.id,requestId,hash({denominations,banked,retained}),JSON.stringify(denominations),counted,banked,retained,expected,counted-expected,at);
+ db.prepare('INSERT INTO fraud_shift_cash_counts(shift_id,tenant_id,location_id,actor_id,device_id,request_id,payload_hash,denominations_json,counted_minor,banked_minor,retained_minor,expected_minor,variance_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(shift.id,s.tenant,s.location,user.id,user.device.id,requestId,hash({denominations,banked,retained}),JSON.stringify(denominations),counted,banked,retained,expected,counted-expected,at);
  mustAudit(audit,db,user,{type:'shift.closed',requestId:'finance.close:'+requestId,shiftId:shift.id,referenceId:shift.id,original:{openingCashMinor:shift.opening_cash,openedAt:shift.opened_at},revised:{currency:'THB',countedMinor:counted,bankedMinor:banked,retainedMinor:retained,expectedMinor:expected,varianceMinor:counted-expected,denominations},outcome:'recorded'},env);
 }
 
