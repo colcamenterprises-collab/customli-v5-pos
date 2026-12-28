@@ -809,6 +809,8 @@ test('shift-close wastage evidence and stale review, atomic real movements, exac
  assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'beef',quantity:100,unit:'g',reason:'Prep trim'}]}),e=>e.status===409);
  assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'roll',quantity:1.5,unit:'each',reason:'test'}]}),e=>e.status===400);
  assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'beef',quantity:10,unit:'ml',reason:'test'}]}),e=>e.status===400);
+ assert.throws(()=>submit({...none,decision:'additional',entries:[{itemId:'beef',quantity:10.0000001,unit:'g',reason:'precision'}]}),e=>e.status===400);
+ assert.throws(()=>recordShiftClosingWaste(db,wasteUser,record,{...base,closingWaste:none},wasteEnv),/requires the shift-close transaction/);
  const additional={...none,decision:'additional',entries:[{itemId:'beef',quantity:50,unit:'g',reason:'Dropped after prep'},{itemId:'roll',quantity:2,unit:'each',reason:'Burnt'}]};
  assert.throws(()=>submit(additional,()=>{throw Error('cash close failed')}),/cash close failed/);
  assert.equal(db.prepare('SELECT count(*) n FROM stock_movements').get().n,2);assert.equal(db.prepare('SELECT count(*) n FROM stock_shift_waste_closures').get().n,0);

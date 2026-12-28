@@ -156,13 +156,14 @@ function wasteClosePayload(b){
 /* Called only within the existing shift-close BEGIN IMMEDIATE transaction. */
 export function recordShiftClosingWaste(db,user,record,b,env=process.env){
  if(!shiftCloseWasteEnabled(env)){if(Object.hasOwn(b,'closingWaste'))fail(409,'Shift-close wastage is no longer enabled; refresh the shift report.');return null;}
+ if(!db.isTransaction)throw Error('Shift-close wastage requires the shift-close transaction.');
  const s=wasteCloseScope(user,env),shift=liveWasteShift(db,s,record.id),requestId=b.requestId;
  if(b.shiftId!==shift.id||typeof requestId!=='string'||!/^[A-Za-z0-9_.:-]{8,100}$/.test(requestId))fail(409,'Original shift close request is required.');
  const payload=wasteClosePayload(b.closingWaste),view=wasteCloseProjection(db,s,shift);
  if(payload.fingerprint!==view.fingerprint)fail(409,'Recorded wastage has changed. Review the latest wastage and confirm again.');
  const seen=new Set(),lines=payload.entries.map(e=>{
   const product=item(db,s,e.itemId),base=e.quantity;
-  if(product.base_unit!==e.unit||e.unit==='each'&&!Number.isSafeInteger(base))fail(400,'Use the current recorded base unit and a valid quantity.');
+  if(product.base_unit!==e.unit||e.unit==='each'&&!Number.isSafeInteger(base)||e.unit!=='each'&&factorRound(base)!==base)fail(400,'Use the current recorded base unit and a valid quantity.');
   const token=JSON.stringify([e.itemId,base,e.reason.toLowerCase()]);if(seen.has(token)||view.recorded.some(r=>r.itemId===e.itemId&&r.quantityBase===base&&r.reason.trim().toLowerCase()===e.reason.toLowerCase()))fail(409,'This wastage is already listed; enter only missed events with a distinct reason.');seen.add(token);
   return {...e,name:product.name,quantityBase:base,baseUnit:e.unit};
  });
