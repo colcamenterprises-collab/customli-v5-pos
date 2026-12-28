@@ -47,8 +47,24 @@ try{
    if(scenario==='changed-tenant'||scenario==='changed-account'||scenario==='changed-location'){await p.getByRole('button',{name:'Shift Open'}).waitFor();assert.equal(await p.getByRole('alertdialog',{name:'Saved payment'}).count(),0);await p.waitForTimeout(350);assert.equal(requests.length,initialCount);assert.equal((await read()).length,1);console.log('PASS '+scenario+' does not expose or replay the saved payment');continue}
    await p.getByRole('alertdialog',{name:'Saved payment'}).waitFor();assert(await p.getByText('Do not collect payment again. Retry only the original saved payment.').isVisible());await p.waitForTimeout(350);assert.equal(requests.length,initialCount);
    if(scenario==='changed-shift'){assert(await p.getByRole('button',{name:'Retry saved payment'}).isDisabled());assert.equal((await read()).length,1);console.log('PASS changed shift blocks recovery and preserves original');continue}
-   if(scenario==='reload-long429'){await p.getByRole('button',{name:'Retry saved payment'}).click();await p.getByText('The payment service asked us to wait. Try again after the displayed time.',{exact:true}).waitFor();assert.equal(requests.length,initialCount);}
-   await p.clock.setFixedTime(new Date(Date.now()+65000));await p.getByRole('button',{name:'Retry saved payment'}).click();try{await p.waitForFunction(()=>document.body.innerText.includes('Receipt #42')||document.body.innerText.includes('#42'),{},{timeout:10000})}catch(e){console.error('RECOVERY DEBUG',scenario,requests.length,await p.locator('body').innerText(),errors);throw e}
+   const deadline=records[0].retryAt;assert(Number.isSafeInteger(deadline)&&deadline>0,'saved retry deadline is durable');
+   const retryButton=p.getByRole('button',{name:'Retry saved payment'});
+   if(scenario==='reload-long429'){
+    const waitForIdle=()=>p.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent.trim()==='Retry saved payment'&&!button.disabled));
+    // Advance only to times immediately BEFORE the persisted server deadline.
+    // An early local hold must neither send a POST nor write a later deadline.
+    for(const before of [deadline-1000,deadline-1]){
+     await p.clock.setFixedTime(new Date(before));
+     await retryButton.click();
+     await p.getByText('The payment service asked us to wait. Try again after the displayed time.',{exact:true}).waitFor();
+     await waitForIdle();
+     assert.equal(requests.length,initialCount);
+     const still=await read();assert.equal(still.length,1);assert.equal(still[0].retryAt,deadline,'early staff retry must not extend the server-directed deadline');
+    }
+   }
+   // Use the actual durable deadline, not a host clock estimate. Await the
+   // previous action's completion before the boundary-crossing retry.
+   await p.clock.setFixedTime(new Date(Math.max(deadline,await p.evaluate(()=>Date.now()))+1));await retryButton.click();try{await p.waitForFunction(()=>document.body.innerText.includes('Receipt #42')||document.body.innerText.includes('#42'),{},{timeout:10000})}catch(e){console.error('RECOVERY DEBUG',scenario,requests.length,await p.locator('body').innerText(),errors);throw e}
    assert.equal(payments.size,1);assert.equal(requests.length,initialCount+1);for(const b of requests){const {approval:discard,...safe}=b;assert.deepEqual(safe,financial)}assert(!('approval' in requests.at(-1)));assert.equal((await read()).length,0);assert.deepEqual(errors,[]);console.log('PASS '+scenario+': reload/manual exact key, one receipt, no premature replay');
   }finally{await c.close()}
  }
