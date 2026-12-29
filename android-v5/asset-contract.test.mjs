@@ -8,9 +8,9 @@ const read=file=>readFileSync(path.join(root,file),'utf8');
 test('upgrade retains package identity and universal branding',()=>{
  assert.match(read('android-v5/app/build.gradle'),/applicationId "io.customli.v5pos"/);
  assert.match(read('android-v5/app/src/main/res/values/strings.xml'),/<string name="app_name">Customli<\/string>/);
- assert.match(read('android-v5/app/build.gradle'),/versionCode\(testEnvironment \? 10023 : 10024\)/);
- assert.match(read('android-v5/app/build.gradle'),/versionName\(testEnvironment \? "1\.2\.11" : "1\.2\.12"\)/);
- assert.match(read('universal.jsx'),/const VERSION=environment==='test'\?'1\.2\.11':'1\.2\.12'/);
+ assert.match(read('android-v5/app/build.gradle'),/versionCode\(testEnvironment \? 10024 : 10024\)/);
+ assert.match(read('android-v5/app/build.gradle'),/versionName\(testEnvironment \? "1\.2\.12" : "1\.2\.12"\)/);
+ assert.match(read('universal.jsx'),/const VERSION=environment==='test'\?'1\.2\.12':'1\.2\.12'/);
 });
 test('credentials use authenticated encryption and backups are disabled',()=>{
  const native=read('android-v5/app/src/main/java/io/customli/pos/DeviceIdentityPlugin.java');
