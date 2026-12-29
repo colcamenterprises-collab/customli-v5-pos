@@ -119,7 +119,7 @@ export function snapshotSaleCost(db,lineId,productId,qty,options={}){
      if(cost===null)flag('Removal cost unavailable: '+ing.name);else if(unitCost!==null)unitCost+=cost;
      const provenance=parentIngredients.filter(c=>c.ingredient_id===ing.id&&c.stock_unit===ing.base_unit);
      const approved=provenance.length&&provenance.every(c=>c.cost_revision_id&&c.cost_revision_id===provenance[0].cost_revision_id)?provenance[0]:null;
-     components.push({...component,quantity:delta,stock_base_per_item:delta,cost_minor:cost,...(approved?{cost_source:'approved purchase revision',cost_revision_id:approved.cost_revision_id,cost_evidence:approved.cost_evidence}:{}),...(!completeParentIngredients?{issue:'Only verified parent quantity deducted; parent stock coverage is incomplete'}:{})});
+     components.push({...component,quantity:delta,stock_base_per_item:delta,cost_minor:cost,...(approved?{cost_source:'approved purchase revision',cost_revision_id:approved.cost_revision_id,cost_revision_status:approved.cost_revision_status,cost_evidence:approved.cost_evidence}:{}),...(!completeParentIngredients?{issue:'Only verified parent quantity deducted; parent stock coverage is incomplete'}:{})});
    }
    const mappings=db.prepare('SELECT i.*,fm.quantity FROM food_modifier_ingredients fm JOIN food_ingredients i ON i.id=fm.ingredient_id WHERE fm.option_id=? ORDER BY i.id').all(m.option_id);
    if(!mappings.length&&!ref&&!removals.length){
@@ -139,7 +139,7 @@ export function snapshotSaleCost(db,lineId,productId,qty,options={}){
      const cost=basis?Math.round(delta*basis.cost_evidence.unitCostMinor):mappedModifierCostMinor(ing,delta);
      if(!Number.isFinite(cost))flag('Modifier costing unavailable: '+m.option_name);
      else if(unitCost!==null)unitCost+=cost;
-     components.push({...component,cost_minor:Number.isFinite(cost)?cost:null,stock_base_per_item:delta,...(basis?{cost_source:'approved purchase revision',cost_revision_id:basis.cost_revision_id,cost_evidence:basis.cost_evidence}:{})});
+     components.push({...component,cost_minor:Number.isFinite(cost)?cost:null,stock_base_per_item:delta,...(basis?{cost_source:'approved purchase revision',cost_revision_id:basis.cost_revision_id,cost_revision_status:basis.cost_revision_status,cost_evidence:basis.cost_evidence}:{})});
    }
  }
  if(complete&&unitCost<0){complete=false;reason='Modifier deductions exceed recipe cost';}

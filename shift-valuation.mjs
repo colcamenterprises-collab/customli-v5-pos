@@ -10,37 +10,53 @@ const parse=v=>{try{return JSON.parse(v)}catch{return null}};
 const statusError=(status,reason)=>({status,reason,rows:[]});
 const time=v=>typeof v==='string'&&Number.isFinite(Date.parse(v));
 const validCost=r=>r.complete===1&&Number.isSafeInteger(r.quantity)&&r.quantity>0&&r.quantity===r.sold_quantity&&minor(r.per_item_cost_minor)&&minor(r.total_cost_minor)&&r.per_item_cost_minor*r.quantity===r.total_cost_minor;
-function quality(lines){
- const components=[];let estimatedLines=0,unverifiedLines=0,estimated=0,purchased=0,recorded=0;
+function approvedRevisionEvidence(db,scope,c,chargedAt,cache){
+ const e=c?.cost_evidence,id=c?.cost_revision_id;
+ if(c?.cost_source!=='approved purchase revision'||!['approved','review_required'].includes(c.cost_revision_status)||!uuid(id)||!scope||!time(chargedAt)||!e||e.source!=='owner_attested_recorded_receipt'||!c.ingredient_id||!['each','g','ml'].includes(e.baseUnit)||e.baseUnit!==c.stock_unit||!Number.isFinite(e.unitCostMinor)||e.unitCostMinor<=0||!time(e.effectiveAt)||!e.receiptId||!e.purchaseId||!e.supplierId||!tableExists(db,'verified_recipe_cost_revisions'))return null;
+ if(!cache.has(id))cache.set(id,db.prepare('SELECT id,revision,recipe_id,approved_at,lines_json FROM verified_recipe_cost_revisions WHERE id=? AND tenant_id=? AND location_id=?').get(id,scope.tenantId,scope.locationId)||null);
+ const r=cache.get(id),lines=parse(r?.lines_json);
+ if(!r||!Number.isSafeInteger(r.revision)||r.revision<1||!time(r.approved_at)||Date.parse(r.approved_at)>Date.parse(chargedAt)||!Array.isArray(lines))return null;
+ const matches=lines.filter(l=>l.ingredientId===c.ingredient_id&&l.baseUnit===c.stock_unit&&l.evidence?.source==='owner_attested_recorded_receipt'&&['receiptId','purchaseId','supplierId','baseUnit','unitCostMinor','effectiveAt'].every(k=>l.evidence[k]===e[k]));
+ if(!matches.length)return null;
+ return {revisionId:id,revision:r.revision,receiptId:e.receiptId,effectiveAt:e.effectiveAt,evidenceSource:'owner_attested_recorded_receipt',revisionStatus:c.cost_revision_status==='review_required'?'review_required':'approved'};
+}
+function quality(db,scope,chargedAt,lines,cache){
+ const components=[],revisionIds=new Set();let estimatedLines=0,unverifiedLines=0,approvedReceiptLines=0,fullyApprovedLines=0,reviewRequiredLines=0,estimated=0,purchased=0,approved=0,stale=0,recorded=0;
  for(const l of lines){
   if(!validCost(l)){unverifiedLines++;continue}
   recorded+=l.total_cost_minor;
-  const parts=parse(l.components_json);let hasEstimate=false,unknown=false;
+  const parts=parse(l.components_json);let hasEstimate=false,unknown=false,approvedParts=0,staleParts=0,held=false;
   if(!Array.isArray(parts)||!parts.length){unverifiedLines++;continue}
   for(const c of parts){
    const raw=Number.isFinite(c?.per_serve_cost_minor)?c.per_serve_cost_minor:(c?.line_type==='modifier'&&Number.isFinite(c.cost_minor)?c.cost_minor:null);
-   const source=c?.cost_source==='purchasing'?'purchasing':['manual estimate','manual override'].includes(c?.cost_source)?c.cost_source:'unverified';
+   const evidence=approvedRevisionEvidence(db,scope,c,chargedAt,cache);
+   const heldComponent=c?.cost_revision_status==='review_required'&&!evidence;if(heldComponent)held=true;
+   const source=evidence?'approved purchase revision':c?.cost_source==='purchasing'&&!heldComponent?'purchasing':['manual estimate','manual override'].includes(c?.cost_source)?c.cost_source:'unverified';
    const value=raw===null?null:raw*l.quantity;
-   if(source==='purchasing'&&value!==null)purchased+=value;
+   if(evidence&&value!==null){if(evidence.revisionStatus==='review_required'){stale+=value;staleParts++;}else{approved+=value;approvedParts++;}revisionIds.add(evidence.revisionId)}
+   else if(source==='purchasing'&&value!==null)purchased+=value;
    else if(source.startsWith('manual')&&value!==null){estimated+=value;hasEstimate=true}
    else unknown=true;
-   components.push({lineId:l.id,ingredientId:c?.ingredient_id??null,name:c?.name??c?.ingredient_name??c?.line_name??null,source,amountMinor:value===null?null:amount(value)});
+   components.push({lineId:l.id,ingredientId:c?.ingredient_id??null,name:c?.name??c?.ingredient_name??c?.line_name??null,source,amountMinor:value===null?null:amount(value),...(evidence||c?.cost_revision_status==='review_required'?evidence||{revisionStatus:'review_required'}:{})});
   }
+  if(approvedParts)approvedReceiptLines++;if(staleParts||held)reviewRequiredLines++;if(approvedParts===parts.length)fullyApprovedLines++;
   if(hasEstimate)estimatedLines++;if(unknown)unverifiedLines++;
  }
- const purchaseSourcedCogs=amount(purchased),estimatedCogs=amount(estimated);
- const residual=purchaseSourcedCogs===null||estimatedCogs===null?null:amount(recorded-purchaseSourcedCogs-estimatedCogs);
+ const purchaseSourcedCogs=amount(purchased),estimatedCogs=amount(estimated),approvedReceiptCogs=amount(approved),reviewRequiredCogs=amount(stale);
+ const residual=[purchaseSourcedCogs,estimatedCogs,approvedReceiptCogs,reviewRequiredCogs].some(v=>v===null)?null:amount(recorded-purchaseSourcedCogs-estimatedCogs-approvedReceiptCogs-reviewRequiredCogs);
  const complete=lines.length>0&&lines.every(validCost);
- return {status:!complete?'incomplete':estimatedLines?'contains_estimates':unverifiedLines||residual!==0?'unverified':'purchase_sourced',purchaseSourcedCogs,estimatedCogs,unclassifiedCogs:residual,estimatedLines,unverifiedLines,components};
+ const allApproved=complete&&fullyApprovedLines===lines.length;
+ return {status:!complete?'incomplete':estimatedLines?'contains_estimates':unverifiedLines?'unverified':reviewRequiredLines?'review_required':allApproved?'owner_attested_receipt':approvedReceiptLines?'mixed_sources':residual!==0?'unverified':'purchase_sourced',purchaseSourcedCogs,estimatedCogs,approvedReceiptCogs,reviewRequiredCogs,unclassifiedCogs:residual,estimatedLines,unverifiedLines,approvedReceiptLines,fullyApprovedLines,reviewRequiredLines,revisionIds:[...revisionIds],components};
 }
-function orderRows(db,where,args){
+function orderRows(db,where,args,scope){
+ const revisionCache=new Map();
  const orders=db.prepare("SELECT id,receipt_number,created_at,shift_id,channel_id,discount_total FROM orders WHERE status IN ('paid','refunded') AND "+where+" ORDER BY created_at,id").all(...args);
  const lines=db.prepare("SELECT i.id,i.order_id,i.product_id,i.name,i.price,i.quantity sold_quantity,i.discount_amount,i.partner_discount,c.quantity,c.complete,c.per_item_cost_minor,c.total_cost_minor,c.components_json,c.reason, (SELECT COUNT(*) FROM order_item_modifiers m WHERE m.order_item_id=i.id) modifiers FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=i.id WHERE o.status IN ('paid','refunded') AND "+where.replaceAll(/\b(id|shift_id)\b/g,'o.$1')).all(...args);
  const byOrder=new Map(orders.map(o=>[o.id,[]]));for(const l of lines)byOrder.get(l.order_id)?.push(l);
  const rows=orders.map(o=>{
   const ls=byOrder.get(o.id),costed=ls.filter(validCost),sum=costed.reduce((a,l)=>a+l.total_cost_minor,0),known=minor(sum)&&costed.length?sum:null;
   const complete=ls.length>0&&costed.length===ls.length&&known!==null;
-  return {orderId:o.id,receiptNumber:o.receipt_number,chargedAt:o.created_at,shiftId:o.shift_id,cogs:complete?known:null,knownCogs:known,costedLines:costed.length,totalLines:ls.length,status:complete?'available':known===null?'unavailable':'partial',costQuality:quality(ls),reason:complete?null:'Incomplete or inconsistent sale-time recipe costs; original prepared quantities retained, including refunded food.'};
+  return {orderId:o.id,receiptNumber:o.receipt_number,chargedAt:o.created_at,shiftId:o.shift_id,cogs:complete?known:null,knownCogs:known,costedLines:costed.length,totalLines:ls.length,status:complete?'available':known===null?'unavailable':'partial',costQuality:quality(db,scope,o.created_at,ls,revisionCache),reason:complete?null:'Incomplete or inconsistent sale-time recipe costs; original prepared quantities retained, including refunded food.'};
  });
  return {rows,lines,orders};
 }
@@ -120,11 +136,11 @@ export function handleShiftValuation({db,user,url,p,method,res,send,tenantId,loc
    if([...url.searchParams.keys()].some(k=>k!=='shiftId')||url.searchParams.getAll('shiftId').length!==1||!uuid(url.searchParams.get('shiftId')))fail(400,'Choose an exact shift.');
    const shiftId=url.searchParams.get('shiftId'),shift=db.prepare('SELECT id,opened_at,closed_at FROM shifts WHERE id=?').get(shiftId);
    if(!shift)fail(404,'Shift not found.');if(!time(shift.closed_at)||!time(shift.opened_at)||Date.parse(shift.closed_at)<Date.parse(shift.opened_at))fail(409,'Closed shift evidence is unavailable.');
-   const data=orderRows(db,'shift_id=?',[shiftId]),stock=stockRows(db,scope,shiftId,data);
+   const data=orderRows(db,'shift_id=?',[shiftId],scope),stock=stockRows(db,scope,shiftId,data);
    return send(res,200,{scope:identity,shiftId,currency:locale.currency,timezone:locale.timezone,businessDate:new Date(Date.parse(shift.opened_at)+7*3600000).toISOString().slice(0,10),stock,orders:{status:data.rows.every(r=>r.status==='available')?'available':'partial',rows:data.rows}}),true;
   }
   if(url.search||!uuid(orderMatch[1]))fail(400,'Choose an exact receipt.');
-  const data=orderRows(db,'id=?',[orderMatch[1]]);if(data.rows.length!==1)fail(404,'Receipt not found.');
+  const data=orderRows(db,'id=?',[orderMatch[1]],scope);if(data.rows.length!==1)fail(404,'Receipt not found.');
   return send(res,200,{scope:identity,currency:locale.currency,...data.rows[0]}),true;
  }catch(e){send(res,e.status||500,{message:e.status?e.message:'Valuation evidence could not be verified.'});return true;}
 }
