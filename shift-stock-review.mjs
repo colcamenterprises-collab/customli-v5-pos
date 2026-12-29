@@ -1,3 +1,4 @@
+import {closingManualPurchaseEvidence,manualPurchaseReviewFor} from './stock-closing-manual-evidence.mjs';
 import { consumptionFromSnapshots, variance } from './stock-math.mjs';
 const valid=n=>Number.isFinite(n)&&n>=0;
 const time=t=>typeof t==='string'&&Number.isFinite(Date.parse(t));
@@ -26,9 +27,9 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
  if(!shift.closed_at)return result('shift_open');
  const end=closedCount(db,s,shiftId);
  if(end.length!==1)return result(end.length?'ambiguous_closing_counts':'missing_closing_count');
- const closing=end[0],currentUnits=recordedUnits(closing);
- const rows=entries(db,closing.id).map(e=>({itemId:e.item_id,name:currentUnits.get(e.item_id)?.name||e.name,unit:currentUnits.get(e.item_id)?.base_unit??null,closing:valid(e.quantity_base)?e.quantity_base:null,opening:null,used:null,received:null,wastage:null,adjustments:null,expected:null,difference:null}));
- const stop=reason=>result('incomplete',rows.map(r=>incomplete(r,reason)));
+ const closing=end[0],currentUnits=recordedUnits(closing),manualEvidence=closingManualPurchaseEvidence(db,s,shiftId,closing.id);
+ const rows=entries(db,closing.id).map(e=>({manualPurchaseEvidence:manualPurchaseReviewFor(manualEvidence,e.item_id),itemId:e.item_id,name:currentUnits.get(e.item_id)?.name||e.name,unit:currentUnits.get(e.item_id)?.base_unit??null,closing:valid(e.quantity_base)?e.quantity_base:null,opening:null,used:null,received:null,wastage:null,adjustments:null,expected:null,difference:null}));
+ const stop=reason=>({...result('incomplete',rows.map(r=>incomplete(r,reason))),manualPurchaseEvidence:manualEvidence});
  if(!rows.length)return result('missing_closing_count');
  if(![shift.opened_at,shift.closed_at,closing.submitted_at].every(time)||Date.parse(closing.submitted_at)<Date.parse(shift.closed_at))return stop('Closing count was not recorded after shift close');
  const prior=db.prepare(`SELECT s.* FROM shifts s WHERE s.opened_at<? AND ${owns('s')} ORDER BY s.opened_at DESC,s.id LIMIT 1`).get(shift.opened_at,s.tenant);
@@ -40,6 +41,8 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
  const from=baseline.submitted_at,to=closing.submitted_at;
  const outOfWindow=db.prepare(`SELECT 1 FROM orders o WHERE o.status IN ('paid','refunded') AND ${owns('o')} AND ((o.shift_id=? AND (o.created_at IS NULL OR o.created_at<=? OR o.created_at>?)) OR (o.created_at>? AND o.created_at<=? AND o.shift_id IS NOT ?)) LIMIT 1`).get(s.tenant,shiftId,from,to,from,to,shiftId);
  if(outOfWindow)return stop('Sales overlap another count window');
+ const missingOrder=db.prepare(`SELECT 1 FROM orders o WHERE o.shift_id=? AND o.status IN ('paid','refunded') AND ${owns('o')} AND NOT EXISTS(SELECT 1 FROM order_items i WHERE i.order_id=o.id) LIMIT 1`).get(shiftId,s.tenant);
+ if(missingOrder)return stop('Some paid orders have no recorded items.');
  const sales=db.prepare(`SELECT i.id order_item_id,i.quantity sold_quantity,c.quantity,c.complete,c.components_json FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN order_item_cost_snapshots c ON c.order_item_id=i.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') AND ${owns('o')}`).all(shiftId,s.tenant).map(row=>{
   if(!row.complete||row.quantity!==row.sold_quantity||!Number.isSafeInteger(row.quantity)||row.quantity<=0)return {...row,complete:0};
   try{
@@ -68,7 +71,8 @@ export function exactShiftStockReview(db,s,shiftId,{allowLegacy=false}={}){
   const tolerance=policies.get(row.itemId)||0;
   const {expected,difference,status}=variance({opening,closing:row.closing,consumed:usage.quantity,received:changes.receipt,additions:changes.addition,wastage:changes.waste,reductions:changes.reduction,tolerance});
   if(!valid(expected))return incomplete(row,'Recorded use exceeds opening stock and recorded additions');
-  return {...row,expected,difference,status,used:usage.quantity,received:changes.receipt,wastage:changes.waste,adjustments:round(changes.addition-changes.reduction),tolerance,reason:null};
+  const record={...row,expected,difference,status,used:usage.quantity,received:changes.receipt,wastage:changes.waste,adjustments:round(changes.addition-changes.reduction),tolerance,reason:null};
+  const manual=manualPurchaseReviewFor(manualEvidence,row.itemId);return manual?{...record,status:'incomplete',expected:null,difference:null,manualPurchaseEvidence:manual,reason:manual.reason}:record;
  });
- return result(records.some(r=>r.status==='incomplete')?'partial':'available',records);
+ return {...result(records.some(r=>r.status==='incomplete')||manualEvidence.status==='review_required'?'partial':'available',records),manualPurchaseEvidence:manualEvidence};
 }
