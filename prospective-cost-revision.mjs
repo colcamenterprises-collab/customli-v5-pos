@@ -53,6 +53,17 @@ export function approveProspectiveCost({db,user,env=process.env,body,clock=Date.
  }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
 }
 // Checkout only; no previous snapshot changes. A stale revision cannot silently reprice.
+function receiptStillMatches(db,s,a){
+ const e=a.evidence;
+ const rows=db.prepare(`SELECT r.id,r.line_id,r.usable_base,r.rejected_base,r.received_at,l.item_id,l.supplier_id,l.purchased_base,l.received_base,l.rejected_base AS line_rejected,l.total_price_minor,p.id purchase_id,p.purchased_at,p.status,ra.next_json receipt_proof,pa.next_json purchase_proof
+ FROM stock_receipts r JOIN stock_purchase_lines l ON l.id=r.line_id AND l.purchase_id=r.purchase_id
+ JOIN stock_purchases p ON p.id=r.purchase_id AND p.tenant_id=r.tenant_id AND p.location_id=r.location_id
+ LEFT JOIN stock_audit ra ON ra.tenant_id=r.tenant_id AND ra.location_id=r.location_id AND ra.entity='receipt' AND ra.entity_id=r.id AND ra.action='confirmed'
+ LEFT JOIN stock_audit pa ON pa.tenant_id=r.tenant_id AND pa.location_id=r.location_id AND pa.entity='purchase' AND pa.entity_id=p.id AND pa.action='recorded'
+ WHERE r.id=? AND r.tenant_id=? AND r.location_id=?`).all(e.receiptId,s.tenantId,s.locationId);
+ if(rows.length!==1)return false;const r=rows[0],proof=parse(r.receipt_proof),purchase=parse(r.purchase_proof),matches=Array.isArray(purchase)?purchase.filter(x=>x?.itemId===a.ingredientId&&x.purchased===e.purchaseQuantityBase&&x.price===e.priceMinor):[];
+ return r.status==='completed'&&r.purchase_id===e.purchaseId&&r.item_id===a.ingredientId&&r.supplier_id===e.supplierId&&r.purchased_base===e.purchaseQuantityBase&&r.received_base===e.purchaseQuantityBase&&r.usable_base===e.purchaseQuantityBase&&r.rejected_base===0&&r.line_rejected===0&&r.total_price_minor===e.priceMinor&&r.purchased_at===e.effectiveAt&&r.received_at===e.receivedAt&&proof?.receiptBaseUnit===e.baseUnit&&proof.lineId===r.line_id&&proof.usable===r.usable_base&&proof.rejected===0&&matches.length===1;
+}
 export function prospectiveCostForSale(db,recipe,recorded,{env=process.env,lineId}={}){
  if(!enabled(env)||!recorded||!lineId)return recorded;
  const held=status=>({...recorded,lines:recorded.lines.map(l=>({...l,cost_revision_status:status}))});
@@ -66,11 +77,11 @@ export function prospectiveCostForSale(db,recipe,recorded,{env=process.env,lineI
   if(!Number.isFinite(Date.parse(order.created_at))||!Number.isFinite(Date.parse(row.approved_at))||Date.parse(order.created_at)<Date.parse(row.approved_at))return held('review_required');
   const approved=parse(row.lines_json),id=identity(db,recipe,recorded);
   if(row.recipe_fingerprint!==id.hash||!Array.isArray(approved)||approved.length!==recorded.lines.length||!minor(row.per_serve_cost_minor)||!minor(row.batch_cost_minor))return held('review_required');
-  const stale=approved.some(a=>{
+  const stale=approved.some(a=>{try{
    const e=a.evidence,item=db.prepare('SELECT pack_cost_minor FROM food_ingredients WHERE id=?').get(a.ingredientId);
-   if(!minor(e?.cataloguePackCostMinorAtApproval)||item?.pack_cost_minor!==e.cataloguePackCostMinorAtApproval||!Number.isFinite(Date.parse(e.receivedAt)))return true;
+   if(!minor(e?.cataloguePackCostMinorAtApproval)||item?.pack_cost_minor!==e.cataloguePackCostMinorAtApproval||!Number.isFinite(Date.parse(e.receivedAt))||!receiptStillMatches(db,s,a))return true;
    return Boolean(db.prepare("SELECT 1 FROM stock_receipts r JOIN stock_purchase_lines l ON l.id=r.line_id AND l.purchase_id=r.purchase_id JOIN stock_purchases p ON p.id=r.purchase_id AND p.tenant_id=r.tenant_id AND p.location_id=r.location_id WHERE r.tenant_id=? AND r.location_id=? AND l.item_id=? AND r.usable_base>0 AND r.received_at>? LIMIT 1").get(s.tenantId,s.locationId,a.ingredientId,e.receivedAt));
-  });
+  }catch{return true}});
   const lines=recorded.lines.map(l=>{const a=approved.find(x=>x.lineId===l.id);if(!a||!minor(a.prospectiveCostMinor))throw Error('Cost revision invalid');return {...l,quantity_base:a.quantityBase,quantity_base_unit:a.baseUnit,cost_minor:a.prospectiveCostMinor,cost_source:'approved purchase revision',cost_revision_id:row.id,cost_revision_status:stale?'review_required':'approved',cost_evidence:{receiptId:a.evidence.receiptId,purchaseId:a.evidence.purchaseId,supplierId:a.evidence.supplierId,baseUnit:a.evidence.baseUnit,unitCostMinor:a.evidence.unitCostMinor,effectiveAt:a.evidence.effectiveAt,source:'owner_attested_recorded_receipt'}};});
   return {...recorded,lines,cost_per_serve_minor:row.per_serve_cost_minor,total_cost_minor:row.batch_cost_minor,cost_revision_id:row.id};
  }catch{return held('review_required')}
