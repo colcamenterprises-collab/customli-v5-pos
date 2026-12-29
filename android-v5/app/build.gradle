@@ -10,8 +10,10 @@ android {
     defaultConfig {
         applicationId "io.customli.v5pos"
         if (testEnvironment) applicationIdSuffix ".test"
-        manifestPlaceholders = [customliLabel: testEnvironment ? 'Customli Test' : 'Customli',
-            customliScheme: testEnvironment ? 'customli-test' : 'customli']
+        manifestPlaceholders = [customliLabel: testEnvironment ? 'TEST Customli' : 'Customli',
+            customliScheme: testEnvironment ? 'customli-test' : 'customli',
+            customliIcon: testEnvironment ? '@mipmap/ic_launcher_test' : '@mipmap/ic_launcher',
+            customliRoundIcon: testEnvironment ? '@mipmap/ic_launcher_test_round' : '@mipmap/ic_launcher_round']
         resValue "string", "customli_dashboard_url", testEnvironment ? "https://customli.io/v5-dashboard-test/" : "https://customli.io/v5-dashboard/"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
@@ -23,6 +25,10 @@ android {
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
+    }
+    // Test-only launcher assets are absent from production builds.
+    if (testEnvironment) {
+        sourceSets.main.res.srcDir 'src/testEnvironment/res'
     }
     signingConfigs {
         release {
