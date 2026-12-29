@@ -1,0 +1,8 @@
+# Test Android bootstrap 1.2.11 (10023)
+
+**Test-only short-lived source backport from deployed POS source `fcdd06d32dda4a024f506099240503794f526f1c`.** No production build, publication, release-controller bypass or runtime/database changes are authorized by this branch.
+
+- Test package remains `io.customli.v5pos.test`, label `TEST Customli`, blue TEST icon, version 1.2.11 / 10023. The prior distributed Test package is 1.2.10 / 10022; subsequent full V5 1.2.12 / 10024 remains an upgrade. Production package identity, label, icon resources and version 1.2.12 / 10024 are unchanged; shared launcher corrections are only approved for the isolated Test APK now.
+- Test endpoints remain `https://customli.io/v5-test/api`, `https://customli.io/v5-auth-test/api/auth`, `https://customli.io/v5-kds-test` and external Dashboard `https://customli.io/v5-dashboard-test/`. No staged updater, new runtime APIs, new support URL or main release architecture is included.
+- The account setup affordance reflects the existing server's owner/manager or explicitly assigned device-management permission and restaurant scope. The existing registration endpoint remains authoritative. A first fresh login that has not registered the device uses its in-memory account session for sign-out; offline local sign-out explicitly states server revocation was not confirmed and never clears a retained device registration or business queue.
+- The exact paired Dashboard/KDS public source is `ea28269cf5c627922a47f48a78f5f589d5150ba0`. Build using the existing release process, protected Test artifact verification, and separate authorized signing/distribution. Never use a generic production download or deploy this branch to production.
