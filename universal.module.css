@@ -12,3 +12,54 @@
 .modalCard label{display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600}
 .modalCard input{height:48px;border:1px solid #e5e5e5;border-radius:10px;padding:0 12px;font-size:16px}
 .modalCard button{height:48px;border:0;border-radius:10px;background:#111;color:#fff;font-weight:600;cursor:pointer}
+
+/* Account-first launcher: a compact, accessible workspace using shared V5 design tokens. */
+.launcher{background:var(--page);color:var(--ink)}
+.launchSidebar{background:#171b1c;color:white;border:0;padding:20px 16px;gap:18px}
+.launchBrand{color:white}
+.launchSidebar nav button{display:flex;align-items:center;gap:10px;min-height:44px;color:#e5e9e8;padding:10px 12px}
+.launchSidebar nav button span{float:none;margin-left:auto}
+.launchSidebar nav button.selected,.launchSidebar nav button:hover{background:#30413c;color:#fff}
+.launchSidebar nav button:focus-visible,.switchAccount:focus-visible,.launchTiles button:focus-visible,.passwordField button:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+.launchContent{padding:clamp(16px,3vw,32px);width:min(100%,1050px)}
+.launchToolbar{position:sticky;top:0;z-index:2;background:var(--page);display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 0 12px;margin-bottom:12px}
+.testBadge,.productionBadge{font-size:12px;font-weight:750;white-space:nowrap;border:1px solid #bdcbc7;background:#e9f5ef;color:#17674f;border-radius:999px;padding:7px 10px}
+.testBadge{background:#eef3ff;border-color:#b2c2e8;color:#25498b}
+.switchAccount{display:flex;align-items:center;justify-content:center;gap:8px;margin-left:auto;min-height:44px;border:1px solid var(--control-border);border-radius:var(--control-radius);background:var(--paper);padding:8px 12px;cursor:pointer;color:var(--ink);font:600 13px Inter,Arial,sans-serif}
+.switchAccount:disabled{opacity:.55;cursor:wait}
+.launchHeader{margin-bottom:16px}
+.launchHeader h1{margin:5px 0;font-size:clamp(24px,3vw,32px)}
+.accountLine{font-weight:600;overflow-wrap:anywhere}
+.launchForm{margin-top:0;padding:20px;border-radius:16px}
+.launchForm h2{margin-bottom:14px;font-size:18px}
+.launchFields{grid-template-columns:1fr}
+.launchTiles{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:16px 0}
+.launchTiles button,.launchTiles button.activeTile{position:relative;min-height:110px;display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-start;gap:8px;padding:14px;border:1px solid var(--control-border);border-radius:14px;box-shadow:none}
+.launchTiles button.activeTile{border:2px solid var(--green);padding:13px;background:#f3fcf9}
+.launchTiles button:disabled{cursor:not-allowed;opacity:.55}
+.launchTiles .tileIcon{display:grid;place-items:center;width:34px;height:34px;color:#17674f;background:#e9f5ef;border-radius:10px;flex:none}
+.launchTiles .tileCopy{display:grid;gap:4px;min-width:0}
+.launchTiles button strong{font-size:14px;line-height:1.3;overflow-wrap:anywhere;color:var(--control-text)}
+.launchTiles .tileCopy>span{font-size:12px;line-height:1.35;overflow-wrap:anywhere;color:var(--control-muted)}
+.tileCheck{position:absolute;top:12px;right:12px;color:#17674f}
+.launchPrimary{background:#232c29;min-height:44px;margin-top:10px}
+.launcher .error,.modalCard .error{display:flex;align-items:center;gap:9px;border:1px solid #f4dad4;background:#fff1ef;color:#a74638;border-radius:10px;padding:12px;line-height:1.45}
+.launcher .error svg{flex:none}
+.permissionNotice{display:flex;gap:12px;padding:14px;border:1px solid #dfe5e4;border-radius:12px;background:#f1f3f3;color:#26302f}
+.permissionNotice svg{flex:none;color:#596864}
+.permissionNotice p{margin:5px 0 0}
+.setupNote{font-size:13px;color:var(--control-muted)}
+.passwordField{position:relative;display:flex}
+.passwordField input{box-sizing:border-box;width:100%;padding-right:52px}
+.passwordField button{display:grid;place-items:center;position:absolute;top:2px;right:3px;width:44px;height:44px;background:transparent;color:#657079;padding:0}
+@media(max-width:900px) and (min-width:701px){.launcher{grid-template-columns:167px minmax(0,1fr)}.launchSidebar{padding:16px 10px}.launchTiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){.launchSidebar{gap:6px;padding:10px 12px}.launchSidebar nav button{white-space:nowrap;font-size:12px;padding:8px;min-height:44px}.launchSidebar nav{overflow-x:auto}.launchToolbar{gap:6px}.launchContent{padding:12px 14px 20px}.launchHeader{margin:0 0 12px}.launchForm{padding:14px}.launchTiles{grid-template-columns:1fr;gap:8px;margin:12px 0}.launchTiles button,.launchTiles button.activeTile{flex-direction:row;align-items:center;gap:10px;padding:10px 36px 10px 10px;min-height:66px}.launchTiles button.activeTile{padding:9px 35px 9px 9px}.tileCheck{top:calc(50% - 9px);right:10px}}
+
+.switchAccount.switchPrimary{background:#232c29;color:#fff;border-color:#232c29}
+.launchTiles .tileCopy>span{color:#535d59}
+
+.launchSidebar,.launchSidebar nav{min-width:0;max-width:100%}
+@media(max-width:700px){.launcher{grid-template-columns:minmax(0,1fr)}.launchSidebar nav{max-width:100%;overflow-x:auto}}
+
+.permissionNotice{margin:12px 0 0}
+@media(max-width:700px){.launchToolbar{padding:5px 0 8px;margin-bottom:6px}.launchHeader h1{margin-top:0}.testBadge,.productionBadge{padding:6px 8px}.switchAccount{padding:8px 10px;gap:6px}}

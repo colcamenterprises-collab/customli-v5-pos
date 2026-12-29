@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Customli's two bars, plus a high-contrast TEST badge inside the adaptive 66dp safe circle. -->
+    <path android:fillColor="#D9FF4F" android:pathData="M33,30 L75,30 Q77,30 77,32 L77,40 Q77,42 75,42 L33,42 Q31,42 31,40 L31,32 Q31,30 33,30 Z M33,47 L75,47 Q77,47 77,49 L77,57 Q77,59 75,59 L33,59 Q31,59 31,57 L31,49 Q31,47 33,47 Z"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M34,65 H43 V68 H40 V77 H37 V68 H34 Z M45,65 H53 V68 H48 V70 H52 V73 H48 V74 H53 V77 H45 Z M55,65 H63 V68 H58 V70 H63 V77 H55 V74 H60 V73 H55 Z M65,65 H74 V68 H71 V77 H68 V68 H65 Z"/>
+</vector>
