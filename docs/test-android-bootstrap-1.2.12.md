@@ -1,0 +1,8 @@
+# Test-only Android bootstrap 1.2.12 (10024)
+
+Direct successor to published Test bootstrap `0aee5f3f23a2dd9a92fc74b3d6aed8bf4dce5a71`; backend remains exactly the already-paired deployed POS `fcdd06d32dda4a024f506099240503794f526f1c` / Dashboard-KDS `ea28269cf5c627922a47f48a78f5f589d5150ba0`. No runtime/API, Java bridge, production package, production resources, services or database changes are authorized by this branch.
+
+- Test only: package `io.customli.v5pos.test`, visual blue TEST badge/icon, label `TEST Customli`, version 1.2.12 / 10024 (advances published 1.2.11 / 10023). The **next regular Main/Test APK must use a strictly greater Test versionCode (at least 10025; recommended 1.2.13 / 10025)** to install over this bootstrap. Existing production 1.2.12 / 10024 metadata remains unchanged. Do not build/publish production from this branch.
+- Native phone POS device controls are in a labeled 44px top strip, with safe-area reserve and non-overlay expanded options. Existing native-only phone POS bottom rail moves above the order so the final checkout button stays actionable. Tablet/desktop and browser POS presentation are unchanged. No active cart, payment, sign-out or route behavior is changed.
+- Existing account switch, password visibility, role/tenant registration controls, exact Test endpoint realm and previous Test-only Android artwork are preserved. No staged updater or new service endpoint is included.
+- Run the normal exact protected Test release and separate authorized package signing/publication. Physical Android screen/navigation-mode acceptance remains required; Chromium fixtures simulate system bars and verify the actual inner checkout hit point.

@@ -63,3 +63,55 @@
 
 .permissionNotice{margin:12px 0 0}
 @media(max-width:700px){.launchToolbar{padding:5px 0 8px;margin-bottom:6px}.launchHeader h1{margin-top:0}.testBadge,.productionBadge{padding:6px 8px}.switchAccount{padding:8px 10px;gap:6px}}
+
+/* Keep the native POS controls clear of Android status/navigation overlays.
+   The existing desktop/tablet and KDS/CDS floating control is unchanged. */
+.deviceMenuLabel{display:none}
+@media (max-width:600px),(max-width:950px) and (max-height:500px){
+ .operating[data-customli-operating-mode="POS"]{
+  /* WebView versions may report zero for system bars; reserve a conservative phone-sized
+     fallback and honor larger safe-area insets when they are available. */
+  --native-pos-safe-top:max(24px,var(--customli-safe-top,env(safe-area-inset-top,0px)));
+  --native-pos-safe-bottom:max(48px,var(--customli-safe-bottom,env(safe-area-inset-bottom,0px)));
+  --native-pos-safe-left:max(0px,var(--customli-safe-left,env(safe-area-inset-left,0px)));
+  --native-pos-safe-right:max(0px,var(--customli-safe-right,env(safe-area-inset-right,0px)));
+  height:100dvh;min-height:0;
+  padding:var(--native-pos-safe-top) var(--native-pos-safe-right) var(--native-pos-safe-bottom) var(--native-pos-safe-left);
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu{
+  position:relative;inset:auto;z-index:50;flex:0 0 auto;display:flex;flex-direction:column;align-items:flex-start;
+  width:100%;min-width:0;padding:4px 8px;background:#fff;border-bottom:1px solid #e9eceb;
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu>button{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  width:auto;min-width:44px;min-height:44px;height:44px;
+  padding:0 12px;border-radius:10px;box-shadow:none;color:#25372e;font:600 13px Inter,Arial,sans-serif;
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu>button>span:first-child{font-size:20px}
+ .operating[data-customli-operating-mode="POS"] .deviceMenuLabel{display:inline}
+ .operating[data-customli-operating-mode="POS"] .deviceMenu>button:focus-visible,
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav button:focus-visible{
+  outline:2px solid var(--green);outline-offset:2px;
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav{
+  /* Expanded actions occupy their own row, never overlay a menu item or checkout. */
+  position:static;inset:auto;width:100%;min-width:0;max-height:none;
+  grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding:6px 0 0;
+  border:0;border-radius:0;box-shadow:none;overflow:visible;
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav button{min-height:44px;white-space:normal;overflow-wrap:anywhere}
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav [role="status"]{grid-column:1/-1;margin:0}
+ .operating[data-customli-operating-mode="POS"] .frame{
+  flex:1 1 0;height:0;min-height:0;min-width:0;width:100%;
+ }
+}
+@media (orientation:landscape) and (max-width:950px) and (max-height:500px){
+ .operating[data-customli-operating-mode="POS"]{
+  /* Three-button Android navigation may move to either edge in landscape. */
+  --native-pos-safe-left:max(48px,var(--customli-safe-left,env(safe-area-inset-left,0px)));
+  --native-pos-safe-right:max(48px,var(--customli-safe-right,env(safe-area-inset-right,0px)));
+ }
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav{display:flex;flex-wrap:nowrap;max-width:100%;overflow-x:auto}
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav button{flex:0 0 auto;white-space:nowrap}
+ .operating[data-customli-operating-mode="POS"] .deviceMenu nav [role="status"]{flex:0 0 180px;white-space:normal}
+}
