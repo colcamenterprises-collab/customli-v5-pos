@@ -889,11 +889,11 @@ test('manual closing purchase withholds both calculated and cached variance with
 test('daily form item/category gates independently affect future shifts only and never enable a count item',()=>{
  const db=fixture(),owner={id:'owner',role:'Owner',tenantId:'a',onboardingLocationId:'one',permissions:new Set(['operations.purchasing','operations.stock.configure','operations.stock.count','operations.stock.requisition'])},staff={id:'staff',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count','operations.stock.requisition'])};
  const original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};let at='2026-11-20T10:00:00Z';
- const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one'};
+ const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one',V5_DAILY_FORM_VISIBILITY_SCOPE:'a/one'};
  const request=(path,method='GET',body={},user=owner)=>{let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body,{visibilityEnv:env,visibilityClock:()=>new Date(at)});return result;};
  const change=(kind,id,visible,expectedRevision)=>request('/daily-form-visibility','PUT',{kind,id,visible,expectedRevision});
  try{
-  Object.assign(process.env,env);
+  Object.assign(process.env,{PLATFORM_TENANT_ID:env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:env.PLATFORM_LOCATION_ID});
   db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; INSERT INTO purchasing_categories(id,name,active) VALUES('fresh','Fresh Food',1),('shelf','Shelf Items',1); UPDATE food_ingredients SET category_id='fresh' WHERE id IN ('beef','roll'); INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id) VALUES('sauce','Sauce','g',1,'kg',15000,'2026-11-20','shelf');");
   assert.equal(request('/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
   for(const [id,unit] of [['beef','kg'],['roll','each']])assert.equal(request('/items/'+id,'PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:unit}).status,200);
@@ -932,10 +932,11 @@ test('daily form item/category gates independently affect future shifts only and
 });
 test('daily-form visibility category membership is explicitly reviewed, exact tenant owner scope and stale revision fail closed',()=>{
  const db=fixture(),owner={id:'owner',role:'Owner',tenantId:'a',onboardingLocationId:'one',permissions:new Set(['operations.purchasing','operations.stock.configure'])};
- const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one'},original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};let at='2026-11-20T10:00:00Z';
+ const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one',V5_DAILY_FORM_VISIBILITY_SCOPE:'a/one'},original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};let at='2026-11-20T10:00:00Z';
  const request=(method='GET',body={},user=owner)=>{let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control/daily-form-visibility'),method,res,db,user,body,{visibilityEnv:env,visibilityClock:()=>new Date(at)});return result;};
  try{
-  Object.assign(process.env,env);db.exec("INSERT INTO purchasing_categories(id,name,active) VALUES('first','First',1),('second','Second',1); UPDATE food_ingredients SET category_id='first' WHERE id='beef';");
+  Object.assign(process.env,{PLATFORM_TENANT_ID:env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:env.PLATFORM_LOCATION_ID});db.exec("INSERT INTO purchasing_categories(id,name,active) VALUES('first','First',1),('second','Second',1); UPDATE food_ingredients SET category_id='first' WHERE id='beef';");
+  assert.equal(call(db,'/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'},owner).status,200);
   assert.equal(request('PUT',{expectedRevision:0,kind:'category',id:'first',visible:false}).status,200);
   assert.equal(request('PUT',{expectedRevision:0,kind:'item',id:'beef',visible:false}).status,409);
   assert.equal(request('GET',{}, {...owner,role:'Manager'}).status,403);
@@ -948,10 +949,10 @@ test('daily-form visibility category membership is explicitly reviewed, exact te
 });
 test('hidden daily form rows refuse additional manual purchase but preserve exact recorded receipts and previous declaration',()=>{
  const db=fixture(),owner={id:'owner',role:'Owner',tenantId:'a',onboardingLocationId:'one'},staff={id:'staff',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
- const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one'},original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};let at='2026-11-20T10:00:00Z';
+ const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one',V5_DAILY_FORM_VISIBILITY_SCOPE:'a/one'},original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};let at='2026-11-20T10:00:00Z';
  const request=(path,method='GET',body={},user=owner)=>{let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body,{visibilityEnv:env,visibilityClock:()=>new Date(at)});return result;};
  try{
-  Object.assign(process.env,env);db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-20T09:00:00Z' WHERE id='shift';");
+  Object.assign(process.env,{PLATFORM_TENANT_ID:env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:env.PLATFORM_LOCATION_ID});db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-20T09:00:00Z' WHERE id='shift';");
   assert.equal(request('/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
   assert.equal(request('/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'kg'}).status,200);
   assert.equal(request('/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,200);
@@ -968,4 +969,26 @@ test('hidden daily form rows refuse additional manual purchase but preserve exac
   assert.equal(request('/closing-purchases/next','PUT',{expectedRevision:0,fingerprint:next.fingerprint,decision:'none',entries:[]},staff).status,200);
   assert.equal(db.prepare('SELECT COUNT(*) n FROM stock_movements').get().n,1,'no manual evidence posted stock movement');
  }finally{if(original.tenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=original.tenant;if(original.location===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=original.location;db.close()}
+});
+
+test('visibility writes default-off and wrong scope denied; stored visibility remains enforced read-only after disabling',()=>{
+ const db=fixture(),owner={id:'owner',role:'Owner',tenantId:'a',onboardingLocationId:'one'},staff={id:'staff',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])};
+ const original={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};
+ const env={PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one'};
+ const request=(path,method='GET',body={},user=owner)=>{let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body,{visibilityEnv:env,visibilityClock:()=>new Date('2026-11-20T10:00:00Z')});return result;};
+ try{
+  Object.assign(process.env,{PLATFORM_TENANT_ID:'a',PLATFORM_LOCATION_ID:'one'});db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-20T09:00:00Z' WHERE id='shift';");
+  const body={expectedRevision:0,kind:'item',id:'beef',visible:false};
+  assert.equal(request('/daily-form-visibility').body.writeEnabled,false);assert.equal(request('/daily-form-visibility','PUT',body).status,503);
+  env.V5_DAILY_FORM_VISIBILITY_SCOPE='a/one';assert.equal(request('/daily-form-visibility','PUT',body).status,503); // marker not yet established
+  assert.equal(request('/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+  assert.equal(request('/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'kg'}).status,200);
+  assert.equal(request('/items/roll','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'each'}).status,200);
+  env.V5_DAILY_FORM_VISIBILITY_SCOPE='a/other';assert.equal(request('/daily-form-visibility','PUT',body).status,503);
+  env.V5_DAILY_FORM_VISIBILITY_SCOPE='a/one';assert.equal(request('/daily-form-visibility','PUT',body).status,200);
+  delete env.V5_DAILY_FORM_VISIBILITY_SCOPE;
+  assert.equal(request('/daily-form-visibility').body.revision,1);assert.equal(request('/daily-form-visibility').body.writeEnabled,false);assert.equal(request('/daily-form-visibility','PUT',{...body,expectedRevision:1,visible:true}).status,503);
+  db.exec("INSERT INTO shifts(id,opened_at,closed_at,opening_cash,tenant_id) VALUES('next','2026-11-20T11:00:00Z','2026-11-20T12:00:00Z',0,'a')");
+  const count=request('/counts','POST',{shiftId:'next'},staff);assert.equal(count.status,201);assert.deepEqual(count.body.requiredItems.map(r=>r.id),['roll']);assert.equal(db.prepare('SELECT COUNT(*) n FROM daily_form_visibility_revisions').get().n,1);
+ }finally{db.close();if(original.tenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=original.tenant;if(original.location===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=original.location;}
 });

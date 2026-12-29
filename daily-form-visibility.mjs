@@ -62,14 +62,20 @@ function projection(db,s){
  const categories=source.categories.map(row=>({categoryId:row.id,name:row.name,active:row.active===1,visible:policy.categories.get(row.id)!==false,currentVisible:current?current.categories.get(row.id)!==false:null}));
  return {revision:policy.revision,effectiveAfter:policy.effectiveAt,appliesTo:'future-shifts',currentShift:current?{id:openRows[0].id,openedAt:openRows[0].opened_at,revision:current.revision}:null,membershipChanged:!!stored&&digest(source.membership)!==digest([...policy.membership]),categories,items:source.rows.map(row=>({itemId:row.id,categoryId:row.category_id??null,itemVisible:policy.items.get(row.id)!==false,categoryVisible:!row.category_id||policy.categories.get(row.category_id)!==false,effectiveVisible:dailyFormItemVisible(policy,row.id),pendingEffectiveVisible:dailyFormItemVisible(nextPolicy,row.id),savedCategoryId:policy.membership.get(row.id)??null,currentVisible:current?dailyFormItemVisible(current,row.id):null}))};
 }
+function writesEnabled(db,s,env){
+ if(!/^[A-Za-z0-9_-]{1,128}$/.test(s.tenant)||!/^[A-Za-z0-9_-]{1,128}$/.test(s.location)||env.V5_DAILY_FORM_VISIBILITY_SCOPE!==s.tenant+'/'+s.location)return false;
+ const markers=db.prepare('SELECT tenant_id,location_id FROM stock_settings LIMIT 2').all();return markers.length===1&&markers[0].tenant_id===s.tenant&&markers[0].location_id===s.location;
+}
 export function handleDailyFormVisibility(db,user,s,method,body,{env=process.env,clock=()=>new Date()}={}){
  authorize(db,user,s,env);
- if(method==='GET')return projection(db,s);
+ if(method==='GET')return {...projection(db,s),writeEnabled:writesEnabled(db,s,env)};
  if(method!=='PUT')fail(405,'This daily form visibility action is unavailable.');
+ if(!writesEnabled(db,s,env))fail(503,'Daily form visibility changes are not enabled for this exact restaurant.');
  if(!exactKeys(body,['expectedRevision','kind','id','visible'])||!Number.isSafeInteger(body.expectedRevision)||body.expectedRevision<0||!['item','category','refresh'].includes(body.kind)||body.kind!=='refresh'&&(!validId(body.id)||typeof body.visible!=='boolean')||body.kind==='refresh'&&(body.id!==undefined||body.visible!==undefined))fail(400,'Choose an explicit item or category visibility setting and current revision.');
  db.exec('BEGIN IMMEDIATE');
  try{
   authorize(db,user,s,env);
+  if(!writesEnabled(db,s,env))fail(503,'Daily form visibility changes are not enabled for this exact restaurant.');
   const prior=parse(latest(db,s));if(prior.revision!==body.expectedRevision)fail(409,'Visibility settings changed. Reload before saving.');
   const source=catalogue(db,s);
   if(body.kind==='item'){if(!source.rows.some(row=>row.id===body.id))fail(404,'Active purchasing item not found.');prior.items.set(body.id,body.visible);}
@@ -78,6 +84,6 @@ export function handleDailyFormVisibility(db,user,s,method,body,{env=process.env
   const revision=prior.revision+1,effectiveAt=clock().toISOString(),action=body.kind;
   const version=digest({tenantId:s.tenant,locationId:s.location,revision,effectiveAt,items,categories,membership,actorId:user.id,action});
   db.prepare('INSERT INTO daily_form_visibility_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(s.tenant,s.location,revision,effectiveAt,JSON.stringify(items),JSON.stringify(categories),JSON.stringify(membership),version,user.id,action);
-  const result=projection(db,s);db.exec('COMMIT');return result;
+  const result={...projection(db,s),writeEnabled:true};db.exec('COMMIT');return result;
  }catch(e){db.exec('ROLLBACK');throw e;}
 }
