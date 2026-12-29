@@ -1,0 +1,7 @@
+# Legacy shift CSV currency-unit correction
+
+Parent POS source `255d2416d070356fd4ef690b4d57dd61b65eb581`. Independent QA found mixed units in authorized shift CSV: Money In and Money Out were omitted from the regex conversion and appeared as integer minor units (1000 satang shown alongside baht amounts).
+
+Targeted fix in `reporting.mjs`: explicit allowed monetary-column set includes opening/closing/expected cash, Money In/Out, net movements, cash/QR sales/refunds and variance. All authorized CSV monetary values convert integer minor units to major units exactly once; nonmonetary fields unchanged. Existing legacy CSV column names retained for compatibility, monetary units consistently major; JSON values remain minor. Missing, invalid or conflict-withheld monetary values blank, not zero/NaN. Unauthorized columns omitted from both header and values, no reporting.export permission still 403.
+
+Exact direct legacy report regression 6/6 PASS on authorized VPS Node 26.7.0 PID 3889850 (fresh regular-file fixture, removed PID 3890252). Verifies Money In 1000→10, Money Out 300→3, net movement 700→7, expected/closing 1700→17, true zero variance only when recorded, order count unchanged, JSON retains 1000/300, mismatch fields blank, no NaN, restricted Manager only operational headers and no export permission denied. Previous privacy and scope tests re-run. No actual data/export, CI, Git ref, Test/production or paid calls.

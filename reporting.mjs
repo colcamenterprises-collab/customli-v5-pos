@@ -201,7 +201,11 @@ export function handleReporting(url, method, res, db, user) {
       }else selected=rows(db,'SELECT s.id,s.opened_at,s.closed_at,'+count+' FROM shifts s WHERE '+where+' ORDER BY s.opened_at DESC,s.id DESC',args).map(s=>projectShiftSummary(s,access));
       if(p.endsWith('/export')){
         const columns=['id','opened_at','closed_at','order_count',...(access.financial?['opening_cash','money_in','money_out','net_movements','expected_cash','closing_cash','variance','balance_status']:[]),...(access.financial&&access.sales?['cash_sales','qr_sales']:[]),...(access.financial&&access.refunds?['cash_refunds','qr_refunds']:[])];
-        csv(res,'v5-shifts.csv',{columns,rows:selected.map(s=>Object.fromEntries(Object.entries(s).map(([k,v])=>[k,typeof v==='number'&&/cash|sales|refunds|movements|variance/.test(k)?v/100:v])))});
+        const moneyColumns=new Set(['opening_cash','money_in','money_out','net_movements','expected_cash','closing_cash','variance','cash_sales','qr_sales','cash_refunds','qr_refunds']);
+        // Legacy CSV column names are retained for existing consumers. Every
+        // authorized monetary column is major currency units; JSON remains minor.
+        // Missing/restricted or invalid currency values stay blank, never 0 or NaN.
+        csv(res,'v5-shifts.csv',{columns,rows:selected.map(s=>Object.fromEntries(columns.map(k=>[k,moneyColumns.has(k)?(Number.isSafeInteger(s[k])?s[k]/100:null):s[k]])))});
       }else headers(res,200,{filter,scope:{tenantId:scope.tenantId,locationId:scope.locationId},permissions:access.permissions,data:selected});
     }catch(e){headers(res,e.status||500,{message:e.status?e.message:'Shift reports could not be loaded.'});}
     return true;
