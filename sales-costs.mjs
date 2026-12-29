@@ -1,3 +1,4 @@
+import {prospectiveCostForSale} from './prospective-cost-revision.mjs';
 import {costRecipe} from './recipe-costing.mjs';
 const baseUnit=u=>({mg:'g',g:'g',kg:'g',ml:'ml',L:'ml',each:'each'}[String(u||'')]||String(u||''));
 // Immutable recipe and modifier ingredient cost snapshots at point of sale.
@@ -38,17 +39,17 @@ function recipeComponents(db, recipe, lines, factor=1){
    const manual=!l.item_id&&manualStockEnabled?db.prepare('SELECT m.ingredient_id,m.stock_unit,i.base_unit,i.name AS canonical_name FROM food_manual_recipe_stock_links m JOIN food_ingredients i ON i.id=m.ingredient_id WHERE m.manual_line_id=?').get(l.id):null;
    const canonical=manual&&manual.stock_unit===l.quantity_base_unit&&manual.stock_unit===manual.base_unit?manual.ingredient_id:null;
    const amount=l.quantity_base==null?null:l.quantity_base/recipe.yield_quantity*(l.line_type==='ingredient'?1/(1-l.waste_percent/100):1+l.waste_percent/100)*(1+recipe.waste_percent/100)*factor;
-   return {ingredient_id:l.item_id||canonical,name:canonical?manual.canonical_name:l.name,...(canonical?{source_name:l.name}:{}),quantity:l.quantity,unit:l.unit_used,stock_unit:l.quantity_base_unit,line_type:l.line_type,cost_minor:l.cost_minor,cost_source:l.cost_source,per_serve_cost_minor:l.cost_minor===null?null:l.cost_minor/recipe.yield_quantity*(1+recipe.waste_percent/100)*factor,stock_base_per_item:Number.isFinite(amount)?amount:null,...(manual&&!canonical?{issue:'Manual stock mapping unit mismatch'}:{})};
+   return {ingredient_id:l.item_id||canonical,name:canonical?manual.canonical_name:l.name,...(canonical?{source_name:l.name}:{}),quantity:l.quantity,unit:l.unit_used,stock_unit:l.quantity_base_unit,line_type:l.line_type,cost_minor:l.cost_minor,cost_source:l.cost_source,...(l.cost_revision_status?{cost_revision_status:l.cost_revision_status}:{}),...(l.cost_revision_id?{cost_revision_id:l.cost_revision_id,cost_evidence:l.cost_evidence}:{}),per_serve_cost_minor:l.cost_minor===null?null:l.cost_minor/recipe.yield_quantity*(1+recipe.waste_percent/100)*factor,stock_base_per_item:Number.isFinite(amount)?amount:null,...(manual&&!canonical?{issue:'Manual stock mapping unit mismatch'}:{})};
  });
 }
-export function snapshotSaleCost(db,lineId,productId,qty){
+export function snapshotSaleCost(db,lineId,productId,qty,options={}){
  const hasLines=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_cost_lines'").get();
  const recipe=hasLines?db.prepare('SELECT r.* FROM food_recipes r LEFT JOIN recipe_menu_links l ON l.recipe_id=r.id WHERE r.product_id=? OR l.product_id=? LIMIT 1').get(productId,productId):db.prepare('SELECT * FROM food_recipes WHERE product_id=?').get(productId);
  const mods=db.prepare('SELECT option_id,option_name,quantity FROM order_item_modifiers WHERE order_item_id=? ORDER BY rowid').all(lineId);
  let complete=true,reason='',components=[],unitCost=null,parentBatchCost=null;
  if(!recipe){complete=false;reason='No linked recipe';}
  else{
-  const current=hasLines?costRecipe(db,recipe):null;
+  const current=hasLines?prospectiveCostForSale(db,recipe,costRecipe(db,recipe),{lineId,env:options.env||process.env}):null;
   const ingredients=db.prepare('SELECT i.*,c.quantity FROM food_recipe_components c JOIN food_ingredients i ON i.id=c.ingredient_id WHERE c.recipe_id=?').all(recipe.id);
   if(hasLines&&current?.lines.length){
    components=recipeComponents(db,recipe,current.lines);
@@ -81,7 +82,7 @@ export function snapshotSaleCost(db,lineId,productId,qty){
    const ref=recipeLinksEnabled?db.prepare('SELECT r.* FROM food_modifier_recipe_links l JOIN food_recipes r ON r.id=l.recipe_id WHERE l.option_id=?').get(m.option_id):null;
    const removals=removalLinksEnabled?db.prepare('SELECT i.* FROM food_modifier_removal_ingredients l JOIN food_ingredients i ON i.id=l.ingredient_id WHERE l.option_id=? ORDER BY i.id').all(m.option_id):[];
    if(ref){
-     const current=hasLines?costRecipe(db,ref):null;
+     const current=hasLines?prospectiveCostForSale(db,ref,costRecipe(db,ref),{lineId,env:options.env||process.env}):null;
      if(current?.cost_per_serve_minor==null){flag('Modifier recipe is incomplete: '+m.option_name);components.push({...option,name:m.option_name,line_type:'modifier',recipe_id:ref.id,stock_base_per_item:null});}
      else if(unitCost!==null)unitCost+=current.cost_per_serve_minor*m.quantity;
      if(current?.lines)for(const c of recipeComponents(db,ref,current.lines,m.quantity))components.push({...c,...option,recipe_id:ref.id,component_source:'modifier_recipe'});
@@ -116,7 +117,9 @@ export function snapshotSaleCost(db,lineId,productId,qty){
        roundedParentCost=remaining;
      }
      if(cost===null)flag('Removal cost unavailable: '+ing.name);else if(unitCost!==null)unitCost+=cost;
-     components.push({...component,quantity:delta,stock_base_per_item:delta,cost_minor:cost,...(!completeParentIngredients?{issue:'Only verified parent quantity deducted; parent stock coverage is incomplete'}:{})});
+     const provenance=parentIngredients.filter(c=>c.ingredient_id===ing.id&&c.stock_unit===ing.base_unit);
+     const approved=provenance.length&&provenance.every(c=>c.cost_revision_id&&c.cost_revision_id===provenance[0].cost_revision_id)?provenance[0]:null;
+     components.push({...component,quantity:delta,stock_base_per_item:delta,cost_minor:cost,...(approved?{cost_source:'approved purchase revision',cost_revision_id:approved.cost_revision_id,cost_evidence:approved.cost_evidence}:{}),...(!completeParentIngredients?{issue:'Only verified parent quantity deducted; parent stock coverage is incomplete'}:{})});
    }
    const mappings=db.prepare('SELECT i.*,fm.quantity FROM food_modifier_ingredients fm JOIN food_ingredients i ON i.id=fm.ingredient_id WHERE fm.option_id=? ORDER BY i.id').all(m.option_id);
    if(!mappings.length&&!ref&&!removals.length){
@@ -131,10 +134,12 @@ export function snapshotSaleCost(db,lineId,productId,qty){
        flag(issue);components.push({...component,stock_base_per_item:null,issue});continue;
      }
      if(delta<0)baseAvailable.set(key,baseAvailable.get(key)+delta);
-     const cost=mappedModifierCostMinor(ing,delta);
+     const matching=components.filter(c=>c.ingredient_id===ing.id&&c.stock_unit===stockUnit&&c.cost_revision_id&&c.cost_evidence?.baseUnit===stockUnit);
+     const basis=matching.length&&matching.every(c=>c.cost_evidence.receiptId===matching[0].cost_evidence.receiptId&&c.cost_evidence.unitCostMinor===matching[0].cost_evidence.unitCostMinor)?matching[0]:null;
+     const cost=basis?Math.round(delta*basis.cost_evidence.unitCostMinor):mappedModifierCostMinor(ing,delta);
      if(!Number.isFinite(cost))flag('Modifier costing unavailable: '+m.option_name);
      else if(unitCost!==null)unitCost+=cost;
-     components.push({...component,cost_minor:Number.isFinite(cost)?cost:null,stock_base_per_item:delta});
+     components.push({...component,cost_minor:Number.isFinite(cost)?cost:null,stock_base_per_item:delta,...(basis?{cost_source:'approved purchase revision',cost_revision_id:basis.cost_revision_id,cost_evidence:basis.cost_evidence}:{})});
    }
  }
  if(complete&&unitCost<0){complete=false;reason='Modifier deductions exceed recipe cost';}
