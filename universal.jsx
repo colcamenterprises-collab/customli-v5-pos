@@ -1,6 +1,7 @@
 import {LanguageControl,LocaleText,useLocale,useLocaleScope} from './locale-ui.jsx';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
+import {ArrowLeft,Check,CircleAlert,Eye,EyeOff,House,LayoutDashboard,LifeBuoy,LogOut,Monitor,Printer,Receipt,UtensilsCrossed} from 'lucide-react';
 import DashboardLogin from './dashboard-login.jsx';
 import Select from './select.jsx';
 import './design-system.css';
@@ -11,7 +12,7 @@ const ORIGIN=import.meta.env.VITE_PLATFORM_ORIGIN||'https://customli.io';
 const AUTH=import.meta.env.VITE_AUTH_API_BASE||ORIGIN+'/v5-auth/api/auth';
 const POS_API=import.meta.env.VITE_API_BASE||ORIGIN+'/v5/api';
 const environment=import.meta.env.VITE_ANDROID_ENV||'production';
-const VERSION='1.2.12';
+const VERSION=environment==='test'?'1.2.13':'1.2.12';
 // Environment-specific public verification key, injected only by an approved build.
 // Empty key disables network checks and leaves every existing workflow untouched.
 const UPDATE_PUBLIC_KEY=import.meta.env.VITE_ANDROID_UPDATE_PUBLIC_KEY||'';
@@ -47,9 +48,20 @@ function dashboardAllowed(identity){
 const appModes=['POS','KDS','CDS'];
 const modesFor=location=>Array.isArray(location?.modes)?appModes.filter(mode=>location.modes.includes(mode))
  : appModes.filter(mode=>mode!=='KDS'||['Owner','Manager'].includes(location?.role));
+// This is an affordance only; registration remains server-authorized.
+function canSetUpAt(identity,location){
+ if(!identity||!location)return false;
+ if(Array.isArray(identity.staffAccess))return identity.staffAccess.some(grant=>grant?.tenantId===location.tenantId&&grant.permissions?.includes('administration.devices')&&grant.locations?.includes(location.id));
+ return ['Owner','Manager'].includes(location.role);
+}
+function FirstPasswordField({value,onChange,confirmation=false}){
+ const {t}=useLocale();const [visible,setVisible]=useState(false);
+ const show=confirmation?'Show confirm new password':'Show new password',hide=confirmation?'Hide confirm new password':'Hide new password';
+ return <div className={styles.passwordGroup}><label>{t(confirmation?'Confirm password':'New password')}<span className={styles.passwordField}><input type={visible?'text':'password'} autoComplete="new-password" required minLength={8} maxLength={128} value={value} onChange={onChange}/><button type="button" aria-label={t(visible?hide:show)} aria-pressed={visible} onClick={()=>setVisible(v=>!v)}>{visible?<EyeOff size={18} aria-hidden="true"/>:<Eye size={18} aria-hidden="true"/>}</button></span></label></div>;
+}
 const clearKitchenCache=()=>{for(const key of Object.keys(localStorage))if(/^customli-kds-(?:production|test)-.*(?:board-cache|pending-actions|event-cursor)$/.test(key))localStorage.removeItem(key);};
 function App(){const {t}=useLocale();
- const [staffSession,setStaffSession]=useState(false);
+ const [staffSession,setStaffSession]=useState(false),[setupIdentity,setSetupIdentity]=useState(null),[registrationDenied,setRegistrationDenied]=useState(false),[sessionNotice,setSessionNotice]=useState('');
  const [firstLogin,setFirstLogin]=useState(null),[newPassword,setNewPassword]=useState(''),[confirmPassword,setConfirmPassword]=useState(''),[passwordError,setPasswordError]=useState(''),[currentCredential,setCurrentCredential]=useState('');
  const [screen,setScreen]=useState('loading'),[saved,setSaved]=useState(null),[locations,setLocations]=useState([]),[locationId,setLocationId]=useState(''),[mode,setMode]=useState('POS'),[devices,setDevices]=useState([]),[posDeviceId,setPosDeviceId]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false),[reconnecting,setReconnecting]=useState(false),[nearby,setNearby]=useState([]);
  const selectedLocation=locations.find(x=>x.id===locationId);
@@ -60,7 +72,7 @@ const [nativeLanguageConfig,setNativeLanguageConfig]=useState(null);
  useLocaleScope(languageDevice?.tenantId||selectedLocation?.tenantId,languageDevice?.mode==='CDS'?'CDS:'+languageDevice.locationId+':'+(languageDevice.installationId||languageDevice.id):saved?.accountId||'native-launcher',nativeLanguagePolicy);
  useEffect(()=>{if(!saved?.token||!languageDevice||!['POS','CDS'].includes(languageDevice.mode))return;let active=true;request(POS_API+(languageDevice.mode==='CDS'?'/language-policy':'/me'),saved.token,undefined,languageDevice).then(data=>{if(active&&data?.tenantId===languageDevice.tenantId&&(languageDevice.mode!=='CDS'||data.locationId===languageDevice.locationId)&&data.languagePolicy)setNativeLanguageConfig({scope:nativeLanguageScope,policy:data.languagePolicy})}).catch(()=>{});return()=>{active=false}},[nativeLanguageScope,saved?.token]);
  const availableModes=selectedLocation?modesFor(selectedLocation):appModes;
- const changeLocation=id=>{setLocationId(id);setPosDeviceId('');const modes=modesFor(locations.find(x=>x.id===id));setMode(current=>modes.includes(current)?current:modes[0]||'POS');};
+ const changeLocation=id=>{setLocationId(id);setRegistrationDenied(false);setError('');setPosDeviceId('');const modes=modesFor(locations.find(x=>x.id===id));setMode(current=>modes.includes(current)?current:modes[0]||'POS');};
  const [printerAction,setPrinterAction]=useState(false);
  useEffect(()=>{
   const readAction=async()=>{const action=await deviceStore()?.consumeLaunchAction?.();if(action?.action==='printers')setPrinterAction(true)};
@@ -125,9 +137,10 @@ const [nativeLanguageConfig,setNativeLanguageConfig]=useState(null);
   return()=>{active=false};
  },[screen,mode,locationId,locations]);
  const signIn=async (login,credential)=>{
-
+  setSessionNotice('');setRegistrationDenied(false);
   if(login.mustChangeCredential){setFirstLogin(login);setCurrentCredential(credential||'');setNewPassword('');setConfirmPassword('');setPasswordError('');setScreen('first-login');return;}
   const identity=await request(AUTH+'/me',login.token);
+  setSetupIdentity(identity);
   setStaffSession(identity.operationalOnly===true||!dashboardAllowed(identity));
   const choices=await request(AUTH+'/locations',login.token);
   accountToken.current=login.token;
@@ -145,21 +158,47 @@ const [nativeLanguageConfig,setNativeLanguageConfig]=useState(null);
  const choose=async e=>{e.preventDefault();if(busy)return;setBusy(true);setError('');try{
   const location=locations.find(x=>x.id===locationId);
   if(!location)throw Error('Choose a restaurant');
+  if(!canSetUpAt(setupIdentity,location)||registrationDenied){setRegistrationDenied(true);return;}
   if(!modesFor(location).includes(mode))throw Error('This app is not assigned to you at this restaurant');
   if(mode==='CDS'&&!devices.some(x=>x.id===posDeviceId))throw Error('Choose a point of sale');
   const device={installationId:installationId.current,tenantId:location.tenantId,locationId,mode,station:'Expo',posDeviceId:mode==='CDS'?posDeviceId:null};
   const registered=await registerDevice({token:accountToken.current,accountId:accountId.current,expiresAt:sessionExpiresAt.current,device});await open(registered);accountToken.current='';
- }catch(e){setError(e.message);}finally{setBusy(false);}};
+ }catch(e){if(e.status===403&&/manager access|device management/i.test(e.message)){setRegistrationDenied(true);setError('');}else setError(e.message);}finally{setBusy(false);}};
  const switchApp=async()=>{setShowDeviceMenu(false);setBusy(true);setError('');try{
+  const identity=await request(AUTH+'/me',saved.token);
+  setSetupIdentity(identity);setRegistrationDenied(false);
   const choices=await request(AUTH+'/locations',saved.token);
   accountToken.current=saved.token;accountId.current=saved.accountId;
   sessionExpiresAt.current=saved.expiresAt;setLocations(choices);
   const location=choices.find(x=>x.id===saved.device.locationId)||(choices.length===1?choices[0]:null);
   const modes=modesFor(location);setLocationId(location?.id||'');setMode(modes.includes(saved.device.mode)?saved.device.mode:modes[0]||'POS');setScreen('setup');
  }catch(error){if(error.status===401||error.status===403)await revoke('Your session has ended. Sign in again.');else setError(error.message);}finally{setBusy(false);}};
- const logout=async()=>{setBusy(true);setError('');try{await request(AUTH+'/logout',saved.token,{});await revoke('Signed out.');}catch(error){setError('Connect to sign out of your account.');}finally{setBusy(false);}};
+ const pairedSetup=screen==='setup'&&!!saved?.device&&!!saved.token&&accountToken.current===saved.token&&accountId.current===saved.accountId;
+ const forgetSetup=notice=>{
+  // A fresh setup login has not saved a device credential, mounted POS/KDS, or changed its native store.
+  // Leave any prior device setup and local business data untouched. Discard only this account session.
+  accountToken.current='';accountId.current='';sessionExpiresAt.current='';
+  sessionStorage.clear();setSetupIdentity(null);setLocations([]);setDevices([]);setLocationId('');setPosDeviceId('');setMode('POS');setLauncherTab('home');setRegistrationDenied(false);setStaffSession(false);setError('');setSessionNotice(notice);setScreen('login');
+ };
+ const logout=async()=>{
+  if(busy)return;
+  setBusy(true);setError('');
+  try{
+   if(screen==='setup'&&!pairedSetup){
+    // The account is authenticated before native registration; saved.token does not exist yet.
+    try{if(accountToken.current)await request(AUTH+'/logout',accountToken.current,{});forgetSetup('Signed out.');}
+    catch{forgetSetup('Signed out on this device. Server sign-out could not be confirmed.');}
+    return;
+   }
+   // A paired app uses the existing operating-module sign-out, with no new offline clear shortcut.
+   if(screen!=='mode'||!saved?.token)return;
+   await request(AUTH+'/logout',saved.token,{});await revoke('Signed out.');
+  }catch{setError('Connect to sign out of your account.');}
+  finally{setBusy(false);}
+ };
+ const returnToApp=async()=>{if(!pairedSetup||busy)return;setBusy(true);setError('');try{const me=await request(AUTH+'/me',saved.token);if(me.mustChangeCredential)throw Error('Connect to verify your account.');await open(saved);setReconnecting(false);}catch(error){setError(error.message||'Connect to verify your account.');}finally{setBusy(false);}};
  const retry=async()=>{setBusy(true);setError('');try{const me=await request(AUTH+'/me',saved.token);if(me.mustChangeCredential){await revoke('Sign in to change your temporary credential.');return}setStaffSession(me.operationalOnly===true||!dashboardAllowed(me));await open(saved);setReconnecting(false);}catch(e){if(e.status===401||e.status===403)await revoke('Your session has ended. Sign in again.');else setError('Customli is still reconnecting.');}finally{setBusy(false);}};
- if(screen==='mode'&&saved){const device=saved.device;return <div className={styles.operating}><div className={styles.deviceMenu}><button type="button" aria-label={t("Device settings")} aria-expanded={showDeviceMenu} onClick={()=>setShowDeviceMenu(v=>!v)}>⚙</button>{showDeviceMenu&&<nav aria-label={t("Device settings")}>{device.mode==='POS'&&<button onClick={()=>{setPrinterAction(true);setShowDeviceMenu(false);document.querySelector('iframe[data-customli-mode="POS"]')?.contentWindow?.postMessage({type:'customli:printer-setup'},window.location.origin)}}><LocaleText text={"Printer settings"}/></button>}<button onClick={switchApp} disabled={busy}><LocaleText text={"Home / Switch app"}/></button><button onClick={openDashboard} disabled={busy}><LocaleText text={"Dashboard ↗"}/></button><button onClick={logout} disabled={busy}><LocaleText text={"Sign out"}/></button>{updateNotice}</nav>}</div>{printerAction&&device.mode!=='POS'&&<div className={styles.connection}><button onClick={switchApp}><LocaleText text={"Choose POS for printer setup"}/></button></div>}{nearby.length>0&&device.mode!=='CDS'&&<div className={styles.discovery}>{nearby.length} nearby registered {nearby.length===1?'device':'devices'}</div>}{reconnecting&&device.mode!=='CDS'&&<div className={styles.connection}><LocaleText text={"Reconnecting to Customli"}/></div>}{device.mode==='CDS'?<CustomerDisplay token={saved.token} device={device}/>:<iframe data-customli-mode={device.mode} key={device.mode+':'+(device.station||'')} title={t(device.mode==='POS'?'Point of sale':'Kitchen display')} src={device.mode==='POS'?'./pos/index.html':'./kds/index.html'} className={styles.frame}/>}</div>;}
+ if(screen==='mode'&&saved){const device=saved.device;return <div className={styles.operating} data-customli-operating-mode={device.mode}><div className={styles.deviceMenu}><button type="button" aria-label={t("Device settings")} aria-expanded={showDeviceMenu} aria-controls="native-device-actions" onClick={()=>setShowDeviceMenu(v=>!v)}><span aria-hidden="true">⚙</span><span className={styles.deviceMenuLabel}><LocaleText text="Device settings"/></span></button>{showDeviceMenu&&<nav id="native-device-actions" aria-label={t("Device settings")}>{device.mode==='POS'&&<button onClick={()=>{setPrinterAction(true);setShowDeviceMenu(false);document.querySelector('iframe[data-customli-mode="POS"]')?.contentWindow?.postMessage({type:'customli:printer-setup'},window.location.origin)}}><LocaleText text={"Printer settings"}/></button>}<button onClick={switchApp} disabled={busy}><LocaleText text={"Home / Switch app"}/></button><button onClick={openDashboard} disabled={busy}><LocaleText text={"Dashboard ↗"}/></button><button onClick={logout} disabled={busy}><LocaleText text={"Sign out"}/></button>{updateNotice}</nav>}</div>{printerAction&&device.mode!=='POS'&&<div className={styles.connection}><button onClick={switchApp}><LocaleText text={"Choose POS for printer setup"}/></button></div>}{nearby.length>0&&device.mode!=='CDS'&&<div className={styles.discovery}>{nearby.length} nearby registered {nearby.length===1?'device':'devices'}</div>}{error&&<div className={styles.connection} role="alert">{t(error)}</div>}{reconnecting&&device.mode!=='CDS'&&<div className={styles.connection}><LocaleText text={"Reconnecting to Customli"}/></div>}{device.mode==='CDS'?<CustomerDisplay token={saved.token} device={device}/>:<iframe data-customli-mode={device.mode} key={device.mode+':'+(device.station||'')} title={t(device.mode==='POS'?'Point of sale':'Kitchen display')} src={device.mode==='POS'?'./pos/index.html':'./kds/index.html'} className={styles.frame}/>}</div>;}
  if(screen==='first-login'&&firstLogin){
   const rotate=async e=>{
    e.preventDefault();
@@ -176,17 +215,37 @@ const [nativeLanguageConfig,setNativeLanguageConfig]=useState(null);
   };
   return <div className={styles.modalOverlay} role="dialog" aria-modal="true" aria-label={t("Set your password")}><div className={styles.modalCard}>
    <h2><LocaleText text={"Set your password"}/></h2><p><LocaleText text={"Create a password to use for the Dashboard and Customli app."}/></p><p><LocaleText text={"Use at least 8 characters, including a lowercase letter, an uppercase letter and a number."}/></p>
-   <form onSubmit={rotate}><label><LocaleText text={"New password"}/><input type="password" autoComplete="new-password" required minLength={8} maxLength={128} value={newPassword} onChange={e=>setNewPassword(e.target.value)}/></label>
-   <label><LocaleText text={"Confirm password"}/><input type="password" autoComplete="new-password" required minLength={8} maxLength={128} value={confirmPassword} onChange={e=>setConfirmPassword(e.target.value)}/></label>
-   {passwordError&&<p role="alert">{t(passwordError)}</p>}<button type="submit" disabled={busy}>{t(busy?'Saving…':'Save password')}</button></form></div></div>;
+   <form onSubmit={rotate}><FirstPasswordField value={newPassword} onChange={e=>setNewPassword(e.target.value)}/>
+   <FirstPasswordField confirmation value={confirmPassword} onChange={e=>setConfirmPassword(e.target.value)}/>
+   {passwordError&&<p className={styles.error} role="alert">{t(passwordError)}</p>}<button type="submit" disabled={busy}>{t(busy?'Saving…':'Save password')}</button></form></div></div>;
  }
- if(screen==='login')return <DashboardLogin onLogin={signIn} call={(path,body)=>request(AUTH+path,'',body)} sessionMessage={error}/>;
- if(screen==='setup')return <main className={styles.launcher}>
- <aside className={styles.launchSidebar}><div className={styles.launchBrand}><img src="./brand/customli-login-logo.svg" alt="Customli"/><strong>Customli</strong></div><nav aria-label={t("Application navigation")}><button className={launcherTab==='home'?styles.selected:''} onClick={()=>setLauncherTab('home')}><LocaleText text={"Home"}/></button>{!staffSession&&<button onClick={openDashboard}><LocaleText text={"Dashboard"}/> <span>↗</span></button>}<button className={launcherTab==='printer'?styles.selected:''} onClick={()=>setLauncherTab('printer')}><LocaleText text={"Printer setup"}/></button><button onClick={openSupport}><LocaleText text={"Support"}/> <span>↗</span></button></nav><div className={styles.launchFooter}><button onClick={logout} disabled={busy}><LocaleText text={"Sign out"}/></button><small>Customli {VERSION}</small>{updateNotice}</div></aside>
- <section className={styles.launchContent}><header className={styles.launchHeader}><LanguageControl/><div><span className={styles.eyebrow}><LocaleText text={"YOUR WORKSPACE"}/></span><h1>{t(launcherTab==='home'?'Welcome to Customli':'Printer setup')}</h1><p>{t(launcherTab==='home'?'Select a restaurant and open the application for this device.':'Connect and manage your receipt printers from the POS settings.')}</p></div><img src="./brand/customli-login-logo.svg" alt=""/></header>
- {launcherTab==='home'?<><div className={styles.launchTiles}>{!staffSession&&<button type="button" onClick={openDashboard}><strong><LocaleText text={"Dashboard"}/></strong><span><LocaleText text={"Reporting, menus and restaurant settings"}/></span><em><LocaleText text={"Open in browser \u2197"}/></em></button>}<button type="button" disabled={!availableModes.includes('POS')} onClick={()=>setMode('POS')} className={mode==='POS'?styles.activeTile:''}><strong><LocaleText text={"Point of sale"}/></strong><span><LocaleText text={"Orders, payments and receipts"}/></span><em><LocaleText text={"Choose POS"}/></em></button><button type="button" disabled={!availableModes.includes('KDS')} onClick={()=>setMode('KDS')} className={mode==='KDS'?styles.activeTile:''}><strong><LocaleText text={"Kitchen display"}/></strong><span><LocaleText text={"Live kitchen order management"}/></span><em><LocaleText text={"Choose KDS"}/></em></button><button type="button" disabled={!availableModes.includes('CDS')} onClick={()=>setMode('CDS')} className={mode==='CDS'?styles.activeTile:''}><strong><LocaleText text={"Customer display"}/></strong><span><LocaleText text={"Customer-facing order status"}/></span><em><LocaleText text={"Choose CDS"}/></em></button></div>
- <form className={styles.launchForm} onSubmit={choose}><h2><LocaleText text={"Open on this device"}/></h2><div className={styles.launchFields}><label><LocaleText text={"Restaurant"}/><Select aria-label={t("Restaurant")} value={locationId} onChange={e=>changeLocation(e.target.value)} required><option value="">{t("Choose restaurant")}</option>{locations.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</Select></label><label><LocaleText text={"Application"}/><Select aria-label={t("Use this device for")} value={mode} onChange={e=>setMode(e.target.value)}><option value="POS" disabled={!availableModes.includes('POS')}>{t("Point of sale")}</option><option value="KDS" disabled={!availableModes.includes('KDS')}>{t("Kitchen display")}</option><option value="CDS" disabled={!availableModes.includes('CDS')}>{t("Customer display")}</option></Select></label>{mode==='CDS'&&<label><LocaleText text={"Point of sale"}/><Select aria-label={t("Point of sale")} value={posDeviceId} onChange={e=>setPosDeviceId(e.target.value)} required><option value="">{t("Choose point of sale")}</option>{devices.map(x=><option key={x.id} value={x.id}>{x.id}</option>)}</Select></label>}</div><button className={styles.launchPrimary} disabled={busy||!locationId||!availableModes.includes(mode)||(mode==='CDS'&&!posDeviceId)}>{t(busy?'Opening…':'Open application →')}</button></form></>:<div className={styles.launchForm}><h2><LocaleText text={"Receipt printers"}/></h2><p><LocaleText text={"Open Point of sale, then choose Settings → Bluetooth printer to discover, test and assign a printer."}/></p><button className={styles.launchPrimary} onClick={()=>{setLauncherTab('home');setMode('POS')}}><LocaleText text={"Set up POS printer →"}/></button></div>}
- {error&&<p className={styles.error} role="alert">{t(error)}</p>}</section></main>;
+ if(screen==='login')return <DashboardLogin onLogin={signIn} call={(path,body)=>request(AUTH+path,'',body)} sessionMessage={error} sessionNotice={sessionNotice}/>;
+ if(screen==='setup'){
+ const needsManager=!!selectedLocation&&(!canSetUpAt(setupIdentity,selectedLocation)||registrationDenied);
+ const name=setupIdentity?.displayName||setupIdentity?.username||'';
+ const label=pairedSetup?'Return to application':'Switch account';
+ const available=[
+  ['POS','Point of sale','Orders, payments and receipts',Receipt],
+  ['KDS','Kitchen display','Live kitchen order management',UtensilsCrossed],
+  ['CDS','Customer display','Customer-facing order status',Monitor]];
+ return <main className={styles.launcher}>
+ <aside className={styles.launchSidebar}><div className={styles.launchBrand}><img src="./brand/customli-login-logo.svg" alt="Customli"/><strong>Customli</strong></div><nav aria-label={t("Application navigation")}>
+ <button type="button" className={launcherTab==='home'?styles.selected:''} onClick={()=>setLauncherTab('home')}><House size={18} aria-hidden="true"/><LocaleText text="Home"/></button>
+ {!staffSession&&<button type="button" onClick={openDashboard}><LayoutDashboard size={18} aria-hidden="true"/><LocaleText text="Dashboard"/><span aria-hidden="true">↗</span></button>}
+ <button type="button" className={launcherTab==='printer'?styles.selected:''} onClick={()=>setLauncherTab('printer')}><Printer size={18} aria-hidden="true"/><LocaleText text="Printer setup"/></button>
+ <button type="button" onClick={openSupport}><LifeBuoy size={18} aria-hidden="true"/><LocaleText text="Support"/><span aria-hidden="true">↗</span></button></nav>
+ <div className={styles.launchFooter}><small>Customli {VERSION}</small>{updateNotice}</div></aside>
+ <section className={styles.launchContent}><div className={styles.launchToolbar}><span className={environment==='test'?styles.testBadge:styles.productionBadge} role="status" aria-label={t(environment==='test'?'Test environment':'Production')}>{t(environment==='test'?'TEST':'Production')}</span><LanguageControl/><button type="button" className={styles.switchAccount+(needsManager?" "+styles.switchPrimary:"")} onClick={pairedSetup?returnToApp:logout} disabled={busy}>{pairedSetup?<ArrowLeft size={18} aria-hidden="true"/>:<LogOut size={18} aria-hidden="true"/>}<span>{t(label)}</span></button></div>
+ <header className={styles.launchHeader}><div><h1>{t(launcherTab==='home'?'Welcome to Customli':'Printer setup')}</h1>{name&&<p className={styles.accountLine}>{name}{selectedLocation?.role?' · '+t(selectedLocation.role):''}</p>}</div></header>
+ {pairedSetup&&<p className={styles.setupNote}><LocaleText text="Return to the application and finish any activity before signing out."/></p>}
+ {error&&<p className={styles.error} role="alert"><CircleAlert size={17} aria-hidden="true"/><span>{t(error)}</span></p>}
+ {launcherTab==='home'?<form className={styles.launchForm} onSubmit={choose}><h2><LocaleText text="Open on this device"/></h2><div className={styles.launchFields}><label><LocaleText text="Restaurant"/><Select aria-label={t("Restaurant")} value={locationId} onChange={e=>changeLocation(e.target.value)} required><option value="">{t("Choose restaurant")}</option>{locations.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</Select></label></div>
+ {needsManager&&<div className={styles.permissionNotice} role="status"><CircleAlert size={20} aria-hidden="true"/><div><strong><LocaleText text="This device needs to be set up by an owner or manager."/></strong><p><LocaleText text="Switch account to set up this device."/></p></div></div>}
+ <div className={styles.launchTiles} role="group" aria-label={t("Use this device for")}>{available.map(([key,title,description,Icon])=><button key={key} type="button" disabled={busy||needsManager||!availableModes.includes(key)} onClick={()=>setMode(key)} aria-pressed={mode===key} className={mode===key?styles.activeTile:''}><span className={styles.tileIcon}><Icon size={22} aria-hidden="true"/></span><span className={styles.tileCopy}><strong>{t(title)}</strong><span>{t(description)}</span></span>{mode===key&&<Check size={18} aria-hidden="true" className={styles.tileCheck}/>}</button>)}</div>
+ {mode==='CDS'&&!needsManager&&<div className={styles.launchFields}><label><LocaleText text="Point of sale"/><Select aria-label={t("Point of sale")} value={posDeviceId} onChange={e=>setPosDeviceId(e.target.value)} required><option value="">{t("Choose point of sale")}</option>{devices.map(x=><option key={x.id} value={x.id}>{x.id}</option>)}</Select></label></div>}
+ {!needsManager&&<button className={styles.launchPrimary} disabled={busy||!locationId||!availableModes.includes(mode)||(mode==='CDS'&&!posDeviceId)}>{t(busy?'Opening…':'Open application →')}</button>}</form>:<div className={styles.launchForm}><h2><LocaleText text="Receipt printers"/></h2><p><LocaleText text="Open Point of sale, then choose Settings → Bluetooth printer to discover, test and assign a printer."/></p><button type="button" className={styles.launchPrimary} onClick={()=>{setLauncherTab('home');setMode('POS')}}><LocaleText text="Set up POS printer →"/></button></div>}
+ </section></main>;
+ }
  return <main className={styles.setup}><section className={styles.card}><img className={styles.logo} src="./brand/customli-login-logo.svg" alt="Customli"/>{screen==='loading'?<p><LocaleText text={"Opening Customli\u2026"}/></p>:screen==='connection'?<><h1><LocaleText text={"Connect to continue"}/></h1><button disabled={busy} onClick={retry}>{t(busy?'Reconnecting…':'Try again')}</button></>:<h1><LocaleText text={"Android setup required"}/></h1>}{error&&<p className={styles.error} role="alert">{t(error)}</p>}<small>Customli {VERSION}</small></section></main>;
 }
 createRoot(document.querySelector('#app')).render(<App/>);

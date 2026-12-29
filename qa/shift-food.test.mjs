@@ -23,6 +23,7 @@ for(const [id,shift,time,amount] of [['o1',older,'2026-03-01T01:00:00.000Z',1000
  db.prepare('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,shift,id==='o1'?101:102,time,'Cash','Takeaway',amount,0,amount,0,'paid');
  db.prepare('INSERT INTO order_items VALUES(?,?,?,?,?)').run('i'+id,id,'Burger',amount,1);
 }
+const priorEnv={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};process.env.PLATFORM_TENANT_ID='shift-fixture';process.env.PLATFORM_LOCATION_ID='location-fixture';db.exec("CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT,timezone TEXT); INSERT INTO stock_settings VALUES('shift-fixture','location-fixture','Asia/Bangkok')");Object.assign(owner,{tenantId:'shift-fixture',onboardingLocationId:'location-fixture'});Object.assign(manager,{tenantId:'shift-fixture',onboardingLocationId:'location-fixture',permissions:new Set(['applications.dashboard','reporting.shifts'])});
 let list=invoke(handleShiftAnalytics,'/v5-test/api/shift-analytics');
 assert.equal(list.status,200);assert.equal(list.data.shifts.length,2);assert.equal(list.data.shifts[0].id,newer);
 assert.equal(list.data.shifts[0].expected_cash,15000);
@@ -32,6 +33,8 @@ let detail=invoke(handleShiftAnalytics,'/v5-test/api/shift-analytics/detail?shif
 assert.equal(detail.data.receipts.length,1);assert.equal(detail.data.shift.status,'balanced');assert.equal(detail.data.shift.net_sales,15000);assert.equal(detail.data.costs_available,false);
 assert.equal(invoke(handleShiftAnalytics,'/v5-test/api/shift-analytics', 'GET',null,manager).status,200);
 assert.equal(invoke(handleShiftAnalytics,'/v5-test/api/shift-analytics', 'GET',null,{role:'Cashier'}).status,403);
+assert.equal(invoke(handleShiftAnalytics,'/v5-test/api/shift-analytics','GET',null,manager).data.shifts[0].expected_cash,undefined);
+db.exec('DROP TABLE stock_settings');if(priorEnv.tenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=priorEnv.tenant;if(priorEnv.location===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=priorEnv.location;delete owner.tenantId;delete owner.onboardingLocationId;delete manager.tenantId;delete manager.onboardingLocationId;delete manager.permissions;
 console.log('PASS shift overnight opening-date scope, recent closing, totals, Manager/Owner access and Cashier exclusion');
 const ingredient=invoke(handleFoodModel,'/v5-test/api/food-model/ingredients','POST',{name:'Fresh beef',packQuantity:1,packUnit:'kg',packCostMinor:30000});
 assert.equal(ingredient.status,200);const ingredientId=ingredient.data.ingredient.id;

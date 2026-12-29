@@ -13,7 +13,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));const until=async(fn,label)=>{f
 const config=i=>({V5_DATA_DIR:path.join(root,i.label),PLATFORM_TENANT_ID:i.tenantId,PLATFORM_LOCATION_ID:i.locationId});
 async function launch(runtime,i,extra={}){
  const probe=net.createServer();await listen(probe);const port=probe.address().port;await new Promise(r=>probe.close(r));
- const env={PATH:process.env.PATH,HOME:root,PORT:String(port),...config(i),V5_API_PREFIX:prefix,V5_DEMO_SEED:'1',PLATFORM_AUTH_INTROSPECT_URL:url,PLATFORM_AUTH_SERVICE_SECRET:secret,V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:'',V5_INTELLIGENCE_AUTO_BRIEFING:'0',V5_GRACEFUL_DRAIN:'1',...extra};
+ const env={PATH:process.env.PATH,HOME:root,PORT:String(port),...config(i),V5_API_PREFIX:prefix,V5_DEMO_SEED:'0',PLATFORM_AUTH_INTROSPECT_URL:url,PLATFORM_AUTH_SERVICE_SECRET:secret,V5_KDS_ROUTING_ENABLED:'0',V5_PRINT_KDS_DB:'',V5_INTELLIGENCE_AUTO_BRIEFING:'0',V5_GRACEFUL_DRAIN:'1',...extra};
  if(!existsSync(env.V5_DATA_DIR))mkdirSync(env.V5_DATA_DIR,{mode:0o700});const child=spawn(process.execPath,['server.mjs'],{cwd:runtime,env,stdio:['ignore','pipe','pipe']});const x={child,i,dir:env.V5_DATA_DIR,api:'http://127.0.0.1:'+port+prefix,log:''};children.push(x);child.stdout.on('data',d=>x.log+=d);child.stderr.on('data',d=>x.log+=d);
  await until(async()=>{if(child.exitCode!==null||child.signalCode!==null)throw Error(x.log);try{return (await fetch(x.api+'/readyz',{signal:AbortSignal.timeout(1000)})).ok}catch{return false}},'Runtime readiness failed '+x.log);return x;
 }
@@ -30,6 +30,14 @@ async function clone(source,destination){const d=openRead(source);try{await back
 let f,failedFence;
 try{
  const [source,other]=await Promise.all([launch(old,ia),launch(old,ib)]);
+ // Establish each empty controlled restaurant through the real owner onboarding
+ // path before sales. The migrated copy inherits verified location ownership.
+ for(const s of [source,other]){
+  ok(await req(s,'/onboarding/apply','POST',{organization:{id:s.i.tenantId,name:s.i.label+' QA'},locations:[{id:s.i.locationId,name:s.i.label+' QA',timezone:'Asia/Bangkok',currency:'THB'}]}),200);
+  ok(await req(s,'/stock-control/settings','PUT',{model:'basic',salesEnabled:true,cleaningEnabled:false,countsEnabled:false,requisitionsEnabled:false,approvalRequired:false,receivingRequired:true,timezone:'Asia/Bangkok',requiredStages:['sales']}),200);
+  ok(await req(s,'/categories','POST',{name:'QA Menu'}),201);
+  ok(await req(s,'/products','POST',{name:'QA Menu Item',category:'QA Menu',price:100}),201);
+ }
  const p=ok(await req(source,'/products'),200)[0],pb=ok(await req(other,'/products'),200)[0];
  const shift=ok(await req(source,'/shift/open','POST',{openingCash:0}),201).shift,sb=ok(await req(other,'/shift/open','POST',{openingCash:0}),201).shift;
  const original=command(p,shift),originalReceipt=ok(await req(source,'/orders','POST',original),201);ok(await req(other,'/orders','POST',command(pb,sb)),201);

@@ -1,4 +1,6 @@
 import {readClearedTickets} from './cleared-tickets.mjs';
+import {verifyBusinessReportScope,verifiedBusinessLocale,tableExists} from './business-report-scope.mjs';
+import {shiftReportAccess,projectShiftSummary,projectShiftDetail,reconcileProjectedBalance} from './shift-report-privacy.mjs';
 // V5 shift analytics — Manager/Owner reconciliation, no transaction mutations.
 import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import {randomUUID} from 'node:crypto';
@@ -47,10 +49,31 @@ const summary=(db,shift)=>{
  return {...shift,gross_sales:gross,delivery_fee_minor:o.reduce((n,x)=>n+num(x.delivery_fee_minor),0),delivery_fee_refund_minor:ledger.refundRows('o.shift_id=?',[shift.id]).reduce((n,x)=>n+num(x.amount),0),discounts,refunds,net_sales:net,order_count:o.reduce((a,x)=>a+x.receipts,0),tenders,money_in:num(moneyIn),money_out:num(moneyOut),expected_cash:expectedCash,variance,status:shift.closed_at==null?'open':variance===0?'balanced':'difference',...costs,signoff:signoff||null,labor_cost_pct:signoff&&net>0?signoff.labor_cost_minor/net*100:null,sales_per_labor_hour:signoff&&signoff.staff_hours>0?net/signoff.staff_hours:null,prime_cost_minor:signoff&&costs.costs_available?signoff.labor_cost_minor+costs.cogs_minor:null,prime_cost_pct:signoff&&costs.costs_available&&net>0?(signoff.labor_cost_minor+costs.cogs_minor)/net*100:null,profitability_available:false};
 };
 export function handleShiftAnalytics(url,method,res,db,user,b={}){
- const p=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
+ let p=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
  if(!p.startsWith('/shift-analytics'))return false;
  if(!['Owner','Manager'].includes(user.role)){json(res,403,{message:'Shift reports require management access.'});return true;}
- ensureSignoffTables(db);
+ const review=p==='/shift-analytics/review',access=shiftReportAccess(user);
+ let reportScope=null;
+ const reportRead=review||p==='/shift-analytics'||p==='/shift-analytics/detail'||p==='/shift-analytics/margins';
+ if(reportRead){
+  if(method!=='GET'){json(res,405,{message:'Shift reports are read-only.'});return true;}
+  if(user.device||user.role!=='Owner'&&(!(user.permissions instanceof Set)||!user.permissions.has('applications.dashboard')||!user.permissions.has('reporting.shifts'))){json(res,403,{message:'Shift reports require Dashboard access.'});return true;}
+  if(review&&!access.financial){json(res,403,{message:'Financial shift review permission required.'});return true;}
+  if(p==='/shift-analytics/margins'&&user.role!=='Owner'&&!user.permissions.has('reporting.profitability')){json(res,403,{message:'Profitability reporting permission required.'});return true;}
+  if(review&&([...url.searchParams.keys()].some(k=>k!=='shiftId')||url.searchParams.getAll('shiftId').length>1)){json(res,400,{message:'Choose an exact closed shift.'});return true;}
+  try{const scope=verifyBusinessReportScope({db,user,tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID});
+   if(review&&!verifiedBusinessLocale(db,scope))throw Object.assign(Error('Shift review evidence unavailable.'),{status:409});
+   reportScope={tenantId:scope.tenantId,locationId:scope.locationId};
+   if(review&&!tableExists(db,'shift_signoffs'))throw Object.assign(Error('Shift review evidence unavailable.'),{status:409});
+  }catch(e){json(res,e.status||503,{message:e.status?e.message:'Shift report unavailable.'});return true;}
+  if(review)p=url.searchParams.has('shiftId')?'/shift-analytics/detail':'/shift-analytics';
+ }
+ if(!review)ensureSignoffTables(db);
+ const readSummary=s=>{
+  let result=summary(db,s);
+  if(db.prepare("SELECT 1 FROM orders o WHERE o.shift_id=? AND o.status IN ('paid','refunded') AND NOT EXISTS (SELECT 1 FROM order_items i WHERE i.order_id=o.id) LIMIT 1").get(s.id))result={...result,costs_available:false,cogs_minor:null,prime_cost_minor:null,prime_cost_pct:null};
+  return reconcileProjectedBalance(result,s);
+ };
  if(p==='/shift-analytics/signoff'){
   if(user.role!=='Owner'){json(res,403,{message:'Owner access is required to finalise shifts.'});return true;}
   if(method!=='POST'){json(res,405,{message:'Use POST to save a shift sign-off.'});return true;}
@@ -125,22 +148,23 @@ export function handleShiftAnalytics(url,method,res,db,user,b={}){
    const from=url.searchParams.get('from'),to=url.searchParams.get('to'),basis=url.searchParams.get('basis')==='closed'?'closed':'opened';
    if((from||to)&&(!dateOk(from)||!dateOk(to)||from>to))return json(res,400,{message:'Choose a valid range of shift dates.'}),true;
    const column=basis==='closed'?'closed_at':'opened_at';
-   const entries=from&&to?db.prepare('SELECT * FROM shifts WHERE '+column+'>=? AND '+column+'<? ORDER BY '+column+' DESC LIMIT 500').all(timestamp(from),new Date(Date.parse(timestamp(to))+86400000).toISOString()):db.prepare("SELECT * FROM shifts ORDER BY coalesce(closed_at,opened_at) DESC LIMIT 100").all();
-   json(res,200,{timezone:'Asia/Bangkok',basis:from?basis+'_date':'recent_activity',shifts:entries.map(s=>summary(db,s))});return true;
+   const entries=review?db.prepare('SELECT * FROM shifts WHERE closed_at IS NOT NULL ORDER BY opened_at DESC,id DESC LIMIT 100').all():from&&to?db.prepare('SELECT * FROM shifts WHERE '+column+'>=? AND '+column+'<? ORDER BY '+column+' DESC LIMIT 500').all(timestamp(from),new Date(Date.parse(timestamp(to))+86400000).toISOString()):db.prepare("SELECT * FROM shifts ORDER BY coalesce(closed_at,opened_at) DESC LIMIT 100").all();
+   json(res,200,{timezone:'Asia/Bangkok',basis:review?'opened_date':from?basis+'_date':'recent_activity',scope:reportScope,permissions:access.permissions,shifts:entries.map(s=>projectShiftSummary(readSummary(s),access))});return true;
   }
   if(p==='/shift-analytics/detail'){
    const id=url.searchParams.get('shiftId');
    if(!/^[0-9a-f-]{36}$/i.test(id||''))return json(res,400,{message:'Choose a shift.'}),true;
    const s=db.prepare('SELECT * FROM shifts WHERE id=?').get(id);
    if(!s)return json(res,404,{message:'Shift not found.'}),true;
-   const shift=summary(db,s);
+   if(review&&!s.closed_at){json(res,409,{message:'Close the shift before reviewing it.'});return true;}
+   const shift=readSummary(s);
    const ledger=deliveryLedger(db);
-   const receipts=db.prepare("SELECT id,receipt_number,created_at,payment_method,mode,subtotal,discount_total,refund_total,total,status,"+ledger.fee('orders')+" AS delivery_fee_minor FROM orders WHERE shift_id=? AND status IN ('paid','refunded') ORDER BY created_at,receipt_number").all(id);
-   const movements=db.prepare("SELECT direction,amount,description,place,recorded_by,created_at FROM shift_cash_movements WHERE shift_id=? ORDER BY created_at").all(id);
-   const adjustments=db.prepare("SELECT r.created_at,r.amount,r.quantity,r.reason,r.payment_method,o.receipt_number,oi.name AS item_name FROM refunds r JOIN orders o ON r.order_id=o.id JOIN order_items oi ON oi.id=r.item_id WHERE o.shift_id=? ORDER BY r.created_at").all(id);
-   adjustments.push(...ledger.refundRows('o.shift_id=?',[id]));adjustments.sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at)));
-   const items=db.prepare("SELECT oi.name, sum(oi.quantity) quantity, sum(oi.quantity*oi.price) gross_sales FROM order_items oi JOIN orders o ON oi.order_id=o.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY oi.name ORDER BY quantity DESC,oi.name").all(id);
-   json(res,200,{timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,...(user.role==='Owner'?{cleared_tickets:readClearedTickets(db,{tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID},{shiftId:id,limit:200})}:{}),costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'});return true;
+   const receipts=access.transactions?db.prepare("SELECT id,receipt_number,created_at,payment_method,mode,subtotal,discount_total,refund_total,total,status,"+ledger.fee('orders')+" AS delivery_fee_minor FROM orders WHERE shift_id=? AND status IN ('paid','refunded') ORDER BY created_at,receipt_number").all(id):null;
+   const movements=access.financial?db.prepare("SELECT direction,amount,description,place,recorded_by,created_at FROM shift_cash_movements WHERE shift_id=? ORDER BY created_at").all(id):null;
+   const adjustments=access.refunds?db.prepare("SELECT r.created_at,r.amount,r.quantity,r.reason,r.payment_method,o.receipt_number,oi.name AS item_name FROM refunds r JOIN orders o ON r.order_id=o.id JOIN order_items oi ON oi.id=r.item_id WHERE o.shift_id=? ORDER BY r.created_at").all(id):null;
+   if(adjustments){adjustments.push(...ledger.refundRows('o.shift_id=?',[id]));adjustments.sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at)));}
+   const items=access.items?db.prepare("SELECT oi.name, sum(oi.quantity) quantity, sum(oi.quantity*oi.price) gross_sales FROM order_items oi JOIN orders o ON oi.order_id=o.id WHERE o.shift_id=? AND o.status IN ('paid','refunded') GROUP BY oi.name ORDER BY quantity DESC,oi.name").all(id):null;
+   json(res,200,{scope:reportScope,...projectShiftDetail({timezone:'Asia/Bangkok',shift,receipts,movements,refunds:adjustments,items,...(user.role==='Owner'?{cleared_tickets:readClearedTickets(db,{tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID},{shiftId:id,limit:200})}:{}),costs_available:shift.costs_available,cogs_minor:shift.cogs_minor,gross_margin_minor:shift.costs_available?shift.net_sales-shift.cogs_minor:null,note:shift.costs_available?'Gross margin excludes operating expenses. Refunded food remains consumed unless stock is separately returned.':'Incomplete recipe or modifier costing; gross margin is not available.'},access)});return true;
   }
   json(res,404,{message:'Shift report not found.'});return true;
  }catch(e){json(res,500,{message:'Shift report could not be loaded.'});return true;}

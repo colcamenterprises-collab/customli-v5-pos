@@ -64,7 +64,7 @@ const kdsIndex=path.join(out,'kds/index.html');let html=readFileSync(kdsIndex,'u
 rmSync(path.join(out,'kds/sw.js'),{force:true});
 const assets=path.join(root,'android-v5/app/src/main/assets');mkdirSync(assets,{recursive:true});
 const target=path.join(assets,'public');rmSync(target,{recursive:true,force:true});cpSync(out,target,{recursive:true});
-writeFileSync(path.join(assets,'capacitor.config.json'),JSON.stringify({appId:isTest?'io.customli.v5pos.test':'io.customli.v5pos',appName:isTest?'Customli Test':'Customli',webDir:'android-dist',android:{allowMixedContent:false},plugins:{CapacitorHttp:{enabled:true}},server:{hostname:'localhost',androidScheme:'https',cleartext:false}},null,2)+'\n');
+writeFileSync(path.join(assets,'capacitor.config.json'),JSON.stringify({appId:isTest?'io.customli.v5pos.test':'io.customli.v5pos',appName:isTest?'TEST Customli':'Customli',webDir:'android-dist',android:{allowMixedContent:false},plugins:{CapacitorHttp:{enabled:true}},server:{hostname:'localhost',androidScheme:'https',cleartext:false}},null,2)+'\n');
 writeFileSync(path.join(assets,'capacitor.plugins.json'),'[]\n');
 writeFileSync(path.join(assets,'customli-environment.txt'),environment+'\n');
 console.log('Packaged local POS, KDS and CDS assets in '+target);

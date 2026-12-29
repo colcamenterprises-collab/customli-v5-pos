@@ -3,6 +3,8 @@ import { createGrabSettlementReader } from "./grab-settlement-source.mjs";
 import { randomUUID } from 'node:crypto';
 import {deliveryLedger} from './delivery-fee-reporting.mjs';
 import { buildProfitLoss } from './profit-loss.mjs';
+import {verifyBusinessReportScope} from './business-report-scope.mjs';
+import {shiftReportAccess,projectShiftSummary,reconcileProjectedBalance} from './shift-report-privacy.mjs';
 
 let settlementReader;
 const TZ_OFFSET = 7 * 60 * 60 * 1000; // Asia/Bangkok has no daylight-saving time.
@@ -178,9 +180,36 @@ export function handleReporting(url, method, res, db, user) {
   }
   const type=url.searchParams.get('type')||'overview';
   if (!reports.has(type)) { headers(res,400,{message:'Choose a report type.'}); return true; }
-  if (type==='shifts'&&!['Owner','Manager'].includes(user.role)) { headers(res,403,{message:'Shift reports require management access.'}); return true; }
+  if (type==='shifts'&&(!['Owner','Manager'].includes(user.role)||user.device||user.role==='Manager'&&(!(user.permissions instanceof Set)||!user.permissions.has('applications.dashboard')))) { headers(res,403,{message:'Shift reports require management access.'}); return true; }
   if (user.role !== 'Owner' && !(user.permissions instanceof Set && user.permissions.has(reportPermission.get(type)))) { headers(res,403,{message:'You do not have permission to view this report.'}); return true; }
   if (p.endsWith('/export') && user.role !== 'Owner' && !user.permissions.has('reporting.export')) { headers(res,403,{message:'You do not have permission to export reports.'}); return true; }
+  // Shift reports are a separate permission/data boundary. Do not run the
+  // general receipt report and then send unrestricted shift rows or CSV.
+  if(type==='shifts'){
+    try{
+      const scope=verifyBusinessReportScope({db,user,tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID});
+      const access=shiftReportAccess(user),filter=bounds(url.searchParams,db),args=filter.shiftId?[filter.shiftId]:[filter.from,filter.to];
+      const where=filter.shiftId?'s.id=?':'s.opened_at>=? AND s.opened_at<?';
+      let selected;
+      const count="(SELECT COUNT(*) FROM orders o WHERE o.shift_id=s.id AND o.status IN ('paid','refunded')) AS order_count";
+      if(access.financial){
+        const ledger=deliveryLedger(db,scope.tenantId,scope.locationId);
+        selected=rows(db,`SELECT s.*, ${count}, (SELECT COALESCE(SUM(o.total-o.discount_total),0) FROM orders o WHERE o.shift_id=s.id AND o.status IN ('paid','refunded') AND o.payment_method='Cash') AS cash_sales,(SELECT COALESCE(SUM(o.total-o.discount_total),0) FROM orders o WHERE o.shift_id=s.id AND o.status IN ('paid','refunded') AND o.payment_method='QR') AS qr_sales,(SELECT COALESCE(SUM(r.amount),0) FROM (${ledger.refundSource}) r WHERE r.payment_method='Cash' AND r.order_id IN (SELECT id FROM orders WHERE shift_id=s.id AND status IN ('paid','refunded'))) AS cash_refunds,(SELECT COALESCE(SUM(r.amount),0) FROM (${ledger.refundSource}) r WHERE r.payment_method='QR' AND r.order_id IN (SELECT id FROM orders WHERE shift_id=s.id AND status IN ('paid','refunded'))) AS qr_refunds,(SELECT COALESCE(SUM(amount),0) FROM shift_cash_movements m WHERE m.shift_id=s.id AND direction='in') AS money_in,(SELECT COALESCE(SUM(amount),0) FROM shift_cash_movements m WHERE m.shift_id=s.id AND direction='out') AS money_out,(SELECT COALESCE(SUM(CASE direction WHEN 'in' THEN amount ELSE -amount END),0) FROM shift_cash_movements m WHERE m.shift_id=s.id) AS net_movements FROM shifts s WHERE ${where} ORDER BY s.opened_at DESC,s.id DESC`,args).map(s=>{
+          const expected=Number(s.opening_cash)+Number(s.cash_sales)-Number(s.cash_refunds)+Number(s.net_movements),variance=s.closing_cash===null?null:Number(s.closing_cash)-expected;
+          return projectShiftSummary(reconcileProjectedBalance({...s,expected_cash:expected,variance,status:s.closed_at==null?'open':variance===0?'balanced':'difference'},s),access);
+        });
+      }else selected=rows(db,'SELECT s.id,s.opened_at,s.closed_at,'+count+' FROM shifts s WHERE '+where+' ORDER BY s.opened_at DESC,s.id DESC',args).map(s=>projectShiftSummary(s,access));
+      if(p.endsWith('/export')){
+        const columns=['id','opened_at','closed_at','order_count',...(access.financial?['opening_cash','money_in','money_out','net_movements','expected_cash','closing_cash','variance','balance_status']:[]),...(access.financial&&access.sales?['cash_sales','qr_sales']:[]),...(access.financial&&access.refunds?['cash_refunds','qr_refunds']:[])];
+        const moneyColumns=new Set(['opening_cash','money_in','money_out','net_movements','expected_cash','closing_cash','variance','cash_sales','qr_sales','cash_refunds','qr_refunds']);
+        // Legacy CSV column names are retained for existing consumers. Every
+        // authorized monetary column is major currency units; JSON remains minor.
+        // Missing/restricted or invalid currency values stay blank, never 0 or NaN.
+        csv(res,'v5-shifts.csv',{columns,rows:selected.map(s=>Object.fromEntries(columns.map(k=>[k,moneyColumns.has(k)?(Number.isSafeInteger(s[k])?s[k]/100:null):s[k]])))});
+      }else headers(res,200,{filter,scope:{tenantId:scope.tenantId,locationId:scope.locationId},permissions:access.permissions,data:selected});
+    }catch(e){headers(res,e.status||500,{message:e.status?e.message:'Shift reports could not be loaded.'});}
+    return true;
+  }
   try {
     const filter=bounds(url.searchParams, db), w=whereOrders(filter), args=w.args;
     const ledger=deliveryLedger(db);
