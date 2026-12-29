@@ -24,7 +24,7 @@ function quality(lines){
    if(source==='purchasing'&&value!==null)purchased+=value;
    else if(source.startsWith('manual')&&value!==null){estimated+=value;hasEstimate=true}
    else unknown=true;
-   components.push({lineId:l.id,ingredientId:c?.ingredient_id??null,name:c?.name??null,source,amountMinor:value===null?null:amount(value)});
+   components.push({lineId:l.id,ingredientId:c?.ingredient_id??null,name:c?.name??c?.ingredient_name??c?.line_name??null,source,amountMinor:value===null?null:amount(value)});
   }
   if(hasEstimate)estimatedLines++;if(unknown)unverifiedLines++;
  }
@@ -55,13 +55,13 @@ function portionFor(item,unit,orderData){
   if(ingredients.length!==1||parts.some(x=>x?.line_type==='modifier'||x?.ingredient_id&&x.ingredient_id!==item))continue;
   const c=ingredients[0],order=orders.get(line.order_id);
   if(order?.discount_total!==0||c.ingredient_id!==item||c.stock_unit!==unit||!nonnegative(c.stock_base_per_item)||c.stock_base_per_item<=0||!order?.channel_id)continue;
-  candidates.push({quantity:c.stock_base_per_item,unit,salePrice:line.price,fullPortionCogs:quality([line]).status==='purchase_sourced'?line.per_item_cost_minor:null,menuItemId:line.product_id,channelId:order.channel_id,source:'recorded_standalone_sale'});
+  candidates.push({quantity:c.stock_base_per_item,unit,salePrice:line.price,fullPortionCogs:null,recordedPortionCogs:validCost(line)?line.per_item_cost_minor:null,menuItemId:line.product_id,channelId:order.channel_id,source:'recorded_standalone_sale'});
  }
  if(!candidates.length)return null;
  const first=candidates[0];
  // A single identity, portion, channel and recorded price must agree. Never select a highest price.
  if(candidates.some(c=>['quantity','unit','salePrice','menuItemId','channelId'].some(k=>c[k]!==first[k])))return null;
- return {...first,fullPortionCogs:candidates.every(c=>c.fullPortionCogs===first.fullPortionCogs)?first.fullPortionCogs:null};
+ return {...first,recordedPortionCogs:candidates.every(c=>c.recordedPortionCogs===first.recordedPortionCogs)?first.recordedPortionCogs:null};
 }
 function receiptCost(db,s,row){
  if(!row.openingAt||!row.closingAt)return null;
