@@ -35,10 +35,16 @@ export function purchasingAuthorityReference(user,includeInactive,{env=process.e
  if(env.V5_API_PREFIX!=='/v5-test/api'||env.V5_DATA_DIR!=='/var/lib/customli-v5-test'||!uuidPattern.test(tenant||'')||!uuidPattern.test(location||'')||scope!==tenant+'/'+location||!digestPattern.test(env.V5_SBB_PURCHASING_AUTHORITY_SHA256||''))unavailable();
  if(user?.tenantId!==tenant||(user.permissions?user.permissions.has('operations.purchasing')!==true:user.role!=='Owner')||!(user.intelligenceLocationVerified===true||user.printLocationVerified===true||user.onboardingLocationId===location||user.device?.locationId===location&&user.device?.tenantId===tenant)||user.device&&user.device.locationId!==location)fail(403,'Purchasing authority is not assigned to this location.');
  if(includeInactive&&user.role!=='Owner')fail(403,'Owner access is required to review inactive source records.');
- let doc;
- try {const bytes=readManifest(env.V5_DATA_DIR);if(!Buffer.isBuffer(bytes)||bytes.length>262144||sha(bytes)!==env.V5_SBB_PURCHASING_AUTHORITY_SHA256)unavailable();doc=JSON.parse(bytes.toString('utf8'));}catch{unavailable();}
- const source=doc?.source;
- if(doc?.schema!==1||doc.tenantId!==tenant||doc.locationId!==location||source?.kind!=='sbb-export'||!nonempty(source.label)||!/^\d{4}-\d\d-\d\d$/.test(source.snapshotDate)||!/^\d{4}-\d\d-\d\d$/.test(source.activeStateVerifiedDate)||!digestPattern.test(source.parsedRowsSha256||'')||!Number.isSafeInteger(source.physicalRows)||source.physicalRows<1||source.physicalRows>10000||!Number.isSafeInteger(source.totalCount)||source.totalCount<1||source.totalCount>1000||!Number.isSafeInteger(source.activeCount)||source.activeCount<1||source.activeCount>source.totalCount||!Array.isArray(doc.entries)||doc.entries.length!==source.totalCount)unavailable();
- const entries=doc.entries.map(checkRow);if(new Set(entries.map(r=>r.sourceId)).size!==entries.length||entries.filter(r=>r.active).length!==source.activeCount)unavailable();
+ let result;try{result=parsePinnedPurchasingAuthorityManifest(readManifest(env.V5_DATA_DIR),env.V5_SBB_PURCHASING_AUTHORITY_SHA256);}catch{unavailable();}const {doc,source,entries}=result;
+ if(doc.tenantId!==tenant||doc.locationId!==location)unavailable();
  return {enabled:true,source:{kind:source.kind,label:source.label,snapshotDate:source.snapshotDate,activeStateVerifiedDate:source.activeStateVerifiedDate,activeCount:source.activeCount,totalCount:source.totalCount,physicalRows:source.physicalRows,readOnly:true},entries:entries.filter(r=>includeInactive||r.active).sort((a,b)=>a.name.localeCompare(b.name,'en')||a.sourceId-b.sourceId)};
+}
+
+// Pure cryptographic validation; callers remain responsible for authorization and fixed-path provenance.
+export function parsePinnedPurchasingAuthorityManifest(bytes,expectedDigest){
+ let doc;try{if(!Buffer.isBuffer(bytes)||bytes.length>262144||!digestPattern.test(expectedDigest||'')||sha(bytes)!==expectedDigest)unavailable();doc=JSON.parse(bytes.toString('utf8'));}catch{unavailable();}
+ const source=doc?.source;
+ if(doc?.schema!==1||!uuidPattern.test(doc.tenantId||'')||!uuidPattern.test(doc.locationId||'')||source?.kind!=='sbb-export'||!nonempty(source.label)||!/^\d{4}-\d\d-\d\d$/.test(source.snapshotDate)||!/^\d{4}-\d\d-\d\d$/.test(source.activeStateVerifiedDate)||!digestPattern.test(source.parsedRowsSha256||'')||!Number.isSafeInteger(source.physicalRows)||source.physicalRows<1||source.physicalRows>10000||!Number.isSafeInteger(source.totalCount)||source.totalCount<1||source.totalCount>1000||!Number.isSafeInteger(source.activeCount)||source.activeCount<1||source.activeCount>source.totalCount||!Array.isArray(doc.entries)||doc.entries.length!==source.totalCount)unavailable();
+ const entries=doc.entries.map(checkRow);if(new Set(entries.map(r=>r.sourceId)).size!==entries.length||entries.filter(r=>r.active).length!==source.activeCount)unavailable();
+ return {doc,source,entries};
 }
