@@ -5,6 +5,7 @@ import path from 'node:path';
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const digestPattern=/^[a-f0-9]{64}$/;
+const safeLocation=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
 const uuidPattern=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const sourceFlags=new Set(['price_conflict','supplier_conflict','brand_conflict','sku_conflict','pack_representations_require_review','pack_unconfirmed','price_unrecorded','previous_identity_review','unsupported_stock_unit']);
 const nonempty=(v,max=250)=>typeof v==='string'&&v.trim()===v&&v.length>0&&v.length<=max;
@@ -41,10 +42,10 @@ export function purchasingAuthorityReference(user,includeInactive,{env=process.e
 }
 
 // Pure cryptographic validation; callers remain responsible for authorization and fixed-path provenance.
-export function parsePinnedPurchasingAuthorityManifest(bytes,expectedDigest){
+export function parsePinnedPurchasingAuthorityManifest(bytes,expectedDigest,{allowSafeLocation=false}={}){
  let doc;try{if(!Buffer.isBuffer(bytes)||bytes.length>262144||!digestPattern.test(expectedDigest||'')||sha(bytes)!==expectedDigest)unavailable();doc=JSON.parse(bytes.toString('utf8'));}catch{unavailable();}
  const source=doc?.source;
- if(doc?.schema!==1||!uuidPattern.test(doc.tenantId||'')||!uuidPattern.test(doc.locationId||'')||source?.kind!=='sbb-export'||!nonempty(source.label)||!/^\d{4}-\d\d-\d\d$/.test(source.snapshotDate)||!/^\d{4}-\d\d-\d\d$/.test(source.activeStateVerifiedDate)||!digestPattern.test(source.parsedRowsSha256||'')||!Number.isSafeInteger(source.physicalRows)||source.physicalRows<1||source.physicalRows>10000||!Number.isSafeInteger(source.totalCount)||source.totalCount<1||source.totalCount>1000||!Number.isSafeInteger(source.activeCount)||source.activeCount<1||source.activeCount>source.totalCount||!Array.isArray(doc.entries)||doc.entries.length!==source.totalCount)unavailable();
+ if(doc?.schema!==1||!uuidPattern.test(doc.tenantId||'')||!(allowSafeLocation?safeLocation(doc.locationId):uuidPattern.test(doc.locationId||''))||source?.kind!=='sbb-export'||!nonempty(source.label)||!/^\d{4}-\d\d-\d\d$/.test(source.snapshotDate)||!/^\d{4}-\d\d-\d\d$/.test(source.activeStateVerifiedDate)||!digestPattern.test(source.parsedRowsSha256||'')||!Number.isSafeInteger(source.physicalRows)||source.physicalRows<1||source.physicalRows>10000||!Number.isSafeInteger(source.totalCount)||source.totalCount<1||source.totalCount>1000||!Number.isSafeInteger(source.activeCount)||source.activeCount<1||source.activeCount>source.totalCount||!Array.isArray(doc.entries)||doc.entries.length!==source.totalCount)unavailable();
  const entries=doc.entries.map(checkRow);if(new Set(entries.map(r=>r.sourceId)).size!==entries.length||entries.filter(r=>r.active).length!==source.activeCount)unavailable();
  return {doc,source,entries};
 }

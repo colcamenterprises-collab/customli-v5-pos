@@ -6,6 +6,7 @@ import path from 'node:path';
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const uuid=value=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
+const safeLocation=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
 const hex=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
 const table=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 const fields=(db,name)=>db.prepare('PRAGMA table_info('+name+')').all().map(c=>c.name);
@@ -19,7 +20,7 @@ export function migrateNativePurchasingShortlistAudit(db){
  if(!fields(db,'stock_item_policies').includes('requisition_category_id'))db.exec('ALTER TABLE stock_item_policies ADD COLUMN requisition_category_id TEXT REFERENCES stock_requisition_categories(id)');
 }
 function authorize(db,user,s,env){
- if(!uuid(s?.tenant)||!uuid(s?.location)||env.PLATFORM_TENANT_ID!==s.tenant||env.PLATFORM_LOCATION_ID!==s.location||user?.tenantId!==s.tenant||user.role!=='Owner'||user.device||user.operationalOnly||!user.id||user.permissions&&(!user.permissions.has('operations.stock.configure')||!user.permissions.has('operations.purchasing'))||!(user.onboardingLocationId===s.location||user.intelligenceLocationVerified===true||user.printLocationVerified===true))fail(403,'Exact restaurant owner authority is required.');
+ if(!uuid(s?.tenant)||!safeLocation(s?.location)||env.PLATFORM_TENANT_ID!==s.tenant||env.PLATFORM_LOCATION_ID!==s.location||user?.tenantId!==s.tenant||user.role!=='Owner'||user.device||user.operationalOnly||!user.id||user.permissions&&(!user.permissions.has('operations.stock.configure')||!user.permissions.has('operations.purchasing'))||!(user.onboardingLocationId===s.location||user.intelligenceLocationVerified===true||user.printLocationVerified===true))fail(403,'Exact restaurant owner authority is required.');
  if(!table(db,'native_purchasing_shortlist_audit')||!table(db,'native_purchasing_shortlist_state')||!fields(db,'stock_item_policies').includes('requisition_category_id')||!table(db,'stock_requisition_categories')||!fields(db,'food_ingredients').includes('tenant_id')||!db.prepare('SELECT 1 FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location))fail(503,'The dedicated stock policy and audit schema must be verified.');
  // Native catalogue includes NULL legacy tenants for this dedicated runtime. Do not silently
  // include another location's records, or change policies in a shared catalogue.
@@ -30,7 +31,7 @@ function authorize(db,user,s,env){
   if(cols.includes('location_id')&&db.prepare('SELECT 1 FROM '+name+' WHERE location_id IS NOT NULL AND location_id<>? LIMIT 1').get(s.location))fail(409,'A shared or foreign location requires separate review.');
  }
 }
-function sourceManifest(bytes,expected){const {doc,entries}=parsePinnedPurchasingAuthorityManifest(bytes,expected);return {...doc,entries};}
+function sourceManifest(bytes,expected,s){const {doc,entries}=parsePinnedPurchasingAuthorityManifest(bytes,expected,{allowSafeLocation:true});if(doc.tenantId!==s.tenant||doc.locationId!==s.location)fail(503,'The pinned purchasing source does not match the exact configured location.');return {...doc,entries};}
 function config(s,env){
  const scope=env.V5_NATIVE_PURCHASING_SHORTLIST_SCOPE,sourceVersion=env.V5_NATIVE_PURCHASING_SHORTLIST_SOURCE_SHA256;
  if(!scope&&!sourceVersion)return null;
@@ -72,7 +73,7 @@ function buildPlan(db,user,s,input,{env=process.env,sourceBytes}={}){
  if(!input||!Array.isArray(input.approvedCurrentTerms)||input.approvedCurrentTerms.length>68||input.approvedCurrentTerms.some(row=>!keys(row,['itemId','termVersion']))||!Array.isArray(input.unresolvedSourceIds)||input.unresolvedSourceIds.length>68||new Set(input.unresolvedSourceIds).size!==input.unresolvedSourceIds.length||input.unresolvedSourceIds.some(id=>!Number.isSafeInteger(id)||id<1))fail(400,'Provide the exact reviewed current terms and acknowledged holds.');
  const approval=new Map(input.approvedCurrentTerms.map(row=>[row?.itemId,row?.termVersion]));
  if(approval.size!==input.approvedCurrentTerms.length||[...approval].some(([id,version])=>!uuid(id)||!hex(version)))fail(400,'Current pack term approvals must identify an exact native UUID/version.');
- const doc=sourceManifest(sourceBytes,input.sourceVersion);
+ const doc=sourceManifest(sourceBytes,input.sourceVersion,s);
  if(!Array.isArray(input.categoryMappings)||input.categoryMappings.length>68||input.categoryMappings.some(row=>!keys(row,['sourceLabel','categoryId'])||typeof row.sourceLabel!=='string'||row.sourceLabel.length<1||row.sourceLabel.length>250||!uuid(row.categoryId))||new Set(input.categoryMappings.map(row=>row.sourceLabel)).size!==input.categoryMappings.length)fail(400,'Choose exact source labels and tenant-owned category IDs.');
  const sourceLabels=new Set(doc.entries.filter(row=>row.active).map(row=>row.category)),categories=new Map(categoryList(db,s).map(row=>[row.id,row])),categoryChoices=new Map();
  for(const choice of input.categoryMappings){const category=categories.get(choice.categoryId);if(!sourceLabels.has(choice.sourceLabel)||!category)fail(409,'The selected source category or tenant-owned group is unavailable.');categoryChoices.set(choice.sourceLabel,category);}
@@ -100,7 +101,11 @@ function buildPlan(db,user,s,input,{env=process.env,sourceBytes}={}){
  return {...plan,planVersion:digest(plan)};
 }
 export function previewNativePurchasingShortlist(db,user,scope,input,options={}){return buildPlan(db,user,scope,input,options)}
-function confirmInput(input){if(input?.confirm!==true||!hex(input.expectedPlanVersion)||typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>500)fail(400,'Approve the exact plan and give a reason.')}
+function confirmInput(input){if(input?.confirm!==true||input.confirmNoLocalDrafts!==true||!hex(input.expectedPlanVersion)||typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>500)fail(400,'Approve the exact plan, confirm all devices have synced with no local drafts, and give a reason.')}
+function assertNoPendingClose(db,s){
+ if(!table(db,'shifts')||db.prepare("SELECT 1 FROM shifts WHERE closed_at IS NULL LIMIT 1").get())fail(409,'Close all active shifts before changing the purchasing shortlist.');
+ for(const name of ['stock_counts','stock_requisitions','shift_reconciliations','stock_closing_purchase_declarations']){if(!table(db,name))continue;const cols=fields(db,name);if(!['tenant_id','location_id','status'].every(k=>cols.includes(k)))fail(409,'Closing draft scope cannot be verified.');if(db.prepare('SELECT 1 FROM '+name+" WHERE tenant_id=? AND location_id=? AND status='draft' LIMIT 1").get(s.tenant,s.location))fail(409,'Finish or reconcile pending closing and requisition drafts before changing the purchasing shortlist.');}
+}
 function writeAudit(db,user,s,action,plan,prior,next,reason,id=randomUUID()){
  db.prepare('INSERT INTO native_purchasing_shortlist_audit VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,action,plan.planVersion,plan.sourceVersion,JSON.stringify(prior),JSON.stringify(next),reason,new Date().toISOString());return id;
 }
@@ -108,6 +113,7 @@ export function applyNativePurchasingShortlist(db,user,s,input,options={}){
  confirmInput(input);if(db.prepare('PRAGMA foreign_keys').get().foreign_keys!==1)fail(503,'Foreign-key enforcement is required.');
  db.exec('BEGIN IMMEDIATE');try{
   const plan=buildPlan(db,user,s,input,options);
+  assertNoPendingClose(db,s);
   if(plan.planVersion!==input.expectedPlanVersion||!plan.holdsAcknowledged||!plan.orderableCount)fail(409,'The plan changed or has unacknowledged holds.');
   const now=new Date().toISOString(),prior=[],next=[],priorState=state(db,s),auditId=randomUUID();
   for(const change of plan.changes){
@@ -129,6 +135,7 @@ export function rollbackNativePurchasingShortlist(db,user,s,input,{env=process.e
  confirmInput(input);if(!uuid(input.auditId)||db.prepare('PRAGMA foreign_keys').get().foreign_keys!==1)fail(400,'Exact audit and foreign-key verification required.');
  db.exec('BEGIN IMMEDIATE');try{
   authorize(db,user,s,env);
+  assertNoPendingClose(db,s);
   const row=db.prepare("SELECT * FROM native_purchasing_shortlist_audit WHERE id=? AND tenant_id=? AND location_id=? AND action='apply'").get(input.auditId,s.tenant,s.location);
   if(!row||row.plan_version!==input.expectedPlanVersion)fail(409,'Exact applied plan unavailable.');
   const old=JSON.parse(row.prior_json),newer=JSON.parse(row.next_json),prior=old.items,next=newer.items;
@@ -147,27 +154,27 @@ export function rollbackNativePurchasingShortlist(db,user,s,input,{env=process.e
 
 export function handleNativePurchasingShortlist(db,user,s,action,method,body,{env=process.env,readSource=readPinnedSource}={}){
  authorize(db,user,s,env);
- if(action==='categories'){if(method==='GET')return {categories:categoryList(db,s)};if(method==='POST')return createCategory(db,user,s,body);fail(405,'This purchasing category action is unavailable.');}
+ if(action==='categories'){if(method==='GET')return {categories:categoryList(db,s)};if(method==='POST'){const pinned=config(s,env);if(!pinned)fail(503,'Exact purchasing shortlist source is not configured.');let bytes;try{bytes=readSource(pinned.dataDir)}catch{fail(503,'The pinned purchasing source is unavailable.');}sourceManifest(bytes,pinned.sourceVersion,s);return createCategory(db,user,s,body);}fail(405,'This purchasing category action is unavailable.');}
  if(action==='status'&&method==='GET'){
   const current=nativePurchasingShortlist(db,s);let pinned=null;
   try{pinned=config(s,env)}catch{}
   return {configured:!!pinned,active:current.active,sourceVersion:current.stored?.source_version??pinned?.sourceVersion??null,planVersion:current.stored?.plan_version??null,auditId:current.stored?.audit_id??null,approvedCount:current.approvedCount??0,orderableCount:current.eligible.size};
  }
  if(action==='revert'&&method==='POST'){
-  if(!keys(body,['auditId','expectedPlanVersion','confirm','reason']))fail(400,'Invalid rollback request.');
+  if(!keys(body,['auditId','expectedPlanVersion','confirm','confirmNoLocalDrafts','reason']))fail(400,'Invalid rollback request.');
   return rollbackNativePurchasingShortlist(db,user,s,body,{env});
  }
  if(!['preview','apply'].includes(action)||method!=='POST')fail(405,'This purchasing shortlist action is unavailable.');
  const pinned=config(s,env);if(!pinned)fail(503,'Exact purchasing shortlist source is not configured.');
  let sourceBytes;try{sourceBytes=readSource(pinned.dataDir)}catch{fail(503,'The pinned purchasing source is unavailable.');}
- const source=sourceManifest(sourceBytes,pinned.sourceVersion);
+ const source=sourceManifest(sourceBytes,pinned.sourceVersion,s);
  if(source.source.activeCount!==68)fail(409,'The approved SBB reference must contain exactly 68 active source identities.');
  const input={...body,sourceVersion:pinned.sourceVersion};
  if(action==='preview'){
   if(!keys(body,['approvedCurrentTerms','unresolvedSourceIds','categoryMappings']))fail(400,'Invalid preview request.');
   return previewNativePurchasingShortlist(db,user,s,input,{env,sourceBytes});
  }
- if(!keys(body,['approvedCurrentTerms','unresolvedSourceIds','categoryMappings','approvedMappings','sourceVersion','expectedPlanVersion','confirm','reason'])||body.sourceVersion!==pinned.sourceVersion||!Array.isArray(body.approvedMappings)||body.approvedMappings.length>68||body.approvedMappings.some(value=>!keys(value,['sourceId','itemId'])||!Number.isSafeInteger(value.sourceId)||!uuid(value.itemId)))fail(400,'Approve an exact native item mapping and the pinned source version.');
+ if(!keys(body,['approvedCurrentTerms','unresolvedSourceIds','categoryMappings','approvedMappings','sourceVersion','expectedPlanVersion','confirm','confirmNoLocalDrafts','reason'])||body.sourceVersion!==pinned.sourceVersion||!Array.isArray(body.approvedMappings)||body.approvedMappings.length>68||body.approvedMappings.some(value=>!keys(value,['sourceId','itemId'])||!Number.isSafeInteger(value.sourceId)||!uuid(value.itemId)))fail(400,'Approve an exact native item mapping and the pinned source version.');
  const preview=previewNativePurchasingShortlist(db,user,s,input,{env,sourceBytes}),mapping=preview.mappings.filter(row=>row.itemId!==null).map(row=>({sourceId:row.sourceId,itemId:row.itemId})).sort((a,b)=>a.sourceId-b.sourceId);
  const approved=body.approvedMappings.map(row=>({sourceId:row.sourceId,itemId:row.itemId})).sort((a,b)=>a.sourceId-b.sourceId);
  if(mapping.length!==68||new Set(mapping.map(row=>row.itemId)).size!==68||digest(approved)!==digest(mapping)||body.expectedPlanVersion!==preview.planVersion)fail(409,'The exact 68 source identities and native approved mappings must be reviewed without duplicates.');

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {buildAuthorityManifest} from '../scripts/build-purchasing-authority-reference.mjs';
-import {purchasingAuthorityReference} from '../purchasing-authority-reference.mjs';
+import {purchasingAuthorityReference,parsePinnedPurchasingAuthorityManifest} from '../purchasing-authority-reference.mjs';
 import {handlePurchasing} from '../purchasing.mjs';
 const tenant='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',location='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const cfg={tenantId:tenant,locationId:location,label:'Synthetic source',snapshotDate:'2026-12-26',activeStateVerifiedDate:'2026-12-26',physicalRows:5,totalCount:3,activeCount:2,inactiveIds:[3],quantityReviewIds:[2],identityReviewIds:[1]};
@@ -40,3 +40,5 @@ test('unavailable source is not a fixture fallback and no recipe/count/history r
  }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete process.env[k];else process.env[k]=v;}}
  db.close();
 });
+
+test('legacy Test reference remains UUID-only; safe slug parser is explicit native-only capability',()=>{const f=fixture(),doc={...f.manifest,locationId:'sbb-rawai'},bytes=Buffer.from(JSON.stringify(doc)),hash=createHash('sha256').update(bytes).digest('hex');assert.throws(()=>parsePinnedPurchasingAuthorityManifest(bytes,hash),e=>e.status===503);assert.equal(parsePinnedPurchasingAuthorityManifest(bytes,hash,{allowSafeLocation:true}).doc.locationId,'sbb-rawai');const env={...f.env,PLATFORM_LOCATION_ID:'sbb-rawai',V5_SBB_PURCHASING_AUTHORITY_SCOPE:tenant+'/sbb-rawai',V5_SBB_PURCHASING_AUTHORITY_SHA256:hash};assert.throws(()=>purchasingAuthorityReference({tenantId:tenant,role:'Owner',onboardingLocationId:'sbb-rawai'},false,{env,readManifest:()=>bytes}),e=>e.status===503)});

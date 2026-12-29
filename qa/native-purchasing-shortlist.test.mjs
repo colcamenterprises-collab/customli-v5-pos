@@ -7,7 +7,8 @@ import {migrateNativePurchasingShortlistAudit,previewNativePurchasingShortlist,a
 const tenant='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',location='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',one='11111111-1111-4111-8111-111111111111',two='22222222-2222-4222-8222-222222222222',extra='33333333-3333-4333-8333-333333333333',inactive='44444444-4444-4444-8444-444444444444';
 const owner={id:'qa-owner',tenantId:tenant,role:'Owner',onboardingLocationId:location,permissions:new Set(['operations.stock.configure','operations.purchasing','operations.stock.requisition','operations.stock.count'])};
 const staff={...owner,id:'qa-staff',role:'Cashier',permissions:new Set(['operations.stock.requisition','operations.stock.count'])};
-function fixture(full=false){
+function fixture(full=false,locationId=location){
+ const location=locationId,scopedOwner={...owner,onboardingLocationId:location},scopedStaff={...staff,onboardingLocationId:location};
  const db=new DatabaseSync(':memory:');db.exec(`PRAGMA foreign_keys=ON;
  CREATE TABLE food_ingredients(id TEXT PRIMARY KEY,tenant_id TEXT,location_id TEXT,name TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,base_unit TEXT NOT NULL,pack_quantity REAL NOT NULL,pack_unit TEXT NOT NULL,pack_type TEXT,units_per_pack REAL,each_quantity REAL NOT NULL,each_unit TEXT NOT NULL,brand TEXT,supplier_id TEXT,supplier_sku TEXT,supplier_product_name TEXT,supplier_url TEXT,pack_cost_minor INTEGER,currency TEXT,category_id TEXT,updated_at TEXT,external_id TEXT);
  CREATE TABLE purchasing_suppliers(id TEXT PRIMARY KEY,name TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1);
@@ -27,23 +28,24 @@ function fixture(full=false){
  migrateStockControl(db);migrateNativePurchasingShortlistAudit(db);
  const env={PLATFORM_TENANT_ID:tenant,PLATFORM_LOCATION_ID:location},original={PLATFORM_TENANT_ID:process.env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:process.env.PLATFORM_LOCATION_ID};Object.assign(process.env,env);
  let routeOptions={shortlistEnv:env};
- function call(path,method='GET',body={},user=staff){let response;const res={writeHead(status){response={status}},end(s){response.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body,routeOptions);return response;}
- assert.equal(call('/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'},owner).status,200);
- assert.equal(call('/items/'+extra,'PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'kg',par:3,minimum:1,tolerance:0.5,sortOrder:5,storage:'Shelf'},owner).status,200);
+ function call(path,method='GET',body={},user=scopedStaff){let response;const res={writeHead(status){response={status}},end(s){response.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body,routeOptions);return response;}
+ assert.equal(call('/settings','PUT',{model:'basic',countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'},scopedOwner).status,200);
+ assert.equal(call('/items/'+extra,'PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:'kg',par:3,minimum:1,tolerance:0.5,sortOrder:5,storage:'Shelf'},scopedOwner).status,200);
  const source=(sourceId,name,category,supplierSku,packQuantity,packUnit,packCostMinor,flags=[])=>({sourceId,name,category,active:true,supplier:'QA Supplier',brand:null,supplierSku,packQuantity,packUnit,packCostMinor,sourceTerms:packQuantity===null?[]:[packQuantity+' '+packUnit],supplierOptions:['QA Supplier'],brandOptions:[],skuOptions:[supplierSku],lastReview:['2026-12-29'],priceOptionsMinor:[packCostMinor],flags});
  const entries=[source(1,'Food','Fresh Food','SKU-1',2000,'g',12500),source(2,'Drink','Drinks','SKU-2',null,null,7000,['pack_unconfirmed']),source(3,'Supply','Kitchen Supplies','SKU-3',1,'each',500)];
  if(full)for(let id=4;id<=68;id++){const nativeId='44444444-4444-4444-8444-'+String(id).padStart(12,'0');entries.push(source(id,'Held '+id,'Kitchen Supplies','SKU-'+id,1,'each',500));db.prepare('INSERT INTO food_ingredients SELECT ?,tenant_id,location_id,name,active,base_unit,pack_quantity,pack_unit,pack_type,units_per_pack,each_quantity,each_unit,brand,supplier_id,?,supplier_product_name,supplier_url,pack_cost_minor,currency,category_id,updated_at,? FROM food_ingredients WHERE id=?').run(nativeId,'SKU-'+id,String(id),inactive)}
- assert.deepEqual(call('/purchasing-shortlist/categories','GET',{},owner).body.categories,[]);
- const categoryMappings=['Fresh Food','Drinks','Kitchen Supplies','Packaging'].map((label,sortOrder)=>{const created=call('/purchasing-shortlist/categories','POST',{label,confirm:true,sortOrder},owner);assert.equal(created.status,200);return {sourceLabel:label,categoryId:created.body.category.id}}).filter(row=>row.sourceLabel!=='Packaging');
  const doc={schema:1,tenantId:tenant,locationId:location,source:{kind:'sbb-export',label:'Synthetic approved source',snapshotDate:'2026-12-29',activeStateVerifiedDate:'2026-12-29',parsedRowsSha256:'a'.repeat(64),physicalRows:entries.length,totalCount:entries.length,activeCount:entries.length},entries},sourceBytes=Buffer.from(JSON.stringify(doc)),sourceVersion=createHash('sha256').update(sourceBytes).digest('hex'),options={env,sourceBytes},scope={tenant,location};
  routeOptions={shortlistEnv:{...env,V5_API_PREFIX:'/v5/api',V5_DATA_DIR:'/var/lib/customli-v5',V5_NATIVE_PURCHASING_SHORTLIST_SCOPE:tenant+'/'+location,V5_NATIVE_PURCHASING_SHORTLIST_SOURCE_SHA256:sourceVersion},readShortlistSource:()=>sourceBytes};
+ assert.deepEqual(call('/purchasing-shortlist/categories','GET',{},scopedOwner).body.categories,[]);
+ const categoryMappings=['Fresh Food','Drinks','Kitchen Supplies','Packaging'].map((label,sortOrder)=>{const created=call('/purchasing-shortlist/categories','POST',{label,confirm:true,sortOrder},scopedOwner);assert.equal(created.status,200);return {sourceLabel:label,categoryId:created.body.category.id}}).filter(row=>row.sourceLabel!=='Packaging');
+
  const input={sourceVersion,categoryMappings,approvedCurrentTerms:[],unresolvedSourceIds:full?Array.from({length:67},(_,i)=>i+2):[2,3]};
- const preview=(payload=input,user=owner,opts=options)=>previewNativePurchasingShortlist(db,user,scope,payload,opts);
- const apply=(plan,payload=input)=>applyNativePurchasingShortlist(db,owner,scope,{...payload,expectedPlanVersion:plan.planVersion,confirm:true,reason:'Synthetic reviewed source shortlist'},options);
- const rollback=(plan,auditId)=>rollbackNativePurchasingShortlist(db,owner,scope,{expectedPlanVersion:plan.planVersion,auditId,confirm:true,reason:'Synthetic rollback'},{env});
+ const preview=(payload=input,user=scopedOwner,opts=options)=>previewNativePurchasingShortlist(db,user,scope,payload,opts);
+ const apply=(plan,payload=input)=>applyNativePurchasingShortlist(db,scopedOwner,scope,{...payload,expectedPlanVersion:plan.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Synthetic reviewed source shortlist'},options);
+ const rollback=(plan,auditId)=>rollbackNativePurchasingShortlist(db,scopedOwner,scope,{expectedPlanVersion:plan.planVersion,auditId,confirm:true,confirmNoLocalDrafts:true,reason:'Synthetic rollback'},{env});
  const policy=id=>db.prepare('SELECT * FROM stock_item_policies WHERE item_id=?').get(id)||null;
  function close(){db.close();for(const [k,v] of Object.entries(original))if(v===undefined)delete process.env[k];else process.env[k]=v;}
- return {db,preview,apply,rollback,policy,call,input,options,close,setRouteOptions:value=>{routeOptions=value}};
+ return {db,owner:scopedOwner,staff:scopedStaff,scope,preview,apply,rollback,policy,call,input,options,close,setRouteOptions:value=>{routeOptions=value}};
 }
 test('exact source shortlist keeps original active identity, holds inactive and incomplete current terms; native staff requisition blocked for extras but counts preserved',()=>{
  const f=fixture();try{
@@ -104,7 +106,7 @@ test('mounted owner route requires exact 68 source mappings, reviewed tenant-cre
   assert.equal(f.call('/purchasing-shortlist/categories','POST',{label:'drinks',confirm:true},owner).status,409);
   assert.equal(f.call('/purchasing-shortlist/preview','POST',{...draft,categoryMappings:[{sourceLabel:'Fresh Food',categoryId:'99999999-9999-4999-8999-999999999999'}]},owner).status,409);
   const preview=f.call('/purchasing-shortlist/preview','POST',draft,owner);assert.equal(preview.status,200,JSON.stringify(preview.body));assert.equal(preview.body.sourceActiveCount,68);assert.equal(preview.body.orderableCount,1);
-  const mapping=preview.body.mappings.map(({sourceId,itemId})=>({sourceId,itemId})),approved={...draft,sourceVersion,approvedMappings:mapping,expectedPlanVersion:preview.body.planVersion,confirm:true,reason:'Exact synthetic source review'};
+  const mapping=preview.body.mappings.map(({sourceId,itemId})=>({sourceId,itemId})),approved={...draft,sourceVersion,approvedMappings:mapping,expectedPlanVersion:preview.body.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Exact synthetic source review'};
   assert.equal(f.call('/purchasing-shortlist/apply','POST',{...approved,approvedMappings:mapping.slice(1)},owner).status,409);
   assert.equal(f.call('/purchasing-shortlist/apply','POST',{...approved,approvedMappings:[mapping[0],...mapping.slice(0,-1)]},owner).status,409);
   const applied=f.call('/purchasing-shortlist/apply','POST',approved,owner);assert.equal(applied.status,200,JSON.stringify(applied.body));
@@ -120,8 +122,34 @@ test('mounted owner route requires exact 68 source mappings, reviewed tenant-cre
   f.db.prepare('UPDATE food_ingredients SET pack_cost_minor=12600 WHERE id=?').run(one);
   assert.equal(f.call('/items').body.items.find(row=>row.id===one).requisition_enabled,0);
   assert.equal(f.call('/requisitions/'+req+'/submit','POST',{}).status,409);assert.equal(f.db.prepare('SELECT pack_snapshot_json FROM stock_requisition_items').get().pack_snapshot_json,frozen);
-  assert.equal(f.call('/purchasing-shortlist/revert','POST',{auditId:applied.body.auditId,expectedPlanVersion:preview.body.planVersion,confirm:true,reason:'Rollback after catalogue drift'},staff).status,403);
-  assert.equal(f.call('/purchasing-shortlist/revert','POST',{auditId:applied.body.auditId,expectedPlanVersion:preview.body.planVersion,confirm:true,reason:'Synthetic rollback'},owner).status,200);
+  assert.equal(f.call('/purchasing-shortlist/revert','POST',{auditId:applied.body.auditId,expectedPlanVersion:preview.body.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Rollback after catalogue drift'},staff).status,403);
+  assert.equal(f.call('/purchasing-shortlist/revert','POST',{auditId:applied.body.auditId,expectedPlanVersion:preview.body.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Synthetic rollback'},owner).status,409);assert.equal(f.db.prepare('SELECT pack_snapshot_json FROM stock_requisition_items').get().pack_snapshot_json,frozen);
+  f.db.prepare("UPDATE stock_requisitions SET status='cancelled' WHERE id=?").run(req); // synthetic fixture: owner has resolved the pending draft
+  assert.equal(f.call('/purchasing-shortlist/revert','POST',{auditId:applied.body.auditId,expectedPlanVersion:preview.body.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Synthetic rollback'},owner).status,200);
   assert.equal(f.call('/purchasing-shortlist/status','GET',{},owner).body.active,false);assert.equal(f.db.prepare('SELECT pack_snapshot_json FROM stock_requisition_items').get().pack_snapshot_json,frozen);
  }finally{f.close()}
 });
+
+test('configured native slug is accepted with exact manifest scope while foreign or unsafe location is rejected; legacy Test source remains strict',()=>{
+ const f=fixture(true,'sbb-rawai');try{
+  const {sourceVersion,...draft}=f.input;
+  const p=f.call('/purchasing-shortlist/preview','POST',draft,f.owner);assert.equal(p.status,200,JSON.stringify(p.body));assert.equal(p.body.locationId,'sbb-rawai');assert.equal(p.body.sourceScope.locationId,'sbb-rawai');
+  const approved={...draft,sourceVersion,approvedMappings:p.body.mappings.map(({sourceId,itemId})=>({sourceId,itemId})),expectedPlanVersion:p.body.planVersion,confirm:true,confirmNoLocalDrafts:true,reason:'Exact slug source'};
+  assert.equal(f.call('/purchasing-shortlist/apply','POST',approved,f.owner).status,200);
+  for(const other of ['sbb-other','../sbb-rawai']){const doc=JSON.parse(f.options.sourceBytes);doc.locationId=other;const bytes=Buffer.from(JSON.stringify(doc)),hash=createHash('sha256').update(bytes).digest('hex');assert.throws(()=>f.preview({...f.input,sourceVersion:hash},f.owner,{...f.options,sourceBytes:bytes}),e=>e.status===503)}
+  assert.equal(f.call('/purchasing-shortlist/status','GET',{}, {...f.owner,onboardingLocationId:'other'}).status,403);
+ }finally{f.close()}
+});
+test('initial apply must attest synced local drafts and recheck open shift, stock/requisition/financial draft inside transaction',()=>{
+ const f=fixture();try{
+  const plan=f.preview(),original=f.policy(extra);
+  assert.throws(()=>applyNativePurchasingShortlist(f.db,f.owner,f.scope,{...f.input,expectedPlanVersion:plan.planVersion,confirm:true,reason:'No local draft confirmation'},f.options),e=>e.status===400);
+  f.db.exec("UPDATE shifts SET closed_at=NULL");assert.throws(()=>f.apply(plan),e=>e.status===409);f.db.exec("UPDATE shifts SET closed_at='2026-12-28T20:00:00Z'");
+  const count=f.call('/counts','POST',{shiftId:'shift'});assert.ok(count.body.id);assert.throws(()=>f.apply(plan),e=>e.status===409);f.db.prepare("DELETE FROM stock_counts WHERE id=?").run(count.body.id);
+  const draft=f.call('/requisitions','POST',{shiftId:'shift',mode:'manual'});assert.ok(draft.body.id);assert.throws(()=>f.apply(plan),e=>e.status===409);f.db.prepare("DELETE FROM stock_requisitions WHERE id=?").run(draft.body.id);
+  f.db.exec("CREATE TABLE shift_reconciliations(tenant_id,location_id,status)");f.db.prepare("INSERT INTO shift_reconciliations VALUES(?,?,'draft')").run(tenant,location);assert.throws(()=>f.apply(plan),e=>e.status===409);f.db.exec("DELETE FROM shift_reconciliations");
+  assert.deepEqual(f.policy(extra),original);assert.equal(f.db.prepare('SELECT COUNT(*) n FROM native_purchasing_shortlist_audit').get().n,0);
+  assert.equal(f.apply(f.preview()).status,'applied');
+ }finally{f.close()}
+});
+test('new native category creation requires configured exact pinned source, reads remain available when disabled',()=>{const f=fixture();try{f.setRouteOptions({shortlistEnv:f.options.env});assert.equal(f.call('/purchasing-shortlist/categories','GET',{},f.owner).status,200);assert.equal(f.call('/purchasing-shortlist/categories','POST',{label:'New',confirm:true},f.owner).status,503);assert.equal(f.db.prepare("SELECT COUNT(*) n FROM stock_requisition_categories").get().n,4);const cfg={...f.options.env,V5_API_PREFIX:'/v5/api',V5_DATA_DIR:'/var/lib/customli-v5',V5_NATIVE_PURCHASING_SHORTLIST_SCOPE:tenant+'/'+location,V5_NATIVE_PURCHASING_SHORTLIST_SOURCE_SHA256:'0'.repeat(64)};f.setRouteOptions({shortlistEnv:cfg,readShortlistSource:()=>f.options.sourceBytes});assert.equal(f.call('/purchasing-shortlist/categories','POST',{label:'New',confirm:true},f.owner).status,503)}finally{f.close()}});
