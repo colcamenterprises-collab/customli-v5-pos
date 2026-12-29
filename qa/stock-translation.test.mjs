@@ -26,9 +26,15 @@ test('stock translation stays scoped, owner-only, display-only; actual stock and
   const call=(handler,p,user)=>{let out;const res={writeHead(status){out={status}},end(data){out.body=JSON.parse(data)}};handler(new URL('https://example.test'+p),'GET',res,db,user,{});return out};
   const stock=call(handleStockControl,'/stock-control/items',staff);assert.equal(stock.status,200);
   const item=stock.body.items.find(x=>x.id==='i1');assert.equal(item.name,'French fries');assert.equal(item.pack_quantity,2);assert.equal(item.pack_unit,'kg');assert.deepEqual(item.localizedNames,{th:'เฟรนช์ฟรายส์'});assert(!stock.body.items.some(x=>x.id==='i2'));assert(!Object.hasOwn(item,'par_base'));
-  const purchase=call(handlePurchasing,'/purchasing/items',owner);assert.equal(purchase.status,200);
-  const r=purchase.body.items.find(x=>x.id==='i1');assert.equal(r.name,'French fries');assert.equal(r.pack_cost_minor,12345);assert.deepEqual(r.localizedNames,{th:'เฟรนช์ฟรายส์'});assert.equal(purchase.body.items.find(x=>x.id==='i2')?.localizedNames,undefined);
-  assert.equal(JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all()),prior);
+  // Purchasing is a dedicated restaurant catalogue, unlike the scoped display-only stock projection.
+ // A synthetic foreign row must close the owner catalogue rather than return a misleading partial list.
+ const mixedPurchase=call(handlePurchasing,'/purchasing/items',owner);assert.equal(mixedPurchase.status,403);assert.equal(mixedPurchase.body.message,'This purchasing catalogue requires exact restaurant scope.');assert.equal(JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all()),prior);
+ // Remove only the deliberate foreign fixture row to exercise the legitimate dedicated owner read.
+ db.prepare('DELETE FROM food_ingredients WHERE id=? AND tenant_id=?').run('i2','tenant-b');
+ const dedicatedPrior=JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all());
+ const purchase=call(handlePurchasing,'/purchasing/items',owner);assert.equal(purchase.status,200);
+  const r=purchase.body.items.find(x=>x.id==='i1');assert.equal(r.name,'French fries');assert.equal(r.pack_cost_minor,12345);assert.deepEqual(r.localizedNames,{th:'เฟรนช์ฟรายส์'});assert(!purchase.body.items.some(x=>x.id==='i2'));
+  assert.equal(JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all()),dedicatedPrior);
   saveLanguagePolicy(db,owner,{defaultLocale:'en',enabledLocales:['en'],revision:0});assert.equal(localizedStockItems(db,staff,[row])[0].localizedNames,undefined);
   saveLanguagePolicy(db,owner,{defaultLocale:'th',enabledLocales:['en','th'],revision:1});
   db.prepare('UPDATE food_ingredients SET name=? WHERE id=?').run('New fries','i1');
