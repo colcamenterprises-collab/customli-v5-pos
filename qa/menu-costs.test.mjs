@@ -75,10 +75,12 @@ db.prepare('INSERT INTO order_item_modifiers VALUES(?,?,?,?,?)').run(randomUUID(
 snapshotSaleCost(db,line3,product.id,1);
 assert.equal(db.prepare('SELECT per_item_cost_minor FROM order_item_cost_snapshots WHERE order_item_id=?').get(line3).per_item_cost_minor,1780);
 
+const priorEnv={tenant:process.env.PLATFORM_TENANT_ID,location:process.env.PLATFORM_LOCATION_ID};process.env.PLATFORM_TENANT_ID='menu-fixture';process.env.PLATFORM_LOCATION_ID='location-fixture';db.exec("CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT,timezone TEXT); INSERT INTO stock_settings VALUES('menu-fixture','location-fixture','Asia/Bangkok')");
 let status;
 const res={writeHead(s){status=s},end(){}};
 handleShiftAnalytics(new URL('http://localhost/v5/api/shift-analytics'), 'GET',res,db,cashier);assert.equal(status,403);
-handleShiftAnalytics(new URL('http://localhost/v5/api/shift-analytics'), 'GET',res,db,manager);assert.equal(status,200);
+handleShiftAnalytics(new URL('http://localhost/v5/api/shift-analytics'), 'GET',res,db,{...manager,tenantId:'menu-fixture',onboardingLocationId:'location-fixture',permissions:new Set(['applications.dashboard','reporting.shifts'])});assert.equal(status,200);
+db.exec('DROP TABLE stock_settings');if(priorEnv.tenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=priorEnv.tenant;if(priorEnv.location===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=priorEnv.location;
 assert.equal(call('/products/'+product.id,'DELETE').status,200);
 assert.equal(call('/products/'+second,'DELETE').status,200);assert.equal(call('/categories/'+cat.id,'DELETE').status,200);
 assert.equal(db.prepare('SELECT active FROM products WHERE id=?').get(product.id).active,0,'Historical product retained');

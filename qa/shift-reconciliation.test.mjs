@@ -6,7 +6,8 @@ import {installDailyCloseOwnerAuditGuards} from '../daily-close-owner.mjs';
 import {migrateSalesChannels} from '../sales-channels.mjs';
 import {permitsStaffRequest} from '../staff-app-access.mjs';
 
-function fixture({guard=true}={}){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER,opened_at TEXT,closed_at TEXT);
+function fixture({guard=true}={}){const db=new DatabaseSync(':memory:');db.exec(`CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT,sales_enabled INTEGER,timezone TEXT); INSERT INTO stock_settings VALUES('t','l',1,'Asia/Bangkok');
+ CREATE TABLE shifts(id TEXT PRIMARY KEY,opening_cash INTEGER NOT NULL,closing_cash INTEGER,opened_at TEXT,closed_at TEXT);
  CREATE TABLE products(id TEXT PRIMARY KEY,price INTEGER NOT NULL);
  CREATE TABLE order_items(id TEXT PRIMARY KEY);
  CREATE TABLE orders(id TEXT PRIMARY KEY,shift_id TEXT NOT NULL,channel_id TEXT,payment_method TEXT NOT NULL,total INTEGER NOT NULL,discount_total INTEGER NOT NULL,status TEXT NOT NULL);
@@ -18,8 +19,8 @@ function fixture({guard=true}={}){const db=new DatabaseSync(':memory:');db.exec(
  INSERT INTO shift_cash_movements VALUES('expense','night','out',1000);`);migrateSalesChannels(db);migrateShiftReconciliation(db);if(guard)installDailyCloseOwnerAuditGuards(db);
  db.exec("UPDATE sales_channels SET id='direct',name='Direct' WHERE id='in-store'; INSERT INTO sales_channels(id,name,kind,active,is_default,created_at,updated_at) VALUES('delivery','Delivery','partner',1,0,'now','now'),('disabled','Disabled','partner',0,0,'now','now');");return db}
 const staff={id:'staff',role:'Cashier',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile'])};
-const owner={id:'owner',role:'Owner',tenantId:'t',device:{locationId:'l'},permissions:new Set(['operations.closing.reconcile','operations.closing.financial'])};
-function call(db,user,path,method='GET',body={}){let result;handleShiftReconciliation(new URL('https://example.test/v5/api/shift-reconciliation'+path),method,{writeHead(status){result={status}},end(raw){result.body=JSON.parse(raw)}},db,user,body);return result}
+const owner={id:'owner',role:'Owner',tenantId:'t',onboardingLocationId:'l',permissions:new Set(['operations.closing.reconcile','operations.closing.financial'])};
+function call(db,user,path,method='GET',body={}){let result;const prevT=process.env.PLATFORM_TENANT_ID,prevL=process.env.PLATFORM_LOCATION_ID;if(!user.device){process.env.PLATFORM_TENANT_ID='t';process.env.PLATFORM_LOCATION_ID='l'}try{handleShiftReconciliation(new URL('https://example.test/v5/api/shift-reconciliation'+path),method,{writeHead(status){result={status}},end(raw){result.body=JSON.parse(raw)}},db,user,body);return result}finally{if(prevT===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=prevT;if(prevL===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=prevL}}
 const payload={channels:{direct:{count:1,minor:9000},delivery:{count:1,minor:18000}},methods:{Cash:{count:1,minor:9000},Partner:{count:1,minor:18000}},cashMinor:17000,bankMinor:1000,bankReference:'deposit-123'};
 
 test('staff draft and submission remain blind; owner sees separate channel and tender totals',()=>{const db=fixture();
@@ -42,10 +43,10 @@ test('tenant and location isolate reconciliation, and submitted values are immut
  assert.equal(call(db,owner,'').body.reconciliations.length,1);
  assert.equal(call(db,staff,'').status,403);
  const otherTenant={...owner,tenantId:'other'},otherLocation={...owner,device:{locationId:'other'}};
- assert.deepEqual(call(db,otherTenant,'').body.reconciliations,[]);
- assert.deepEqual(call(db,otherLocation,'').body.reconciliations,[]);
- assert.equal(call(db,otherTenant,'/night/report').status,404);
- assert.equal(call(db,otherLocation,'/night/report').status,404);
+ assert.equal(call(db,otherTenant,'').status,403);
+ assert.equal(call(db,otherLocation,'').status,403);
+ assert.equal(call(db,otherTenant,'/night/report').status,403);
+ assert.equal(call(db,otherLocation,'/night/report').status,403);
  assert.equal(call(db,staff,'/night/submit','POST',{...payload,cashMinor:1}).status,200);
  assert.equal(call(db,owner,'/night/report').body.staff.cashMinor,17000);
 });
@@ -66,10 +67,10 @@ test('API gateway denies blind staff access to expected figures',()=>{
 });
 
 test('location configuration disables blind sales submissions at the API',()=>{
- const db=fixture();db.exec("CREATE TABLE stock_settings(tenant_id TEXT,location_id TEXT,sales_enabled INTEGER); INSERT INTO stock_settings VALUES('t','l',0)");
+ const db=fixture();db.exec("UPDATE stock_settings SET sales_enabled=0 WHERE tenant_id='t' AND location_id='l'");
  assert.equal(call(db,staff,'/night','PUT',payload).status,409);
  assert.equal(call(db,staff,'/night','GET').status,200);
- db.exec("INSERT INTO stock_settings VALUES('t','two',1)");
+ db.exec("INSERT INTO stock_settings VALUES('t','two',1,'Asia/Bangkok')");
  assert.equal(call(db,{...staff,device:{locationId:'two'}},'/night','PUT',payload).status,200);
 });
 
@@ -190,7 +191,7 @@ test('owner correction and audited archive affect only the selected form, not th
  const old=call(db,owner,'/night/report').body;
  const path='/night/manage', body={expectedUpdatedAt:old.updatedAt,reason:'Verified against deposit receipt',bankMinor:800};
  for(const who of [staff,{...owner,role:'Manager'}])assert.equal(call(db,who,path,'PATCH',body).status,403);
- assert.equal(call(db,{...owner,tenantId:'wrong'},path,'PATCH',body).status,404);
+ assert.equal(call(db,{...owner,tenantId:'wrong'},path,'PATCH',body).status,403);
  assert.equal(call(db,owner,path,'PATCH',{...body,expectedUpdatedAt:'old'}).status,409);
  assert.equal(call(db,owner,path,'PATCH',body).status,200);
  const edited=call(db,owner,'/night/report').body;
@@ -219,3 +220,4 @@ test('generic reconciliation migration and staff use never install owner audit s
  assert.equal(call(db,owner,'/night/manage','PATCH',{expectedUpdatedAt:prior.body.updatedAt,reason:'review',bankMinor:500}).status,200);
  assert.equal(call(db,owner,'/night/report').body.staff.bankMinor,500);
 });
+test('direct reconciliation financial report/list require explicit Manager finance and verified nondevice account',()=>{const db=fixture();assert.equal(call(db,staff,'/night/submit','POST',payload).status,200);const denied={...owner,role:'Manager',permissions:undefined};assert.equal(call(db,denied,'/night/report').status,403);assert.equal(call(db,denied,'').status,403);assert.equal(call(db,{...owner,device:{locationId:'l'}},'/night/report').status,403);const full={...owner,role:'Manager',permissions:new Set(['applications.dashboard','operations.closing.financial'])};assert.equal(call(db,full,'/night/report').status,200);assert.equal(call(db,full,'').status,200);db.exec("ALTER TABLE orders ADD COLUMN tenant_id TEXT;UPDATE orders SET tenant_id='wrong'");assert.equal(call(db,full,'/night/report').status,409)});

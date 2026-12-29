@@ -94,7 +94,7 @@ CREATE TABLE discounts(id TEXT,order_id TEXT,amount INTEGER,reason TEXT,staff_id
 ALTER TABLE shift_cash_movements ADD COLUMN recorded_by TEXT;
 UPDATE orders SET refund_total=11500 WHERE id='o2';
 UPDATE orders SET refund_total=2000 WHERE id='o3';`);
-const request=(handler,path)=>{let status,body;const res={writeHead:s=>status=s,end:b=>body=String(b)};handler(new URL('http://test'+path),'GET',res,db,{role:'Owner',tenantId:'A'});assert.equal(status,200,body);return body};
+const request=(handler,path)=>{let status,body;const res={writeHead:s=>status=s,end:b=>body=String(b)};handler(new URL('http://test'+path),'GET',res,db,{role:'Owner',tenantId:'A',onboardingLocationId:'X'});assert.equal(status,200,body);return body};
 const overview=JSON.parse(request(handleReporting,'/reports?type=overview&shiftId=s2')).data;
 assert.equal(overview.net_sales,0);assert.equal(overview.delivery_fee_minor,500);assert.equal(overview.delivery_fee_refund_minor,500);
 const refunds=JSON.parse(request(handleReporting,'/reports?type=refunds&shiftId=s2')).data;
@@ -103,7 +103,7 @@ const items=JSON.parse(request(handleReporting,'/reports?type=items&shiftId=s2')
 assert.equal(items.length,2);assert.ok(items.every(i=>i.name!=='Delivery fee'));
 const csv=request(handleReporting,'/reports/export?type=transactions&shiftId=s2');assert.match(csv,/delivery_fee_minor/);
 const sh=JSON.parse(request(handleShiftAnalytics,'/shift-analytics')).shifts.find(x=>x.id==='s2');
-assert.equal(sh.net_sales,0);assert.equal(sh.delivery_fee_minor,500);assert.equal(sh.delivery_fee_refund_minor,500);assert.equal(sh.expected_cash,1200);assert.equal(sh.cogs_minor,4500);
+assert.equal(sh.net_sales,0);assert.equal(sh.delivery_fee_minor,500);assert.equal(sh.delivery_fee_refund_minor,500);assert.equal(sh.expected_cash,null);assert.equal(sh.recorded_expected_cash,13000);assert.equal(sh.recomputed_expected_cash,1200);assert.equal(sh.balance_status,'review_required');assert.equal(sh.cogs_minor,4500);
 delete process.env.PLATFORM_TENANT_ID;delete process.env.PLATFORM_LOCATION_ID;
 db.exec("INSERT INTO order_delivery_charge_refunds VALUES('overflow','o2','A','X',1,'Cash','test','owner','owner','2026-12-20T17:00:00.000Z')");
 assert.throws(()=>pl(),e=>e.status===409);db.exec("DELETE FROM order_delivery_charge_refunds WHERE id='overflow'");

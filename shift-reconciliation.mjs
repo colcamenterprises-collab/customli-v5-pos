@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {verifyBusinessReportScope} from './business-report-scope.mjs';
 import {manageDailyClose,migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {definedRevenueSources,revenueActuals} from './close-revenue.mjs';
 const deliveryFeeRefunds=(db,shiftId,s)=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_delivery_charge_refunds'").get()?db.prepare('SELECT r.order_id,r.payment_method,r.amount_minor AS amount,o.channel_id FROM order_delivery_charge_refunds r JOIN order_delivery_charges c ON c.order_id=r.order_id AND c.tenant_id=r.tenant_id AND c.location_id=r.location_id JOIN orders o ON o.id=r.order_id AND o.tenant_id=r.tenant_id WHERE o.shift_id=? AND r.tenant_id=? AND r.location_id=?').all(shiftId,s.tenant,s.location):[];
@@ -6,6 +7,7 @@ const deliveryFeeRefunds=(db,shiftId,s)=>db.prepare("SELECT 1 FROM sqlite_master
 const fail=(status,message)=>{throw Object.assign(new Error(message),{status})};
 const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 const permitted=(user,key)=>user.permissions?user.permissions.has(key):['Owner','Manager'].includes(user.role);
+const financialReportAllowed=(user,s)=>!user.device&&user.tenantId===s.tenant&&user.onboardingLocationId===s.location&&(user.role==='Owner'||user.role==='Manager'&&user.permissions instanceof Set&&user.permissions.has('applications.dashboard')&&user.permissions.has('operations.closing.financial'));
 const scope=user=>{const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID,location=user.device?.locationId||process.env.PLATFORM_LOCATION_ID;if(!tenant||!location||process.env.PLATFORM_TENANT_ID&&tenant!==process.env.PLATFORM_TENANT_ID||process.env.PLATFORM_LOCATION_ID&&location!==process.env.PLATFORM_LOCATION_ID)fail(403,'A restaurant location is required.');return {tenant,location}};
 const integer=(value,label)=>{if(!Number.isSafeInteger(value)||value<0||value>1e11)fail(400,'Enter a valid '+label+'.');return value};
 const count=value=>{if(!Number.isSafeInteger(value)||value<0||value>1e7)fail(400,'Enter a valid receipt count.');return value};
@@ -37,7 +39,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    const value=db.prepare('SELECT timezone FROM stock_settings WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location)?.timezone;
    try{return new Intl.DateTimeFormat('en',{timeZone:value||'Asia/Bangkok'}).resolvedOptions().timeZone}catch{return 'Asia/Bangkok'}
   })();
-  if(method==='GET'&&!shiftId){if(!permitted(user,'operations.closing.financial'))fail(403,'Financial reconciliation access is required.');return send(res,200,{reconciliations:db.prepare(`SELECT r.id,r.shift_id,CASE WHEN a.shift_id IS NULL THEN r.status ELSE 'archived' END AS status,r.actor_id,CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json,'$.completedBy') END AS completed_by,r.created_at,r.updated_at,r.submitted_at,s.opened_at,s.closed_at FROM shift_reconciliations r JOIN shifts s ON s.id=r.shift_id LEFT JOIN daily_close_archives a ON a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id WHERE r.tenant_id=? AND r.location_id=? ORDER BY s.opened_at DESC,r.created_at DESC LIMIT 200`).all(s.tenant,s.location).map(row=>({...row,timezone}))})}
+  if(method==='GET'&&!shiftId){if(!financialReportAllowed(user,s))fail(403,'Financial reconciliation access is required.');verifyBusinessReportScope({db,user,tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID});return send(res,200,{reconciliations:db.prepare(`SELECT r.id,r.shift_id,CASE WHEN a.shift_id IS NULL THEN r.status ELSE 'archived' END AS status,r.actor_id,CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json,'$.completedBy') END AS completed_by,r.created_at,r.updated_at,r.submitted_at,s.opened_at,s.closed_at FROM shift_reconciliations r JOIN shifts s ON s.id=r.shift_id LEFT JOIN daily_close_archives a ON a.tenant_id=r.tenant_id AND a.location_id=r.location_id AND a.shift_id=r.shift_id WHERE r.tenant_id=? AND r.location_id=? ORDER BY s.opened_at DESC,r.created_at DESC LIMIT 200`).all(s.tenant,s.location).map(row=>({...row,timezone}))})}
   const shift=db.prepare('SELECT id,opened_at,closed_at,opening_cash,closing_cash FROM shifts WHERE id=?').get(shiftId);if(!shift)fail(404,'Shift not found.');
   const existing=()=>db.prepare('SELECT * FROM shift_reconciliations WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId);
   const archived=db.prepare('SELECT 1 FROM daily_close_archives WHERE tenant_id=? AND location_id=? AND shift_id=?').get(s.tenant,s.location,shiftId);
@@ -54,7 +56,7 @@ export function handleShiftReconciliation(url,method,res,db,user,body){
    return send(res,200,{reconciliation:row?{...row,payload,payload_json:undefined}:null,available:available()});
   }
   if(method==='GET'&&parts[1]==='report'){
-   if(!['Owner','Manager'].includes(user.role)||!permitted(user,'operations.closing.financial'))fail(403,'Financial reconciliation access is required.');
+   if(!financialReportAllowed(user,s))fail(403,'Financial reconciliation access is required.');verifyBusinessReportScope({db,user,tenantId:process.env.PLATFORM_TENANT_ID,locationId:process.env.PLATFORM_LOCATION_ID});
    const row=existing();if(!row||row.status!=='submitted')fail(404,'Submitted reconciliation not found.');
    const staff=JSON.parse(row.payload_json);
    const sourceDefinitions=staff.sources?definedRevenueSources(db,shiftId):null;

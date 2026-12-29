@@ -66,6 +66,7 @@ export function permitsStaffRequest({ permissions, mode, path, method, query, bo
     return read && dashboard && Boolean(permission) && has('reporting.' + permission) &&
       (!path.endsWith('/export') || has('reporting.export'));
   }
+  if (path === '/shift-analytics/review') return method==='GET' && dashboard && has('reporting.shifts') && has('operations.closing.financial');
   if (path.startsWith('/shift-analytics')) return dashboard && has('reporting.shifts') &&
     (path !== '/shift-analytics/margins' || has('reporting.profitability'));
   if (path.startsWith('/shift-expense-receipt/') || path.startsWith('/expenses')) {
