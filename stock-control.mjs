@@ -1,6 +1,7 @@
 import {localizedStockItems} from './menu-translations.mjs';
 import {movementActionItems,receiptActionItem,canProjectReceiptItems} from './stock-action-items.mjs';
 import {exactShiftStockReview} from './shift-stock-review.mjs';
+import {closingManualPurchaseEvidence,guardManualPurchaseVariance} from './stock-closing-manual-evidence.mjs';
 import {migrateDailyCloseArchives} from './daily-close-owner.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {toBase,purchasePackBase,variance,suggestPurchase,consumptionFromSnapshots} from './stock-math.mjs';
@@ -280,8 +281,9 @@ export function migrateStockControl(db){migrateDailyCloseArchives(db);
 export function stockVariance(db,s,countId,itemId){
  const closing=db.prepare(`SELECT e.quantity_base,c.submitted_at,c.shift_id FROM stock_counts c JOIN stock_count_entries e ON e.count_id=c.id WHERE c.id=? AND c.tenant_id=? AND c.location_id=? AND c.status='submitted' AND e.item_id=? AND ${countStillActive}`).get(countId,s.tenant,s.location,itemId);
  if(!closing)fail(404,'Submitted stock count not found.');
+ const manualEvidence=closingManualPurchaseEvidence(db,s,closing.shift_id,countId);
  const snapshot=db.prepare('SELECT calculation_json FROM stock_variance_snapshots WHERE count_id=? AND item_id=?').get(countId,itemId);
- if(snapshot)return JSON.parse(snapshot.calculation_json);
+ if(snapshot)return guardManualPurchaseVariance(JSON.parse(snapshot.calculation_json),manualEvidence,itemId);
 
  const opening=db.prepare(`SELECT e.quantity_base,c.submitted_at FROM stock_counts c JOIN stock_count_entries e ON e.count_id=c.id WHERE c.tenant_id=? AND c.location_id=? AND c.status='submitted' AND ${countStillActive} AND c.submitted_at<? AND e.item_id=? AND e.quantity_base IS NOT NULL ORDER BY c.submitted_at DESC LIMIT 1`).get(s.tenant,s.location,closing.submitted_at,itemId);
  const from=opening?.submitted_at;
@@ -292,7 +294,7 @@ export function stockVariance(db,s,countId,itemId){
  // A missing snapshot is incomplete too; never silently assume zero sales.
  const missingSnapshot=from?db.prepare(`SELECT COUNT(*) n FROM order_items i JOIN orders o ON o.id=i.order_id LEFT JOIN order_item_cost_snapshots s ON s.order_item_id=i.id WHERE o.created_at>? AND o.created_at<=? AND o.status IN ('paid','refunded') AND s.order_item_id IS NULL`).get(from,closing.submitted_at).n:0;
  const p=policy(db,s,itemId),result=variance({opening:opening?.quantity_base,received:totals.receipt,additions:totals.addition,consumed:missingSnapshot?null:consumption.quantity,wastage:totals.waste,reductions:totals.reduction,closing:closing.quantity_base,tolerance:p?.tolerance_base||0});
- return {itemId,countId,opening:opening?.quantity_base??null,openingAt:from??null,closing:closing.quantity_base,closingAt:closing.submitted_at,received:totals.receipt,wastage:totals.waste,additions:totals.addition,reductions:totals.reduction,consumption:consumption.quantity,missingSnapshots:missingSnapshot,missing:consumption.missing,movements,toleranceBase:p?.tolerance_base??0,...result};
+ return guardManualPurchaseVariance({itemId,countId,opening:opening?.quantity_base??null,openingAt:from??null,closing:closing.quantity_base,closingAt:closing.submitted_at,received:totals.receipt,wastage:totals.waste,additions:totals.addition,reductions:totals.reduction,consumption:consumption.quantity,missingSnapshots:missingSnapshot,missing:consumption.missing,movements,toleranceBase:p?.tolerance_base??0,...result},manualEvidence,itemId);
 }
 
 export function handleStockControl(url,method,res,db,user,body){

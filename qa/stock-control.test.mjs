@@ -861,3 +861,27 @@ test('shift close wastage requests enforce POS and explicit grant',async()=>{
  assert.equal(permits(all,'KDS','GET','/shift/closing-waste'),false);
  assert.equal(permits(all.slice(0,2),'POS','POST','/shift/close',{}),true);
 });
+
+test('manual closing purchase withholds both calculated and cached variance without mutating historical snapshot',()=>{
+ const db=fixture(),staff={id:'cook',role:'Cashier',tenantId:'a',device:{locationId:'one'},permissions:new Set(['operations.stock.count'])},scope={tenant:'a',location:'one'};
+ const oldTenant=process.env.PLATFORM_TENANT_ID,oldLocation=process.env.PLATFORM_LOCATION_ID;
+ try{
+  process.env.PLATFORM_TENANT_ID='a';process.env.PLATFORM_LOCATION_ID='one';
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a',closed_at='2026-11-21T00:00:00Z' WHERE id='shift';");
+  assert.equal(call(db,'/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
+  assert.equal(call(db,'/items/beef','PUT',{countEnabled:true,requisitionEnabled:true,frequency:'shift',countUnit:'kg'}).status,200);
+  assert.equal(call(db,'/closing-purchases/settings','PUT',{enabled:true,expectedRevision:0}).status,200);
+  const count=call(db,'/counts','POST',{shiftId:'shift'},staff).body.count,countPath='/counts/'+count.id;
+  assert.equal(call(db,countPath+'/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:2}]},staff).status,200);
+  const view=call(db,'/closing-purchases/shift','GET',{},staff).body;
+  assert.equal(call(db,'/closing-purchases/shift','PUT',{expectedRevision:0,fingerprint:view.fingerprint,decision:'additional',entries:[{itemId:'beef',quantity:1,unit:'kg'}]},staff).status,200);
+  assert.equal(call(db,countPath+'/submit','POST',{mode:'manual'},staff).status,200);
+  const check=result=>{assert.equal(result.expected,null);assert.equal(result.difference,null);assert.equal(result.status,'calculation_incomplete');assert.equal(result.closing,2000);assert.equal(result.manualPurchaseEvidence.ledgerPosting,'not_posted');assert.equal(result.manualPurchaseEvidence.entries[0].quantityBase,1000)};
+  check(stockVariance(db,scope,count.id,'beef'));
+  const prior=JSON.stringify({itemId:'beef',countId:count.id,expected:3000,difference:-1000,status:'outside_tolerance',closing:2000});
+  db.prepare('INSERT INTO stock_variance_snapshots VALUES(?,?,?)').run(count.id,'beef',prior);
+  check(stockVariance(db,scope,count.id,'beef'));
+  assert.equal(db.prepare('SELECT calculation_json FROM stock_variance_snapshots WHERE count_id=? AND item_id=?').get(count.id,'beef').calculation_json,prior);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM stock_movements').get().n,0);
+ }finally{if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation;db.close()}
+});
