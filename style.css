@@ -93,3 +93,13 @@
  .tools .search{min-width:0;gap:7px;padding-inline:8px}
  .tools .shift-toggle{white-space:nowrap;font-size:12px;padding-inline:8px;flex:none}
 }
+
+/* Native phone POS navigation belongs above the scrollable menu/order, not
+   atop the cart's last payment action or the Android navigation area. */
+@media(max-width:600px){
+ .shell[data-native-pos="true"]{grid-template-columns:minmax(0,1fr)}
+ .shell[data-native-pos="true"] .rail{
+  grid-column:1;grid-row:auto;order:-1;position:sticky;top:0;bottom:auto;
+  border-top:0;border-right:0;border-bottom:1px solid #ddd
+ }
+}
