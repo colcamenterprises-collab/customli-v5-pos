@@ -31,7 +31,7 @@ const exact=(a,b)=>a===b;
 // supervisor must atomically reserve/consume it and serialize metadata and DB work before calling.
 export function validateStockExpandApproval(registry,request,state){
  if(!registry||registry.version!==1||!Array.isArray(registry.approvals))deny('No approved stock expansion scope');
- if(!request||!key.test(request.tenant)||!key.test(request.location)||!/^\d+:\d+$/.test(request.databaseId)||!Number.isSafeInteger(request.epoch)||request.epoch<1)deny('Exact tenant/location/database/epoch required');
+ if(!request||typeof request.tenant!=='string'||!key.test(request.tenant)||typeof request.location!=='string'||!key.test(request.location)||typeof request.databaseId!=='string'||!/^\d+:\d+$/.test(request.databaseId)||!Number.isSafeInteger(request.epoch)||request.epoch<1)deny('Exact tenant/location/database/epoch required');
  if(!state||state.phase!=='held'||state.reason!=='tracked writer exited; explicit reserve required'||state.epoch!==request.epoch||state.token!==null||!state.actor||!state.owner)deny('Explicit verified writer exit required');
  if(!exact(request.old,STOCK_EXPAND_V1.old)||!exact(request.candidate,STOCK_EXPAND_V1.candidate)||!exact(request.fallback,STOCK_EXPAND_V1.fallback)||!exact(request.before,STOCK_EXPAND_V1.before)||!exact(request.after,STOCK_EXPAND_V1.after))deny('Unknown schema or runtime pair');
  const entries=registry.approvals.filter(x=>x&&x.tenant===request.tenant&&x.location===request.location&&x.databaseId===request.databaseId&&x.epoch===request.epoch);
@@ -43,7 +43,16 @@ export function validateStockExpandApproval(registry,request,state){
  return Object.freeze({protectedEvidenceSha256:e.protectedEvidenceSha256,routeFenceEvidenceSha256:e.routeFenceEvidenceSha256,writerExitEvidenceSha256:e.writerExitEvidenceSha256,rollbackEvidenceSha256:e.rollbackEvidenceSha256,plan:STOCK_EXPAND_V1.id});
 }
 // Default deny currently: registry does not exist in deployed controller. Do not create it in QA.
-export function readStockExpandApproval(request,state){return validateStockExpandApproval(rootRegistry(),request,state)}
+function currentIdentity(pid){
+ if(!Number.isSafeInteger(pid)||pid<1)deny('Invalid writer identity');
+ try{const raw=readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {pid,boot:readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),start:fields[19],zombie:fields[0]==='Z'};}catch(e){if(e.code==='ENOENT')return null;throw e}
+}
+function sameProcess(a,b){return !!a&&!!b&&a.pid===b.pid&&a.boot===b.boot&&a.start===b.start}
+export function readStockExpandApproval(request,state){
+ if(!state||!sameProcess(state.owner,currentIdentity(process.pid))||!state.actor)deny('Current supervisor identity and tracked prior actor required');
+ const prior=currentIdentity(state.actor.pid);if(sameProcess(state.actor,prior)&&!prior.zombie)deny('Tracked old actor still alive');
+ return validateStockExpandApproval(rootRegistry(),request,state)
+}
 // Internal fixed migration primitive for the held durable metadata transaction and QA fixture.
 // Never perform while a fenced actor is alive; the source-only primitive has no route or generic
 // DDL authorization. Only exact old schema accepted. Exact after schema verified before commit.
