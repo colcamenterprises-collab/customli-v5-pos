@@ -153,3 +153,19 @@ test('initial apply must attest synced local drafts and recheck open shift, stoc
  }finally{f.close()}
 });
 test('new native category creation requires configured exact pinned source, reads remain available when disabled',()=>{const f=fixture();try{f.setRouteOptions({shortlistEnv:f.options.env});assert.equal(f.call('/purchasing-shortlist/categories','GET',{},f.owner).status,200);assert.equal(f.call('/purchasing-shortlist/categories','POST',{label:'New',confirm:true},f.owner).status,503);assert.equal(f.db.prepare("SELECT COUNT(*) n FROM stock_requisition_categories").get().n,4);const cfg={...f.options.env,V5_API_PREFIX:'/v5/api',V5_DATA_DIR:'/var/lib/customli-v5',V5_NATIVE_PURCHASING_SHORTLIST_SCOPE:tenant+'/'+location,V5_NATIVE_PURCHASING_SHORTLIST_SOURCE_SHA256:'0'.repeat(64)};f.setRouteOptions({shortlistEnv:cfg,readShortlistSource:()=>f.options.sourceBytes});assert.equal(f.call('/purchasing-shortlist/categories','POST',{label:'New',confirm:true},f.owner).status,503)}finally{f.close()}});
+test('same supplier namespace required; external and SKU conflicts and visible legacy matches remain held even with terms approval',()=>{
+ const f=fixture();try{
+  const original=f.preview(),term=original.mappings.find(x=>x.sourceId===2).termVersion;
+  const attempt={...f.input,approvedCurrentTerms:[{itemId:two,termVersion:term}]};
+  f.db.exec("INSERT INTO purchasing_suppliers VALUES('wrong','Different supplier',1)");
+  f.db.prepare("UPDATE food_ingredients SET supplier_id='wrong' WHERE id=?").run(two);
+  let row=f.preview(attempt).mappings[1];assert.equal(row.status,'identity_conflict');assert.equal(row.itemId,null);
+  f.db.prepare("UPDATE food_ingredients SET supplier_id='supplier',external_id='1' WHERE id=?").run(two);
+  assert.equal(f.preview().mappings[0].status,'identity_conflict');
+  f.db.prepare("UPDATE food_ingredients SET external_id='2',supplier_sku='SKU-1' WHERE id=?").run(two);
+  assert.equal(f.preview().mappings[0].status,'identity_conflict');assert.equal(f.preview().mappings[1].status,'identity_conflict');
+  f.db.prepare("UPDATE food_ingredients SET external_id='',supplier_sku='SKU-2' WHERE id=?").run(two);
+  f.db.prepare("UPDATE food_ingredients SET supplier_sku='SKU-2' WHERE id=?").run(extra);
+  row=f.preview(attempt).mappings[1];assert.equal(row.status,'identity_conflict');assert.equal(row.itemId,null);
+ }finally{f.close()}
+});
