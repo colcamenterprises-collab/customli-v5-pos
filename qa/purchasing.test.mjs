@@ -187,3 +187,63 @@ test('name-only reimport cannot alter existing ingredient identity and missing c
   assert.equal(call(db,'/items/'+item.id,'PATCH',{packQuantity:null}).status,400);
  }finally{db.close()}
 });
+
+test('supplier index migration isolates scoped and NULL identities, is idempotent and preserves legacy references',()=>{
+ const db=fixture();try{
+  const s=call(db,'/suppliers','POST',{name:'Makro'}).data.record;
+  const terms={name:'Exact source',brand:'Supplier brand',supplierId:s.id,supplierSku:'AB12',packQuantity:6,packUnit:'each',purchaseCost:60,externalId:'source-1'};
+  const legacy=call(db,'/items','POST',terms).data.item;
+  const recipe=food(db,'/recipes','POST',{name:'Legacy recipe',yieldQuantity:1,components:[{ingredientId:legacy.id,quantity:1}]}).data.recipe;
+  db.exec("DROP INDEX purchasing_supplier_sku;DROP INDEX purchasing_supplier_sku_legacy;DROP INDEX purchasing_supplier_product;DROP INDEX purchasing_supplier_product_legacy;CREATE UNIQUE INDEX purchasing_supplier_sku ON food_ingredients(supplier_id,supplier_sku) WHERE supplier_id IS NOT NULL AND supplier_sku<>'';CREATE UNIQUE INDEX purchasing_supplier_product ON food_ingredients(supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE supplier_id IS NOT NULL;");
+  const before=db.prepare('SELECT * FROM food_ingredients').all(),refs=db.prepare('SELECT * FROM food_recipe_components').all();migratePurchasing(db);migratePurchasing(db);
+  assert.deepEqual(db.prepare('SELECT * FROM food_ingredients').all(),before);
+  assert.deepEqual(db.prepare('SELECT * FROM food_recipe_components').all(),refs);
+  const previous=process.env.PLATFORM_TENANT_ID;process.env.PLATFORM_TENANT_ID='tenant-one';
+  try{
+   const scoped={...owner,tenantId:'tenant-one'};
+   const preview=call(db,'/import','POST',{records:[terms]},scoped);assert.equal(preview.status,200);assert.equal(preview.data.summary.create,1);
+   const expected=preview.data.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
+   assert.equal(call(db,'/import','POST',{records:[terms],confirm:true,expected,expectedPreviewVersion:preview.data.previewVersion},scoped).status,200);
+   const item=call(db,'/items','GET',{},scoped).data.items.find(x=>x.tenant_id==='tenant-one');assert.ok(item);assert.notEqual(item.id,legacy.id);
+   assert.equal(call(db,'/import','POST',{records:[terms]},scoped).status,409);
+   assert.equal(call(db,'/import','POST',{records:[{...terms,id:item.id}]},scoped).data.summary.update,1);
+   assert.equal(call(db,'/price-update','POST',{records:[{supplierId:s.id,supplierSku:'AB12',purchaseCost:61}]},scoped).status,409);
+   assert.equal(call(db,'/items','POST',{...terms,name:'Other',supplierSku:'ab12'},scoped).status,409);
+   assert.equal(call(db,'/items','POST',{...terms,supplierSku:'other'},scoped).status,409);
+   const insert=db.prepare("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,supplier_id,supplier_sku,brand,tenant_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+   assert.doesNotThrow(()=>insert.run('tenant-two-id',terms.name,'each',6,'each',6000,'2026-11-19',s.id,'AB12',terms.brand,'tenant-two'));
+   assert.throws(()=>insert.run('global-duplicate','Another','each',6,'each',6000,'2026-11-19',s.id,'ab12',terms.brand,null),/UNIQUE/);
+   // A dedicated process containing a foreign tenant's catalogue still denies the route.
+   assert.equal(call(db,'/items','GET',{},scoped).status,403);
+   migratePurchasing(db);
+   assert.deepEqual(db.prepare('SELECT * FROM food_ingredients WHERE id=?').get(legacy.id),before[0]);
+   assert.deepEqual(db.prepare('SELECT * FROM food_recipe_components').all(),refs);
+   assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
+   assert.equal(food(db,'/recipes/'+recipe.id).data.recipe.cost_per_serve_minor,1000);
+  }finally{if(previous===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=previous}
+ }finally{db.close()}
+});
+test('case-collision on old SKU index aborts the swap without deleting rows or indexes',()=>{
+ const db=fixture();try{
+  const supplier=call(db,'/suppliers','POST',{name:'Makro'}).data.record;
+  db.exec("DROP INDEX purchasing_supplier_sku;DROP INDEX purchasing_supplier_sku_legacy;DROP INDEX purchasing_supplier_product;DROP INDEX purchasing_supplier_product_legacy;CREATE UNIQUE INDEX purchasing_supplier_sku ON food_ingredients(supplier_id,supplier_sku) WHERE supplier_id IS NOT NULL AND supplier_sku<>'';CREATE UNIQUE INDEX purchasing_supplier_product ON food_ingredients(supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE supplier_id IS NOT NULL;");
+  for(const [name,sku] of [['A','CASE'],['B','case']])assert.equal(call(db,'/items','POST',{name,supplierId:supplier.id,supplierSku:sku,packQuantity:1,packUnit:'each',purchaseCost:5}).status,201);
+  const before=db.prepare("SELECT * FROM sqlite_master WHERE type='index' ORDER BY name").all(),rows=db.prepare('SELECT * FROM food_ingredients ORDER BY id').all();
+  assert.throws(()=>migratePurchasing(db),/UNIQUE/);
+  assert.deepEqual(db.prepare("SELECT * FROM sqlite_master WHERE type='index' ORDER BY name").all(),before);
+  assert.deepEqual(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all(),rows);
+ }finally{db.close()}
+});
+test('unbound tenant cannot access or implicitly claim legacy items',()=>{
+ const db=fixture();try{
+  const supplier=call(db,'/suppliers','POST',{name:'Makro'}).data.record;
+  const terms={name:'Exact source',supplierId:supplier.id,supplierSku:'A',packQuantity:6,packUnit:'each',purchaseCost:60};
+  const legacy=call(db,'/items','POST',terms).data.item,unbound={...owner,tenantId:'unbound'};
+  assert.deepEqual(call(db,'/items','GET',{},unbound).data.items,[]);
+  assert.equal(call(db,'/items/'+legacy.id+'/history','GET',{},unbound).status,404);
+  assert.equal(call(db,'/items/'+legacy.id,'PATCH',{purchaseCost:1},unbound).status,404);
+  assert.equal(call(db,'/import','POST',{records:[{...terms,id:legacy.id}]},unbound).status,409);
+  assert.equal(call(db,'/price-update','POST',{records:[{supplierId:supplier.id,supplierSku:'A',purchaseCost:1}]},unbound).status,409);
+  assert.equal(call(db,'/import','POST',{records:[terms]},unbound).data.summary.create,1);
+ }finally{db.close()}
+});
