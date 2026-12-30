@@ -2,11 +2,12 @@
 // Metadata DB is distinct from business DB. Linux PID + start ticks + boot ID
 // identify processes without assuming a reused PID is the original writer.
 import {DatabaseSync} from 'node:sqlite';
-import {readFileSync,statSync,realpathSync,readdirSync,openSync,closeSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
+import {readFileSync,statSync,fstatSync,constants,realpathSync,readdirSync,openSync,closeSync} from 'node:fs';
+import {randomUUID,createHash} from 'node:crypto';
 import path from 'node:path';
 import {schemaFingerprintConnection} from '../schema-fingerprint.mjs';
 import {installDailyCloseOwnerAuditGuards} from '../daily-close-owner.mjs';
+import {STOCK_EXPAND_V1,readStockExpandApproval,installFixedStockExpansionV1,verifyDedicatedStockScope} from './stock-expand-v1.mjs';
 const boot=()=>readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
 export function identity(pid=process.pid){
  if(!Number.isSafeInteger(pid)||pid<1)throw Error('Invalid PID');
@@ -41,7 +42,7 @@ export function openWriterFence({root,metadata,database,tenant}){
   // Never auto-resume an uncertain route on supervisor process replacement.
   acquire(){return tx(s=>{if(s.owner&&live(s.owner)&&!same(s.owner,me))die('Another live supervisor owns tenant');if(!same(s.owner,me)){s.owner=me;s.phase='held';s.reason='supervisor acquisition requires explicit review';}return s.epoch;});},
   // Called only after owner intentionally reviews state and proves tracked old writer exited.
-  reserve({candidate,expectedSchema}){return tx(s=>{own(s);phase(s,'held');if(s.actor&&live(s.actor))die('Previous writer is still alive');if(s.migration?.state==='prepared')die('Protected migration recovery required');if(typeof candidate!=='string'||!/^[0-9a-f]{40}$/.test(candidate)||typeof expectedSchema!=='string'||!/^[0-9a-f]{64}$/.test(expectedSchema))die('Invalid candidate/schema pin');if(schemaFingerprint(database)!==expectedSchema)die('Business schema incompatible');s.epoch++;s.actor=null;s.token=randomUUID();s.candidate=candidate;s.schema=expectedSchema;s.phase='starting';s.reason='intent durable; child must claim before opening database';return {epoch:s.epoch,token:s.token};});},
+  reserve({candidate,expectedSchema}){return tx(s=>{own(s);phase(s,'held');if(s.actor&&live(s.actor))die('Previous writer is still alive');if(s.migration?.state==='prepared'||s.stockExpansion?.state==='prepared')die('Protected migration recovery required');if(s.stockExpansion?.state==='complete'&&(![STOCK_EXPAND_V1.candidate,STOCK_EXPAND_V1.fallback].includes(candidate)||expectedSchema!==STOCK_EXPAND_V1.after))die('Stock expansion requires the exact semantic candidate or compatible fallback');if(typeof candidate!=='string'||!/^[0-9a-f]{40}$/.test(candidate)||typeof expectedSchema!=='string'||!/^[0-9a-f]{64}$/.test(expectedSchema))die('Invalid candidate/schema pin');if(schemaFingerprint(database)!==expectedSchema)die('Business schema incompatible');s.epoch++;s.actor=null;s.token=randomUUID();s.candidate=candidate;s.schema=expectedSchema;s.phase='starting';s.reason='intent durable; child must claim before opening database';return {epoch:s.epoch,token:s.token};});},
   // Child calls before DB or workers open. Reservation cannot be reused.
   claim({epoch,token,candidate}){return tx(s=>{phase(s,'starting');if(s.epoch!==epoch||s.token!==token||s.candidate!==candidate||s.actor||!live(s.owner)||schemaFingerprint(database)!==s.schema)die('Invalid or already claimed writer admission');s.actor=me;s.reason='child claimed; awaiting readiness';});},
   openClaimed({epoch,token},fn){return tx(s=>{actor(s,epoch,token);phase(s,'starting');if(schemaFingerprint(database)!==s.schema)die('Business schema incompatible');return fn();});},
@@ -59,7 +60,7 @@ export function openWriterFence({root,metadata,database,tenant}){
   installDailyCloseOwnerAuditMigration({expectedBefore,expectedAfter}){
    const migrationId='daily-close-owner-audit-guards-v1';
    if(typeof expectedBefore!=='string'||typeof expectedAfter!=='string'||!(/^[0-9a-f]{64}$/.test(expectedBefore))||!(/^[0-9a-f]{64}$/.test(expectedAfter))||expectedBefore===expectedAfter)die('Exact before and additive after schema pins required');
-   const quiescent=s=>{own(s);phase(s,'held');if(!s.actor||live(s.actor)||s.token!==null||s.reason!=='tracked writer exited; explicit reserve required')die('Explicit verified writer exit required for migration');};
+   const quiescent=s=>{own(s);phase(s,'held');if(!s.actor||live(s.actor)||s.token!==null||s.reason!=='tracked writer exited; explicit reserve required')die('Explicit verified writer exit required for migration');if(s.stockExpansion)die('Stock expansion intent requires separate reviewed migration contract');};
    tx(s=>{
     quiescent(s);
     if(s.migration&&(s.migration.id!==migrationId||s.migration.before!==expectedBefore||s.migration.after!==expectedAfter))die('Different migration intent already recorded');
@@ -78,6 +79,46 @@ export function openWriterFence({root,metadata,database,tenant}){
      s.migration={...s.migration,state:'complete',completedEpoch:s.epoch};
      return {...result,schema:expectedAfter};
     }finally{business.close();}
+   });
+  },
+  // Fixed stock expansion held transaction. No caller-chosen DB, SQL, schema or runtime.
+  // Approval scope uses the actual metadata row, DB device/inode and tracked actor.
+  // A prepared intent consumes approval durably before any DB change. Any crash or exception
+  // leaves the tenant held and requires separate operator recovery; never automatic reapply.
+  installStockExpansionV1({tenantId,location}){
+   const spec=STOCK_EXPAND_V1;
+   if(![tenantId,location].every(x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(x))||createHash('sha256').update(JSON.stringify([tenantId,location])).digest('hex').slice(0,40)!==tenant)die('Actual tenant/location must match durable scope key');
+   const validatePath=()=>{const ownRoot=statSync(root);if(ownRoot.uid!==process.getuid()||(ownRoot.mode&0o077)||realpathSync(path.dirname(database))!==path.dirname(database))die('Private canonical tenant database root required');for(let parent=path.dirname(root);;parent=path.dirname(parent)){const st=statSync(parent);if(realpathSync(parent)!==parent||st.uid!==0||((st.mode&0o022)&&!(st.mode&0o1000)))die('Root-owned protected database ancestor required');if(path.dirname(parent)===parent)break;}};
+   validatePath();
+   const matchingFds=()=>new Set(readdirSync('/proc/self/fd').filter(fd=>{try{return fileId('/proc/self/fd/'+fd)===dbId}catch(e){if(!['ENOENT','ENOTDIR'].includes(e.code)&&e.message!=='Expected regular DB file')throw e;return false;}}));
+   const withPinnedDb=(readOnly,fn)=>{
+    validatePath();const fd=openSync(database,constants.O_RDONLY|constants.O_NOFOLLOW);let business;
+    try{const st=fstatSync(fd,{bigint:true});if(!st.isFile()||st.nlink!==1n||String(st.dev)+':'+String(st.ino)!==dbId||fileId(database)!==dbId)die('Pinned database descriptor mismatch');const prior=matchingFds();
+     business=new DatabaseSync(database,{readOnly});const main=business.prepare('PRAGMA database_list').all().find(x=>x.name==='main');if(!main||main.file!==database||fileId(main.file)!==dbId||![...matchingFds()].some(fd=>!prior.has(fd)))die('SQLite connection not bound to pinned database descriptor');
+     verifyDedicatedStockScope(business,tenantId,location);const result=fn(business);if(fileId(database)!==dbId)die('Pinned database descriptor changed');return result;
+    }finally{if(business)business.close();closeSync(fd)}
+   };
+   const quiescent=s=>{own(s);phase(s,'held');if(!s.actor||live(s.actor)||s.token!==null||s.reason!=='tracked writer exited; explicit reserve required')die('Explicit verified writer exit required for stock migration');if(s.migration?.state==='prepared')die('Prior protected migration recovery required');};
+   const request=s=>({tenant:tenantId,location,scopeKey:tenant,databaseId:dbId,epoch:s.epoch,old:spec.old,candidate:spec.candidate,fallback:spec.fallback,before:spec.before,after:spec.after});
+   const recorded=tx(s=>{
+    quiescent(s);if(s.stockExpansion)die('Stock expansion already consumed or recovery held');
+    if(s.candidate!==spec.old||s.schema!==spec.before||schemaFingerprint(database)!==spec.before)die('Exact tracked old stock schema and actor required');
+    const scope=request(s),proof=readStockExpandApproval(scope,s);withPinnedDb(true,()=>true);
+    s.stockExpansion={state:'prepared',scope,approvalSha256:proof.approvalSha256,evidence:proof,preparedEpoch:s.epoch};
+    return s.stockExpansion;
+   });
+   return tx(s=>{
+    quiescent(s);
+    if(s.stockExpansion?.state!=='prepared'||s.stockExpansion.approvalSha256!==recorded.approvalSha256||s.epoch!==recorded.preparedEpoch)die('Stock expansion intent changed');
+    const scope=request(s),proof=readStockExpandApproval(scope,s);
+    if(proof.approvalSha256!==recorded.approvalSha256||JSON.stringify(scope)!==JSON.stringify(recorded.scope)||schemaFingerprint(database)!==spec.before)die('Stock expansion approval or before-schema changed after consumption');
+    return withPinnedDb(false,business=>{
+     business.exec('PRAGMA foreign_keys=ON');
+     const result=installFixedStockExpansionV1(business);
+     if(schemaFingerprintConnection(business)!==spec.after||fileId(database)!==dbId)die('Stock expansion after-schema or descriptor changed');
+     s.stockExpansion={...s.stockExpansion,state:'complete',completedEpoch:s.epoch};s.schema=spec.after;
+     return {...result,approvalSha256:proof.approvalSha256};
+    });
    });
   },
   // Synchronous cooperative work admission: metadata transaction serializes
