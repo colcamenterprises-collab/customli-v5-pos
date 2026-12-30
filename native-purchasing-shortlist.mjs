@@ -81,8 +81,19 @@ function buildPlan(db,user,s,input,{env=process.env,sourceBytes}={}){
  if(rows.some(row=>!uuid(row.id)))fail(409,'Native purchasing identity requires review.');
  const native=rows.filter(row=>row.tenant_id===s.tenant),active=rows.filter(row=>row.active===1),targetById=new Map(),mappings=[];
  for(const source of doc.entries.filter(row=>row.active)){
-  const matches=native.filter(row=>row.external_id===String(source.sourceId)||typeof source.supplierSku==='string'&&source.supplierSku.length>0&&row.supplier_sku===source.supplierSku);
-  const row=matches.length===1?matches[0]:null,pack=row?terms(db,row):null,termVersion=pack?digest(pack):null;
+  // SKU is meaningful only in its exact supplier namespace. An external source ID
+  // cannot override a conflicting supplier/SKU identity, even after terms approval.
+  const supplierName=row=>row.supplier_id?db.prepare('SELECT name FROM purchasing_suppliers WHERE id=?').get(row.supplier_id)?.name:null;
+  const sameSupplier=row=>typeof source.supplier==='string'&&source.supplier.length>0&&supplierName(row)===source.supplier;
+  const exactSku=typeof source.supplierSku==='string'&&source.supplierSku.length>0;
+  const sameSku=row=>exactSku&&typeof row.supplier_sku==='string'&&row.supplier_sku.toLowerCase()===source.supplierSku.toLowerCase();
+  const ext=native.filter(row=>row.external_id===String(source.sourceId));
+  const sku=native.filter(row=>sameSupplier(row)&&sameSku(row));
+  const external=ext.length===1?ext[0]:null;
+  const compatibleExternal=external&&(!source.supplier||sameSupplier(external))&&(!exactSku||!external.supplier_sku||sameSku(external));
+  const visibleLegacy=rows.some(row=>row.tenant_id===null&&((source.supplier&&sameSupplier(row)&&sameSku(row))||row.external_id===String(source.sourceId)&&(!source.supplier||sameSupplier(row))));
+  const row=visibleLegacy||ext.length>1||sku.length>1||ext.length===1&&!compatibleExternal||external&&sku.length===1&&external.id!==sku[0].id?null:external||sku[0]||null;
+  const pack=row?terms(db,row):null,termVersion=pack?digest(pack):null;
   const group=categoryChoices.get(source.category),sourceGroup=group?.label??null,sourceGroupId=group?.id??null;
   const sourcePackKnown=Number.isFinite(source.packQuantity)&&source.packQuantity>0&&typeof source.packUnit==='string';
   const samePack=sourcePackKnown&&pack?.packFactor===source.packQuantity&&pack?.baseUnit===source.packUnit;
