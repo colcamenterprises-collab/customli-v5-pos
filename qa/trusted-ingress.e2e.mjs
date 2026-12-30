@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';import net from 'node:net';import {spawn,fork} from 'node:child_process';import {once} from 'node:events';
-import {mkdtempSync,rmSync,existsSync,mkdirSync} from 'node:fs';import {tmpdir} from 'node:os';import path from 'node:path';import {randomUUID} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';import {fileURLToPath} from 'node:url';
+import {mkdtempSync,rmSync,existsSync,mkdirSync,chmodSync,renameSync,copyFileSync,writeFileSync,unlinkSync} from 'node:fs';import {tmpdir} from 'node:os';import path from 'node:path';import {randomUUID} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';import {fileURLToPath} from 'node:url';
 import {openWriterFence,schemaFingerprint} from '../gateway/durable-writer-fence.mjs';
 import {writerFenceConfig} from '../runtime-writer-admission.mjs';
 import {createCentralScopeVerifier,createTrustedIngress,verifiedScope} from '../gateway/trusted-ingress.mjs';
-import {createIsolatedTenantSupervisor} from '../gateway/isolated-tenant-supervisor.mjs';
+import {createIsolatedTenantSupervisor,runtimeInventoryDigest} from '../gateway/isolated-tenant-supervisor.mjs';
 assert.equal(!!process.env.QA_MANAGED_RUNTIME_COMMIT,!!process.env.QA_MANAGED_RUNTIME_DIGEST,'Both verified artifact pins required');
 const candidate=process.env.QA_MANAGED_RUNTIME_COMMIT||'a'.repeat(40),prefix='/v5-test/api';
 const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',r));const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -20,7 +20,7 @@ if(process.argv[2]==='supervisor'){
  }catch(e){process.send({ok:false,error:e.message})}});
 }else{
  const runtime=process.env.QA_NEW_RUNTIME;assert(runtime);
- const root=mkdtempSync(path.join(tmpdir(),'v5-trusted-ingress-')),children=[],supervisors=[];
+ const root=mkdtempSync(path.join(tmpdir(),process.env.QA_MANAGED_RUNTIME_DIGEST?'v5-protected-test-fixture-':'v5-trusted-ingress-')),children=[],supervisors=[];
  const ids=['A','B','C'].map(label=>({label,id:randomUUID(),tenantId:randomUUID(),locationId:randomUUID(),token:randomUUID()+randomUUID()}));
  const [ia,ib,ic]=ids,secret=randomUUID(),identities=new Map();
  const identity=i=>({id:i.id,email:i.label+'@fixture.example.test',displayName:i.label,mustChangeCredential:false,memberships:[{tenantId:i.tenantId,role:'Owner'}],locations:[{id:i.locationId,tenantId:i.tenantId}]});
@@ -67,8 +67,27 @@ if(process.argv[2]==='supervisor'){
    const artifact={root:runtime,commit:candidate,inventory:process.env.QA_MANAGED_RUNTIME_DIGEST};
    const registry=(key,i,ports,schema)=>({key,tenantId:i.tenantId,locationId:i.locationId,dir:cfg(i).V5_DATA_DIR,slots:ports.map((port,index)=>({key:'slot'+index,port,schema,artifact}))});
    const records=[registry('a',ia,[a1port,a2port],schemaA),registry('b',ib,[b1port,bp],schemaB)];
+   for(const rec of records)chmodSync(path.join(rec.dir,'pos.sqlite'),0o600);
+   const fakeRoot=path.join(root,'artifact-negative');mkdirSync(fakeRoot,{mode:0o700});
+   writeFileSync(path.join(fakeRoot,'CUSTOMLI_V5_SOURCE_COMMIT'),candidate,{mode:0o600});
+   const file=path.join(fakeRoot,'server.mjs');writeFileSync(file,'// disposable negative fixture',{mode:0o600});
+   const fakeArtifact={root:fakeRoot,commit:candidate,inventory:runtimeInventoryDigest(fakeRoot)};
+   const wrongGeneration=createIsolatedTenantSupervisor({sandboxRoot:root,auth:authCfg,entries:[{...records[0],slots:records[0].slots.map(s=>({...s,artifact:fakeArtifact}))}]});
+   renameSync(file,file+'.prior');copyFileSync(file+'.prior',file);chmodSync(file,0o600);unlinkSync(file+'.prior');
+   assert.equal(runtimeInventoryDigest(fakeRoot),fakeArtifact.inventory);
+   await assert.rejects(wrongGeneration.preflight('a','slot0'),/generation changed/);
+   console.log('PASS late identical-byte artifact replacement denied by inode generation proof');
    assert.throws(()=>createIsolatedTenantSupervisor({sandboxRoot:root,auth:authCfg,entries:[{...records[0],slots:records[0].slots.map(s=>({...s,artifact:{...artifact,inventory:'0'.repeat(64)}}))}]}),/artifact bytes/);
    manager=createIsolatedTenantSupervisor({sandboxRoot:root,auth:authCfg,entries:records});
+   const dbPath=path.join(records[0].dir,'pos.sqlite');
+   renameSync(dbPath,dbPath+'.prior');copyFileSync(dbPath+'.prior',dbPath);chmodSync(dbPath,0o600);
+   await assert.rejects(manager.preflight('a','slot0'),/identity changed/);
+   unlinkSync(dbPath);renameSync(dbPath+'.prior',dbPath);
+   const otherListener=http.createServer((_,res)=>res.end('{"ready":true}'));
+   await new Promise(resolve=>otherListener.listen(a1port,'127.0.0.1',resolve));
+   try{await assert.rejects(manager.start('a','slot0',ca),/Quiescent/);assert.equal(manager.state('a'),null);}
+   finally{await new Promise(resolve=>otherListener.close(resolve));}
+   console.log('PASS replaced DB inode and unrelated ready listener denied before spawn');
    assert.equal(await manager.start('a','slot0',ca),true);assert.equal(await manager.start('b','slot0',cb),true);
    assert.notEqual(manager.state('a').pid,manager.state('b').pid);
    await assert.rejects(manager.start('a','slot1',ca),/Previous managed child/);
