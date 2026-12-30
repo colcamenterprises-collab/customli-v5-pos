@@ -4,7 +4,9 @@ import {mkdtempSync,rmSync,existsSync,mkdirSync} from 'node:fs';import {tmpdir} 
 import {openWriterFence,schemaFingerprint} from '../gateway/durable-writer-fence.mjs';
 import {writerFenceConfig} from '../runtime-writer-admission.mjs';
 import {createCentralScopeVerifier,createTrustedIngress,verifiedScope} from '../gateway/trusted-ingress.mjs';
-const candidate='a'.repeat(40),prefix='/v5-test/api';
+import {createIsolatedTenantSupervisor} from '../gateway/isolated-tenant-supervisor.mjs';
+assert.equal(!!process.env.QA_MANAGED_RUNTIME_COMMIT,!!process.env.QA_MANAGED_RUNTIME_DIGEST,'Both verified artifact pins required');
+const candidate=process.env.QA_MANAGED_RUNTIME_COMMIT||'a'.repeat(40),prefix='/v5-test/api';
 const listen=s=>new Promise(r=>s.listen(0,'127.0.0.1',r));const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const until=async(fn,label)=>{for(let i=0;i<250;i++){if(await fn())return;await sleep(20)}throw Error(label)};
 const free=async()=>{const s=net.createServer();await listen(s);const p=s.address().port;await new Promise(r=>s.close(r));return p};
@@ -47,7 +49,7 @@ if(process.argv[2]==='supervisor'){
  const ok=(r,status)=>{assert.equal(r.status,status,JSON.stringify(r));return r.data};
  const snap=x=>{const d=new DatabaseSync(path.join(x.dir,'pos.sqlite'),{readOnly:true});try{return {orders:d.prepare('SELECT id,shift_id,total FROM orders ORDER BY id').all(),open:d.prepare('SELECT id FROM shifts WHERE closed_at IS NULL').all(),outbox:d.prepare('SELECT * FROM kitchen_outbox ORDER BY rowid').all(),schema:schemaFingerprint(path.join(x.dir,'pos.sqlite')),integrity:d.prepare('PRAGMA integrity_check').get().integrity_check}}finally{d.close()}};
  const order=(product,shift,k=randomUUID())=>({idempotencyKey:k,expectedShiftId:shift.id,expectedTotalMinor:product.price,items:[{productId:product.id,quantity:1}],paymentMethod:'QR'});
- let fa,fb,server;
+ let fa,fb,server,manager;
  async function kill(p){if(p.exitCode!==null||p.signalCode!==null)return;const e=once(p,'exit');p.kill('SIGKILL');await e;}
  async function ask(p,m){const response=once(p,'message');p.send(m);const [r]=await response;assert.equal(r.ok,true,r.error);return r;}
  const childSupervisor=c=>{const p=fork(fileURLToPath(import.meta.url),['supervisor',JSON.stringify(c)],{stdio:['ignore','ignore','inherit','ipc']});supervisors.push(p);return p};
@@ -60,11 +62,25 @@ if(process.argv[2]==='supervisor'){
   const schemaA=snap(a0).schema,schemaB=snap(b0).schema,schemaC=snap(c0).schema;await Promise.all([stop(a0),stop(b0),stop(c0)]);
   fa=openWriterFence(writerFenceConfig(cfg(ia)));fb=openWriterFence(writerFenceConfig(cfg(ib)));fa.acquire();fb.acquire();
   const ca=fa.reserve({candidate,expectedSchema:schemaA}),cb=fb.reserve({candidate,expectedSchema:schemaB});
-  const [a1,b1]=await Promise.all([launch(ia,a1port,fenced(ca)),launch(ib,b1port,fenced(cb))]);fa.activate(ca);fb.activate(cb);
+  let a1,b1;
+  if(process.env.QA_MANAGED_RUNTIME_DIGEST){
+   const artifact={root:runtime,commit:candidate,inventory:process.env.QA_MANAGED_RUNTIME_DIGEST};
+   const registry=(key,i,ports,schema)=>({key,tenantId:i.tenantId,locationId:i.locationId,dir:cfg(i).V5_DATA_DIR,slots:ports.map((port,index)=>({key:'slot'+index,port,schema,artifact}))});
+   const records=[registry('a',ia,[a1port,a2port],schemaA),registry('b',ib,[b1port,bp],schemaB)];
+   assert.throws(()=>createIsolatedTenantSupervisor({sandboxRoot:root,auth:authCfg,entries:[{...records[0],slots:records[0].slots.map(s=>({...s,artifact:{...artifact,inventory:'0'.repeat(64)}}))}]}),/artifact bytes/);
+   manager=createIsolatedTenantSupervisor({sandboxRoot:root,auth:authCfg,entries:records});
+   assert.equal(await manager.start('a','slot0',ca),true);assert.equal(await manager.start('b','slot0',cb),true);
+   assert.notEqual(manager.state('a').pid,manager.state('b').pid);
+   await assert.rejects(manager.start('a','slot1',ca),/Previous managed child/);
+   await assert.rejects(manager.preflight('a','unknown'),/Unknown fixed/);
+   a1={i:ia,dir:cfg(ia).V5_DATA_DIR,api:manager.target('a','slot0')};b1={i:ib,dir:cfg(ib).V5_DATA_DIR,api:manager.target('b','slot0')};
+   console.log('PASS exact artifact pin and registry: two actual managed fenced children, wrong digest and overlap rejected');
+  }else{[a1,b1]=await Promise.all([launch(ia,a1port,fenced(ca)),launch(ib,b1port,fenced(cb))]);}
+  fa.activate(ca);fb.activate(cb);
   const entries=[{tenantId:ia.tenantId,locationId:ia.locationId,key:'a',fence:fa,epoch:ca.epoch,target:a1.api,targets:[a1.api,target(a2port)]},{tenantId:ib.tenantId,locationId:ib.locationId,key:'b',fence:fb,epoch:cb.epoch,target:b1.api,targets:[b1.api]}];
   assert.throws(()=>createTrustedIngress([...entries,{...entries[1],key:'dup'}],{verify:verifier}),/distinct|Duplicate/);
   assert.throws(()=>createTrustedIngress([{...entries[0],target:'http://example.com/v5-test/api'}],{verify:verifier}),/loopback/);
-  const gateway=createTrustedIngress(entries,{verify:verifier,maxQueue:2,waitMs:1800,bodyWaitMs:1000});server=http.createServer(gateway.handler);await listen(server);const base='http://127.0.0.1:'+server.address().port+prefix;
+  const gateway=createTrustedIngress(entries,{verify:verifier,maxQueue:2,waitMs:manager?7000:1800,bodyWaitMs:manager?8000:1000});server=http.createServer(gateway.handler);await listen(server);const base='http://127.0.0.1:'+server.address().port+prefix;
   assert.equal(ok(await req(base,ia,'/shift'),200).shift.id,sa.id);assert.equal(ok(await req(base,ib,'/shift'),200).shift.id,sb.id);
   assert.equal((await req(base,null,'/shift')).status,401);assert.equal((await req(base,token(),'/shift')).status,401);
   for(const t of [multi,pending,denied,revoked,ambiguousGrant])assert.equal((await req(base,t,'/shift','GET',undefined,{'X-Customli-Location':ia.locationId})).status,403);
@@ -78,7 +94,12 @@ if(process.argv[2]==='supervisor'){
   const pendingOrder=order(pa,sa),raw=JSON.stringify(pendingOrder);let partial;
   const oldResult=new Promise((resolve,reject)=>{partial=http.request(base+'/orders',{method:'POST',headers:{Authorization:'Bearer '+ia.token,'Content-Type':'application/json','Content-Length':Buffer.byteLength(raw)}},res=>{let s='';res.on('data',d=>s+=d);res.on('end',()=>resolve({status:res.statusCode,data:JSON.parse(s)}))});partial.on('error',reject);partial.write(raw.slice(0,-1))});
   await until(()=>gateway.state('a').active===1,'Old partial order not admitted');let a2;
-  const switching=gateway.handoff('a',{preflight:async()=>({target:target(a2port),candidate,expectedSchema:schemaA}),stopOld:async()=>{await stop(a1);return true},startNew:async reservation=>{a2=await launch(ia,a2port,fenced(reservation));return true}});
+  const oldPid=manager?.state('a').pid,bPid=manager?.state('b').pid;
+  const switching=gateway.handoff('a',{preflight:async()=>manager?manager.preflight('a','slot1'):({target:target(a2port),candidate,expectedSchema:schemaA}),
+    stopOld:async()=>manager?manager.stop('a'):(await stop(a1),true),
+    startNew:async reservation=>{if(manager){assert.equal(manager.state('a'),null);assert.equal(await manager.start('a','slot1',reservation),true);a2={i:ia,dir:cfg(ia).V5_DATA_DIR,api:manager.target('a','slot1')};assert.notEqual(manager.state('a').pid,oldPid);assert.equal(manager.state('b').pid,bPid);}else a2=await launch(ia,a2port,fenced(reservation));return true}});
+
+  if(manager){assert.equal(gateway.state('a').phase,'active');assert.equal(ok(await req(base,ib,'/shift'),200).shift.id,sb.id);console.log('PASS other tenant read succeeds while asynchronous artifact preflight runs');}
   await until(()=>gateway.state('a').phase==='draining','No drain');
   const replay=req(base,ia,'/orders','POST',pendingOrder),freshOrder=order(pa,sa),fresh=req(base,reauth,'/orders','POST',freshOrder);
   await until(()=>gateway.state('a').queued===2,'Expected queue');
@@ -105,5 +126,5 @@ if(process.argv[2]==='supervisor'){
   const first=await ask(sup,{op:'serve',credential,activate:true});assert.equal(first.phase,'active');assert.equal(ok(await req(first.url,ic,'/shift'),200).shift.id,sc.id);
   const last=snap(c1);await kill(sup);const next=childSupervisor(supervisorCfg);const reopened=await ask(next,{op:'serve',credential,activate:false});assert.equal(reopened.phase,'held');assert.equal((await req(reopened.url,ic,'/orders','POST',order(pc,sc))).status,503);assert.equal((await req(c1.api,ic,'/shift')).status,503);assert.deepEqual(snap(c1),last);
   console.log('PASS actual SIGKILL supervisor/restart with surviving backend: durable held route, direct backend stale admission503, no financial change');
- }finally{for(const p of supervisors)await kill(p);await Promise.all(children.map(stop));fa?.close();fb?.close();if(server){server.closeAllConnections();await new Promise(r=>server.close(r))}await new Promise(r=>auth.close(r));rmSync(root,{recursive:true,force:true})}
+ }finally{if(manager){assert.equal(await manager.stop('a'),true);assert.equal(await manager.stop('b'),true);}for(const p of supervisors)await kill(p);await Promise.all(children.map(stop));fa?.close();fb?.close();if(server){server.closeAllConnections();await new Promise(r=>server.close(r))}await new Promise(r=>auth.close(r));rmSync(root,{recursive:true,force:true})}
 }
