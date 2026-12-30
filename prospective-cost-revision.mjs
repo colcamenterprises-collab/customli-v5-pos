@@ -26,33 +26,8 @@ function identity(db,recipe,recorded){
  return {hash:digest([recipe.id,recipe.updated_at,recipe.yield_quantity,recipe.yield_unit,recipe.waste_percent,recipe.packaging_cost_minor,rows]),rows};
 }
 function view(row){return row?{id:row.id,revision:row.revision,recipeId:row.recipe_id,approvedAt:row.approved_at,actorId:row.actor_id,reason:row.reason,batchCostMinor:row.batch_cost_minor,perServeCostMinor:row.per_serve_cost_minor,recipeFingerprint:row.recipe_fingerprint,lines:parse(row.lines_json)}:null;}
-export function approveProspectiveCost({db,user,env=process.env,body,clock=Date.now}){
- if(!enabled(env))fail(409,'Prospective cost revisions are not enabled.');
- if(user?.role!=='Owner'||user.device||!txt(user.id,128))fail(403,'Owner Dashboard access required.');
- const s=scopeOf(env),b=body||{};
- if(Object.keys(b).some(k=>!['recipeId','selections','fingerprint','expectedRevision','confirm','reason','packEvidence'].includes(k))||b.confirm!==true||!txt(b.reason,500)||!Number.isSafeInteger(b.expectedRevision)||b.expectedRevision<0||typeof b.fingerprint!=='string'||!Array.isArray(b.packEvidence)||b.packEvidence.length>150||new Set(b.packEvidence.map(x=>x?.lineId)).size!==b.packEvidence.length)fail(400,'Explicit approval, revision, reason and exact pack evidence are required.');
- db.exec('BEGIN IMMEDIATE');
- try{
-  const preview=prospectiveRecipePreview({db,user,...s,recipeId:b.recipeId,selections:b.selections,clock});
-  if(preview.status!=='available'||preview.fingerprint!==b.fingerprint||!minor(preview.prospectiveBatchCostMinor)||!minor(preview.prospectiveCostPerServeMinor))fail(409,'Recipe or purchase evidence changed or is incomplete. Recalculate preview.');
-  const prior=current(db,s,b.recipeId);
-  if((prior?.revision??0)!==b.expectedRevision)fail(409,'Cost revision changed. Reload before approval.');
-  const recipe=db.prepare('SELECT * FROM food_recipes WHERE id=?').get(b.recipeId),recorded=costRecipe(db,recipe),id=identity(db,recipe,recorded);
-  if(b.packEvidence.length!==preview.lines.length)fail(400,'Confirm every recipe line pack and supplier SKU.');
-  const lines=preview.lines.map(l=>{
-   const e=b.packEvidence.find(x=>x?.lineId===l.lineId),cur=id.rows.find(x=>x.lineId===l.lineId),item=cur?.item;
-   if(l.candidates[0]?.receivedAt!==l.evidence.receivedAt)fail(409,'A newer qualifying purchase receipt exists. Reload the current cost evidence.');
-   if(!e||Object.keys(e).some(k=>!['lineId','supplierSku','packQuantityBase','packCount','invoiceReference'].includes(k))||!txt(e.supplierSku,120)||!txt(e.invoiceReference,200)||!positive(e.packQuantityBase)||!Number.isSafeInteger(e.packCount)||e.packCount<=0||!item||item.active!==1||item.supplier_sku!==e.supplierSku||item.supplier_id!==l.evidence.supplierId||item.currency!==preview.currency||item.base_unit!==l.baseUnit||Math.abs(purchasePackBase(item)-e.packQuantityBase)>1e-6||Math.abs(e.packCount*e.packQuantityBase-l.evidence.purchaseQuantityBase)>1e-6)fail(409,'Correct the canonical supplier SKU and measured purchasing pack before cost approval.');
-   const observed=db.prepare('SELECT pack_cost_minor FROM food_ingredients WHERE id=?').get(l.ingredientId)?.pack_cost_minor;if(!minor(observed))fail(409,'Current catalogue price requires review before approval.');
-   return {...l,evidence:{...l.evidence,cataloguePackCostMinorAtApproval:observed,confirmedSupplierSku:e.supplierSku,confirmedPackQuantityBase:e.packQuantityBase,confirmedPackCount:e.packCount,ownerInvoiceReference:e.invoiceReference,source:'owner_attested_recorded_receipt'},candidates:undefined};
-  });
-  const priceByItem=new Map();for(const l of lines){const prev=priceByItem.get(l.ingredientId);if(prev!==undefined&&Math.abs(prev-l.evidence.unitCostMinor)>1e-9)fail(409,'One ingredient has conflicting approved receipt prices. Choose a consistent cost source.');priceByItem.set(l.ingredientId,l.evidence.unitCostMinor);}
-  initialize(db);const newId=randomUUID(),at=new Date(clock()).toISOString();
-  db.prepare('INSERT INTO verified_recipe_cost_revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(newId,s.tenantId,s.locationId,b.recipeId,b.expectedRevision+1,id.hash,preview.fingerprint,user.id,at,b.reason,preview.prospectiveBatchCostMinor,preview.prospectiveCostPerServeMinor,JSON.stringify(lines));
-  const approved=current(db,s,b.recipeId);db.exec('COMMIT');return view(approved);
- }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
-}
-// Checkout only; no previous snapshot changes. A stale revision cannot silently reprice.
+// Keep exact read/sale scope and frozen approved-cost application; no new approvals on fallback.
+export function approveProspectiveCost(){fail(503,'Prospective cost approval writes are held on the compatibility fallback.');}
 function receiptStillMatches(db,s,a){
  const e=a.evidence;
  const rows=db.prepare(`SELECT r.id,r.line_id,r.usable_base,r.rejected_base,r.received_at,l.item_id,l.supplier_id,l.purchased_base,l.received_base,l.rejected_base AS line_rejected,l.total_price_minor,p.id purchase_id,p.purchased_at,p.status,ra.next_json receipt_proof,pa.next_json purchase_proof

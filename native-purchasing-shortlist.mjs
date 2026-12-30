@@ -67,7 +67,7 @@ function terms(db,row){
 function stockPolicy(db,s,id){return db.prepare('SELECT * FROM stock_item_policies WHERE tenant_id=? AND location_id=? AND item_id=?').get(s.tenant,s.location,id)||null;}
 function snapshot(db,s,id){const row=db.prepare('SELECT id,category_id,updated_at FROM food_ingredients WHERE id=?').get(id);return {itemId:id,categoryId:row.category_id??null,updatedAt:row.updated_at,policy:stockPolicy(db,s,id)};}
 function categoryList(db,s){return db.prepare('SELECT id,label,sort_order AS sortOrder FROM stock_requisition_categories WHERE tenant_id=? AND location_id=? ORDER BY sort_order,label COLLATE NOCASE,id').all(s.tenant,s.location);}
-function createCategory(db,user,s,body){if(!keys(body,['label','confirm','sortOrder'])||body.confirm!==true||body.sortOrder!==undefined&&(!Number.isSafeInteger(body.sortOrder)||body.sortOrder<0||body.sortOrder>100000)||typeof body.label!=='string'||body.label.length<1||body.label.length>120||body.label.trim()!==body.label||/[\u0000-\u001f\u007f]/.test(body.label))fail(400,'Explicitly confirm an exact category label.');const key=body.label.normalize('NFKC').toLocaleLowerCase('en-US');if(!key.trim())fail(400,'Enter a category label.');db.exec('BEGIN IMMEDIATE');try{if(db.prepare('SELECT id FROM stock_requisition_categories WHERE tenant_id=? AND location_id=? AND label_key=?').get(s.tenant,s.location,key))fail(409,'This purchasing group already exists.');const id=randomUUID(),sortOrder=body.sortOrder??Math.min(100000,db.prepare('SELECT COALESCE(MAX(sort_order),-1)+1 n FROM stock_requisition_categories WHERE tenant_id=? AND location_id=?').get(s.tenant,s.location).n);db.prepare('INSERT INTO stock_requisition_categories VALUES(?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,body.label,key,sortOrder,user.id,new Date().toISOString());db.exec('COMMIT');return {category:{id,label:body.label,sortOrder}};}catch(e){db.exec('ROLLBACK');throw e;}}
+function createCategory(){fail(503,'Purchasing shortlist writes are held on the compatibility fallback.');}
 function buildPlan(db,user,s,input,{env=process.env,sourceBytes}={}){
  authorize(db,user,s,env);
  if(!input||!Array.isArray(input.approvedCurrentTerms)||input.approvedCurrentTerms.length>68||input.approvedCurrentTerms.some(row=>!keys(row,['itemId','termVersion']))||!Array.isArray(input.unresolvedSourceIds)||input.unresolvedSourceIds.length>68||new Set(input.unresolvedSourceIds).size!==input.unresolvedSourceIds.length||input.unresolvedSourceIds.some(id=>!Number.isSafeInteger(id)||id<1))fail(400,'Provide the exact reviewed current terms and acknowledged holds.');
@@ -109,56 +109,17 @@ function assertNoPendingClose(db,s){
 function writeAudit(db,user,s,action,plan,prior,next,reason,id=randomUUID()){
  db.prepare('INSERT INTO native_purchasing_shortlist_audit VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,s.tenant,s.location,user.id,action,plan.planVersion,plan.sourceVersion,JSON.stringify(prior),JSON.stringify(next),reason,new Date().toISOString());return id;
 }
-export function applyNativePurchasingShortlist(db,user,s,input,options={}){
- confirmInput(input);if(db.prepare('PRAGMA foreign_keys').get().foreign_keys!==1)fail(503,'Foreign-key enforcement is required.');
- db.exec('BEGIN IMMEDIATE');try{
-  const plan=buildPlan(db,user,s,input,options);
-  assertNoPendingClose(db,s);
-  if(plan.planVersion!==input.expectedPlanVersion||!plan.holdsAcknowledged||!plan.orderableCount)fail(409,'The plan changed or has unacknowledged holds.');
-  const now=new Date().toISOString(),prior=[],next=[],priorState=state(db,s),auditId=randomUUID();
-  for(const change of plan.changes){
-   // Existing policy is updated only for requisition eligibility. No physical count,
-   // frequency, count unit, tolerance, storage, PAR, ingredient category, price or recipe is changed.
-   if((change.previous.policy?.requisition_enabled??1)===Number(change.orderable)&&!change.groupChange)continue;
-   prior.push(change.previous);
-   if(change.previous.policy)db.prepare('UPDATE stock_item_policies SET requisition_enabled=?,requisition_category_id=?,updated_at=? WHERE tenant_id=? AND location_id=? AND item_id=?').run(Number(change.orderable),change.requisitionCategoryId,now,s.tenant,s.location,change.itemId);
-   else {const unit=db.prepare('SELECT base_unit FROM food_ingredients WHERE id=?').get(change.itemId).base_unit;db.prepare('INSERT INTO stock_item_policies(tenant_id,location_id,item_id,requisition_enabled,requisition_category_id,count_unit,updated_at) VALUES(?,?,?,?,?,?,?)').run(s.tenant,s.location,change.itemId,Number(change.orderable),change.requisitionCategoryId,unit,now);}
-   next.push(snapshot(db,s,change.itemId));
-  }
-  if(db.prepare('PRAGMA foreign_key_check').all().length)fail(409,'Database relationship validation failed.');
-  const eligible=plan.mappings.filter(row=>row.status==='orderable').map(row=>({itemId:row.itemId,termVersion:row.termVersion,group:row.sourceGroup,groupId:row.sourceGroupId}));
-  db.prepare('INSERT INTO native_purchasing_shortlist_state VALUES(?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id) DO UPDATE SET source_version=excluded.source_version,plan_version=excluded.plan_version,audit_id=excluded.audit_id,eligible_json=excluded.eligible_json,updated_at=excluded.updated_at').run(s.tenant,s.location,plan.sourceVersion,plan.planVersion,auditId,JSON.stringify(eligible),now);
-  writeAudit(db,user,s,'apply',plan,{items:prior,state:priorState},{items:next,state:state(db,s)},input.reason,auditId);db.exec('COMMIT');return {status:'applied',auditId,planVersion:plan.planVersion,orderableCount:plan.orderableCount,heldSources:plan.heldSources,changedCount:next.length};
- }catch(e){db.exec('ROLLBACK');throw e;}
-}
-export function rollbackNativePurchasingShortlist(db,user,s,input,{env=process.env}={}){
- confirmInput(input);if(!uuid(input.auditId)||db.prepare('PRAGMA foreign_keys').get().foreign_keys!==1)fail(400,'Exact audit and foreign-key verification required.');
- db.exec('BEGIN IMMEDIATE');try{
-  authorize(db,user,s,env);
-  assertNoPendingClose(db,s);
-  const row=db.prepare("SELECT * FROM native_purchasing_shortlist_audit WHERE id=? AND tenant_id=? AND location_id=? AND action='apply'").get(input.auditId,s.tenant,s.location);
-  if(!row||row.plan_version!==input.expectedPlanVersion)fail(409,'Exact applied plan unavailable.');
-  const old=JSON.parse(row.prior_json),newer=JSON.parse(row.next_json),prior=old.items,next=newer.items;
-  if(!Array.isArray(prior)||!Array.isArray(next)||digest(state(db,s))!==digest(newer.state)||newer.state?.audit_id!==input.auditId)fail(409,'The current shortlist no longer matches this audit.');
-  if(prior.length!==next.length||next.some((item,i)=>item.itemId!==prior[i].itemId||digest(snapshot(db,s,item.itemId))!==digest(item)))fail(409,'Later policy or category changes require manual reconciliation.');
-  for(const previous of prior){
-   if(previous.policy){const columns=Object.keys(previous.policy),updates=columns.filter(c=>!['tenant_id','location_id','item_id'].includes(c));db.prepare('UPDATE stock_item_policies SET '+updates.map(c=>c+'=?').join(',')+' WHERE tenant_id=? AND location_id=? AND item_id=?').run(...updates.map(c=>previous.policy[c]),s.tenant,s.location,previous.itemId);}
-   else db.prepare('DELETE FROM stock_item_policies WHERE tenant_id=? AND location_id=? AND item_id=?').run(s.tenant,s.location,previous.itemId);
-  }
-  if(db.prepare('PRAGMA foreign_key_check').all().length)fail(409,'Database relationship validation failed.');
-  if(old.state)db.prepare('UPDATE native_purchasing_shortlist_state SET source_version=?,plan_version=?,audit_id=?,eligible_json=?,updated_at=? WHERE tenant_id=? AND location_id=?').run(old.state.source_version,old.state.plan_version,old.state.audit_id,old.state.eligible_json,old.state.updated_at,s.tenant,s.location);
-  else db.prepare('DELETE FROM native_purchasing_shortlist_state WHERE tenant_id=? AND location_id=?').run(s.tenant,s.location);
-  const auditId=writeAudit(db,user,s,'rollback',{planVersion:row.plan_version,sourceVersion:row.source_version},newer,old,input.reason);db.exec('COMMIT');return {status:'rolled_back',auditId};
- }catch(e){db.exec('ROLLBACK');throw e;}
-}
-
+// Compatibility fallback deliberately retains query/preview/eligibility semantics and denies configuration writes.
+export function applyNativePurchasingShortlist(){fail(503,'Purchasing shortlist writes are held on the compatibility fallback.');}
+export function rollbackNativePurchasingShortlist(){fail(503,'Purchasing shortlist writes are held on the compatibility fallback.');}
 export function handleNativePurchasingShortlist(db,user,s,action,method,body,{env=process.env,readSource=readPinnedSource}={}){
  authorize(db,user,s,env);
+ if(method==='POST'&&['categories','apply','revert'].includes(action))fail(503,'Purchasing shortlist writes are held on the compatibility fallback.');
  if(action==='categories'){if(method==='GET')return {categories:categoryList(db,s)};if(method==='POST'){const pinned=config(s,env);if(!pinned)fail(503,'Exact purchasing shortlist source is not configured.');let bytes;try{bytes=readSource(pinned.dataDir)}catch{fail(503,'The pinned purchasing source is unavailable.');}sourceManifest(bytes,pinned.sourceVersion,s);return createCategory(db,user,s,body);}fail(405,'This purchasing category action is unavailable.');}
  if(action==='status'&&method==='GET'){
   const current=nativePurchasingShortlist(db,s);let pinned=null;
   try{pinned=config(s,env)}catch{}
-  return {configured:!!pinned,active:current.active,sourceVersion:current.stored?.source_version??pinned?.sourceVersion??null,planVersion:current.stored?.plan_version??null,auditId:current.stored?.audit_id??null,approvedCount:current.approvedCount??0,orderableCount:current.eligible.size};
+  return {configured:!!pinned,writeEnabled:false,active:current.active,sourceVersion:current.stored?.source_version??pinned?.sourceVersion??null,planVersion:current.stored?.plan_version??null,auditId:current.stored?.audit_id??null,approvedCount:current.approvedCount??0,orderableCount:current.eligible.size};
  }
  if(action==='revert'&&method==='POST'){
   if(!keys(body,['auditId','expectedPlanVersion','confirm','confirmNoLocalDrafts','reason']))fail(400,'Invalid rollback request.');

@@ -62,10 +62,8 @@ function projection(db,s){
  const categories=source.categories.map(row=>({categoryId:row.id,name:row.name,active:row.active===1,visible:policy.categories.get(row.id)!==false,currentVisible:current?current.categories.get(row.id)!==false:null}));
  return {revision:policy.revision,effectiveAfter:policy.effectiveAt,appliesTo:'future-shifts',currentShift:current?{id:openRows[0].id,openedAt:openRows[0].opened_at,revision:current.revision}:null,membershipChanged:!!stored&&digest(source.membership)!==digest([...policy.membership]),categories,items:source.rows.map(row=>({itemId:row.id,categoryId:row.category_id??null,itemVisible:policy.items.get(row.id)!==false,categoryVisible:!row.category_id||policy.categories.get(row.category_id)!==false,effectiveVisible:dailyFormItemVisible(policy,row.id),pendingEffectiveVisible:dailyFormItemVisible(nextPolicy,row.id),savedCategoryId:policy.membership.get(row.id)??null,currentVisible:current?dailyFormItemVisible(current,row.id):null}))};
 }
-function writesEnabled(db,s,env){
- if(!/^[A-Za-z0-9_-]{1,128}$/.test(s.tenant)||!/^[A-Za-z0-9_-]{1,128}$/.test(s.location)||env.V5_DAILY_FORM_VISIBILITY_SCOPE!==s.tenant+'/'+s.location)return false;
- const markers=db.prepare('SELECT tenant_id,location_id FROM stock_settings LIMIT 2').all();return markers.length===1&&markers[0].tenant_id===s.tenant&&markers[0].location_id===s.location;
-}
+// Compatibility fallback: committed visibility revisions are still enforced, but no new revisions can be written.
+function writesEnabled(){return false;}
 export function handleDailyFormVisibility(db,user,s,method,body,{env=process.env,clock=()=>new Date()}={}){
  authorize(db,user,s,env);
  if(method==='GET')return {...projection(db,s),writeEnabled:writesEnabled(db,s,env)};
