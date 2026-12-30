@@ -32,6 +32,7 @@ jobs:
         with:
           ref: efe7ac6355f71e700003ecefffec9e05dc8af336
           path: fallback
+          fetch-depth: 2 # Exact parent must exist for the fail-closed ancestry check.
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
