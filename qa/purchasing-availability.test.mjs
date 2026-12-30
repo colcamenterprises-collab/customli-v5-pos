@@ -35,7 +35,7 @@ test('owner toggles only availability; linked recipe, modifier cost, historical 
   assert.deepEqual(purchasing('/purchasing/items','GET').body.items.map(x=>[x.id,x.active]).sort(),[['ingredient-a',0],['ingredient-b',1]]);assert.deepEqual(stock('/stock-control/items').body.items.map(x=>x.id),['ingredient-b']);
   const req=stock('/stock-control/requisitions','POST',{shiftId:'shift',countId:'count',idempotencyKey:'fixture'});assert.equal(req.status,201);const detail=stock('/stock-control/requisitions/'+req.body.id);assert.deepEqual(detail.body.items.map(x=>x.item_id),['ingredient-b']);assert.equal(stock('/stock-control/requisitions/'+req.body.id+'/items','PUT',{items:[{itemId:'ingredient-a',quantity:1,unit:'purchase'}]}).status,404);assert.deepEqual(stock('/stock-control/requisitions/'+req.body.id).body.items.map(x=>x.item_id),['ingredient-b']);
   const on=purchasing('/purchasing/items/ingredient-a','PATCH',owner,{active:true});assert.equal(on.status,200);assert.equal(on.body.item.active,1);assert.equal(stock('/stock-control/items').body.items.length,2);assert.equal(db.prepare('SELECT count(*) n FROM purchasing_price_history').get().n,1);// Exercise tenant-owned rows and NULL legacy rows in a tenant-aware schema. The status-only route may not mutate a foreign row even when the owner submits its ID.
-  db.exec("ALTER TABLE food_ingredients ADD COLUMN tenant_id TEXT;UPDATE food_ingredients SET tenant_id='tenant-a' WHERE id='ingredient-a'");mk('ingredient-foreign','Foreign item');db.exec("UPDATE food_ingredients SET tenant_id='tenant-b' WHERE id='ingredient-foreign'");
+  db.exec("UPDATE food_ingredients SET tenant_id='tenant-a' WHERE id='ingredient-a'");mk('ingredient-foreign','Foreign item');db.exec("UPDATE food_ingredients SET tenant_id='tenant-b' WHERE id='ingredient-foreign'");
   const mixedPrior=JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all());
   assert.equal(purchasing('/purchasing/items/ingredient-foreign','PATCH',owner,{active:false}).status,403);
   assert.equal(purchasing('/purchasing/items/ingredient-b','PATCH',owner,{active:false}).status,403,'mixed catalogue fails closed before any local or foreign edit');
@@ -49,9 +49,14 @@ test('owner toggles only availability; linked recipe, modifier cost, historical 
   process.env.PLATFORM_TENANT_ID='tenant-a';
   assert.equal(purchasing('/purchasing/items/ingredient-b','PATCH',owner,{active:false}).status,200,'NULL legacy belongs to configured process tenant');
   delete process.env.PLATFORM_TENANT_ID;
-  assert.equal(purchasing('/purchasing/items/ingredient-b','PATCH',owner,{active:true}).status,404,'NULL legacy is not implicitly visible without matching process tenant');
-  assert.equal(purchasing('/purchasing/items/ingredient-a','PATCH',owner,{active:false}).status,200,'explicit tenant row still works in an exact catalogue');
-  assert.equal(purchasing('/purchasing/items/ingredient-foreign','PATCH',owner,{active:false}).status,404,'foreign missing exact row never allowed');
+  const unboundPrior=JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all());
+  assert.equal(purchasing('/purchasing/items/ingredient-b','PATCH',owner,{active:true}).status,403,'NULL legacy is not available to an unbound scoped process');
+  assert.equal(purchasing('/purchasing/items/ingredient-a','PATCH',owner,{active:false}).status,403,'explicit tenant row also requires configured tenant ownership');
+  assert.equal(purchasing('/purchasing/items/ingredient-foreign','PATCH',owner,{active:false}).status,403,'unbound process denied before lookup');
+  assert.equal(JSON.stringify(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all()),unboundPrior);
+  process.env.PLATFORM_TENANT_ID='tenant-a';
+  assert.equal(purchasing('/purchasing/items/ingredient-a','PATCH',owner,{active:false}).status,200,'configured exact tenant can edit owned row');
+  assert.equal(purchasing('/purchasing/items/ingredient-foreign','PATCH',owner,{active:false}).status,404,'configured exact tenant cannot edit missing foreign row');
   process.env.PLATFORM_TENANT_ID='tenant-a';assert.equal(db.prepare("SELECT active FROM food_ingredients WHERE id='ingredient-foreign'").get(),undefined);assert.equal(db.prepare('SELECT count(*) n FROM purchasing_price_history').get().n,1);assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
  }finally{db.close();if(oldTenant===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=oldTenant;if(oldLocation===undefined)delete process.env.PLATFORM_LOCATION_ID;else process.env.PLATFORM_LOCATION_ID=oldLocation}
 });
