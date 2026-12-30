@@ -8,6 +8,7 @@ import path from 'node:path';
 import {schemaFingerprintConnection} from '../schema-fingerprint.mjs';
 import {installDailyCloseOwnerAuditGuards} from '../daily-close-owner.mjs';
 import {STOCK_EXPAND_V1,readStockExpandApproval,installFixedStockExpansionV1,verifyDedicatedStockScope} from './stock-expand-v1.mjs';
+import {verifyFixtureDatabaseAcl,requireFixtureWriterProof,requireFixtureQuiescence} from './protected-test-preflight.mjs';
 const boot=()=>readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
 export function identity(pid=process.pid){
  if(!Number.isSafeInteger(pid)||pid<1)throw Error('Invalid PID');
@@ -42,7 +43,7 @@ export function openWriterFence({root,metadata,database,tenant}){
   // Never auto-resume an uncertain route on supervisor process replacement.
   acquire(){return tx(s=>{if(s.owner&&live(s.owner)&&!same(s.owner,me))die('Another live supervisor owns tenant');if(!same(s.owner,me)){s.owner=me;s.phase='held';s.reason='supervisor acquisition requires explicit review';}return s.epoch;});},
   // Called only after owner intentionally reviews state and proves tracked old writer exited.
-  reserve({candidate,expectedSchema}){return tx(s=>{own(s);phase(s,'held');if(s.actor&&live(s.actor))die('Previous writer is still alive');if(s.migration?.state==='prepared'||s.stockExpansion?.state==='prepared')die('Protected migration recovery required');if(s.stockExpansion?.state==='complete'&&(![STOCK_EXPAND_V1.candidate,STOCK_EXPAND_V1.fallback].includes(candidate)||expectedSchema!==STOCK_EXPAND_V1.after))die('Stock expansion requires the exact semantic candidate or compatible fallback');if(typeof candidate!=='string'||!/^[0-9a-f]{40}$/.test(candidate)||typeof expectedSchema!=='string'||!/^[0-9a-f]{64}$/.test(expectedSchema))die('Invalid candidate/schema pin');if(schemaFingerprint(database)!==expectedSchema)die('Business schema incompatible');s.epoch++;s.actor=null;s.token=randomUUID();s.candidate=candidate;s.schema=expectedSchema;s.phase='starting';s.reason='intent durable; child must claim before opening database';return {epoch:s.epoch,token:s.token};});},
+  reserve({candidate,expectedSchema}){return tx(s=>{own(s);phase(s,'held');if(s.actor&&live(s.actor))die('Previous writer is still alive');if(s.migration?.state==='prepared'||s.stockExpansion?.state==='prepared')die('Protected migration recovery required');if(s.legacyAdoption&&s.stockExpansion?.state!=='complete')die('Initial legacy adoption requires completed protected stock expansion');if(s.stockExpansion?.state==='complete'&&(![STOCK_EXPAND_V1.candidate,STOCK_EXPAND_V1.fallback].includes(candidate)||expectedSchema!==STOCK_EXPAND_V1.after))die('Stock expansion requires the exact semantic candidate or compatible fallback');if(typeof candidate!=='string'||!/^[0-9a-f]{40}$/.test(candidate)||typeof expectedSchema!=='string'||!/^[0-9a-f]{64}$/.test(expectedSchema))die('Invalid candidate/schema pin');if(schemaFingerprint(database)!==expectedSchema)die('Business schema incompatible');s.epoch++;s.actor=null;s.token=randomUUID();s.candidate=candidate;s.schema=expectedSchema;s.phase='starting';s.reason='intent durable; child must claim before opening database';return {epoch:s.epoch,token:s.token};});},
   // Child calls before DB or workers open. Reservation cannot be reused.
   claim({epoch,token,candidate}){return tx(s=>{phase(s,'starting');if(s.epoch!==epoch||s.token!==token||s.candidate!==candidate||s.actor||!live(s.owner)||schemaFingerprint(database)!==s.schema)die('Invalid or already claimed writer admission');s.actor=me;s.reason='child claimed; awaiting readiness';});},
   openClaimed({epoch,token},fn){return tx(s=>{actor(s,epoch,token);phase(s,'starting');if(schemaFingerprint(database)!==s.schema)die('Business schema incompatible');return fn();});},
@@ -53,14 +54,52 @@ export function openWriterFence({root,metadata,database,tenant}){
   // Routing callers must revalidate authority, not rely on a cached snapshot.
   canAdmit({epoch}){const s=read();return s.phase==='active'&&s.epoch===epoch&&same(s.owner,me)&&live(s.owner)&&live(s.actor)&&owns(s.actor,dbId)&&schemaFingerprint(database)===s.schema;},
   beginDrain({epoch}){return tx(s=>{own(s);phase(s,'active');if(s.epoch!==epoch)die('Stale drain epoch');s.phase='draining';s.reason='new worker admission blocked; drain and stop process';});},
-  confirmStopped({epoch}){return tx(s=>{own(s);if(!['draining','held','starting','ready'].includes(s.phase)||s.epoch!==epoch)die('No matching stop intent');if(s.actor&&live(s.actor))die('Writer exit not verified');s.phase='held';s.token=null;s.reason='tracked writer exited; explicit reserve required';});},
+  confirmStopped({epoch}){return tx(s=>{own(s);if(s.legacyAdoption?.state==='recorded')die('Initial legacy adoption requires exclusive exit proof');if(!['draining','held','starting','ready'].includes(s.phase)||s.epoch!==epoch)die('No matching stop intent');if(s.actor&&live(s.actor))die('Writer exit not verified');s.phase='held';s.token=null;s.reason='tracked writer exited; explicit reserve required';});},
+
+  // Initial adoption is deliberately disposable-only. The old POS cannot
+  // claim a cooperative fence, so record its actual OS writer before exit.
+  // This never signals a process or creates a production approval.
+  beginLegacyStockAdoptionV1({tenantId,location,actor:observed,port,expectedCwd}){
+   const spec=STOCK_EXPAND_V1;
+   if(![tenantId,location].every(x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,100}$/.test(x))||createHash('sha256').update(JSON.stringify([tenantId,location])).digest('hex').slice(0,40)!==tenant)die('Exact initial tenant/location must match fence');
+   const acl=verifyFixtureDatabaseAcl({root,databasePath:path.relative(root,database),serviceUid:process.getuid(),serviceGid:process.getgid()});
+   if(acl.inode!==dbId||!observed||!live(observed)||typeof expectedCwd!=='string'||!path.isAbsolute(expectedCwd)||realpathSync(expectedCwd)!==expectedCwd)die('Exact live old actor and canonical runtime required');
+   // Fixed retained fcdd entry/marker pins; no arbitrary executable or source.
+   const verifyFile=(name,expected)=>{const file=path.join(expectedCwd,name),descriptor=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);try{const st=fstatSync(descriptor,{bigint:true});if(!st.isFile()||st.nlink!==1n||st.uid!==0n||(st.mode&0o022n)||fileId(file)!==String(st.dev)+':'+String(st.ino)||createHash('sha256').update(readFileSync(descriptor)).digest('hex')!==expected)die('Exact retained old source pin required');const after=fstatSync(descriptor,{bigint:true});if(after.ino!==st.ino||after.mtimeNs!==st.mtimeNs||after.ctimeNs!==st.ctimeNs)die('Old source changed during verification');}finally{closeSync(descriptor);}};
+   verifyFile('server.mjs','e27493576f440586671191842e05efea7c7008e88d9a7610c7a7891e17a7462f');
+   verifyFile('CUSTOMLI_V5_SOURCE_COMMIT','28f19b4c577e4a39b78927548a28fcb194f6d45b50294648e86c0f3ee1fd9860');
+   for(let ancestor=expectedCwd;;ancestor=path.dirname(ancestor)){const st=statSync(ancestor);if(!st.isDirectory()||st.uid!==0||((st.mode&0o022)&&!(st.mode&0o1000))||realpathSync(ancestor)!==ancestor)die('Old runtime ancestor unsafe');if(path.dirname(ancestor)===ancestor)break;}
+   const expectedNode=realpathSync(process.execPath),nodeHash=createHash('sha256').update(readFileSync(expectedNode)).digest('hex');
+   return tx(s=>{
+    own(s);phase(s,'held');
+    if(s.epoch!==0||s.actor||s.token!==null||s.candidate||s.legacyAdoption||s.stockExpansion||s.migration)die('Legacy adoption requires fresh never-used fence');
+    const business=new DatabaseSync(database,{readOnly:true});
+    try{verifyDedicatedStockScope(business,tenantId,location);if(schemaFingerprintConnection(business)!==spec.before)die('Initial old stock schema differs');}finally{business.close();}
+    const proof=requireFixtureWriterProof({root,databasePath:path.relative(root,database),port,actor:observed,serviceUid:process.getuid(),serviceGid:process.getgid(),expectedNode,expectedNodeSha256:nodeHash,expectedCwd});
+    const current=identity(observed.pid);if(!same(observed,current)||current.zombie||fileId(database)!==dbId)die('Initial old actor or database identity changed');
+    s.epoch=1;s.actor=current;s.candidate=spec.old;s.schema=spec.before;s.phase='draining';s.reason='initial legacy writer recorded; explicit exclusive exit proof required';
+    s.legacyAdoption={state:'recorded',tenantId,location,actor:s.actor,port,proof,recordedEpoch:1};
+    return {epoch:s.epoch,actor:s.actor};
+   });
+  },
+  confirmLegacyStockAdoptionStoppedV1({epoch}){
+   return tx(s=>{
+    own(s);phase(s,'draining');
+    if(!s.legacyAdoption||s.legacyAdoption.state!=='recorded'||epoch!==1||s.epoch!==epoch||!same(s.actor,s.legacyAdoption.actor)||live(s.actor))die('Initial legacy writer must be tracked and actually exited');
+    const acl=verifyFixtureDatabaseAcl({root,databasePath:path.relative(root,database),serviceUid:process.getuid(),serviceGid:process.getgid()});
+    if(acl.inode!==dbId)die('Initial legacy database identity changed');
+    const proof=requireFixtureQuiescence({root,databasePath:path.relative(root,database),port:s.legacyAdoption.port});
+    const db=new DatabaseSync(database,{readOnly:true});try{verifyDedicatedStockScope(db,s.legacyAdoption.tenantId,s.legacyAdoption.location);if(schemaFingerprintConnection(db)!==STOCK_EXPAND_V1.before)die('Initial old stock schema changed before exit');}finally{db.close();}
+    s.phase='held';s.token=null;s.reason='tracked writer exited; explicit reserve required';s.legacyAdoption={...s.legacyAdoption,state:'exited',exitProof:proof,exitedEpoch:epoch};return {epoch,actor:s.actor};
+   });
+  },
   // Sole fixed audit-guard migration, never an arbitrary callback/script/path.
   // A crash after business commit and before metadata commit is recoverable only
   // by explicitly reapplying the identical prepared plan while still held.
   installDailyCloseOwnerAuditMigration({expectedBefore,expectedAfter}){
    const migrationId='daily-close-owner-audit-guards-v1';
    if(typeof expectedBefore!=='string'||typeof expectedAfter!=='string'||!(/^[0-9a-f]{64}$/.test(expectedBefore))||!(/^[0-9a-f]{64}$/.test(expectedAfter))||expectedBefore===expectedAfter)die('Exact before and additive after schema pins required');
-   const quiescent=s=>{own(s);phase(s,'held');if(!s.actor||live(s.actor)||s.token!==null||s.reason!=='tracked writer exited; explicit reserve required')die('Explicit verified writer exit required for migration');if(s.stockExpansion)die('Stock expansion intent requires separate reviewed migration contract');};
+   const quiescent=s=>{own(s);phase(s,'held');if(!s.actor||live(s.actor)||s.token!==null||s.reason!=='tracked writer exited; explicit reserve required')die('Explicit verified writer exit required for migration');if(s.stockExpansion||s.legacyAdoption)die('Stock expansion intent requires separate reviewed migration contract');};
    tx(s=>{
     quiescent(s);
     if(s.migration&&(s.migration.id!==migrationId||s.migration.before!==expectedBefore||s.migration.after!==expectedAfter))die('Different migration intent already recorded');
