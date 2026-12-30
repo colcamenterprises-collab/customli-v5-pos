@@ -1,0 +1,316 @@
+{
+  "schema": 1,
+  "candidate": "b662aa67d97dfe45d04d8d7ed23ad9811230d861",
+  "fallback": "efe7ac6355f71e700003ecefffec9e05dc8af336",
+  "suites": {
+    "qa/stock-control.test.mjs": {
+      "blob": "e6a6ae510418e8a691f9b9dec253eabdbf209221",
+      "cases": [
+        {
+          "title": "closing catalogue shows active Purchasing category labels without changing item eligibility",
+          "mode": "unchanged"
+        },
+        {
+          "title": "item conversions and PAR rounding preserve dimensions",
+          "mode": "unchanged"
+        },
+        {
+          "title": "modifier snapshots add and remove stock consumption without making the sale incomplete",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual requisition quantity and supplier details come from the Purchasing List",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual requisition retries use a scoped request key without duplicate rows",
+          "mode": "unchanged"
+        },
+        {
+          "title": "stock schedule rows are reusable and scoped by tenant and location",
+          "mode": "unchanged"
+        },
+        {
+          "title": "count drafts distinguish blank from zero and enforce tenant and location",
+          "mode": "unchanged"
+        },
+        {
+          "title": "shared stock count rejects stale writers until they explicitly reconcile",
+          "mode": "unchanged"
+        },
+        {
+          "title": "checklist shift verification rejects cross-tenant and missing scope",
+          "mode": "unchanged"
+        },
+        {
+          "title": "a second authorised staff member completes a shared draft and receives submission credit",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual receipts cannot bypass purchase receiving; sale snapshots do not restore refunded stock",
+          "mode": "unchanged"
+        },
+        {
+          "title": "physical counts calculate interval variance and produce pack-rounded requisitions",
+          "mode": "unchanged"
+        },
+        {
+          "title": "partial receiving adds usable stock once and updates current purchase cost",
+          "mode": "unchanged"
+        },
+        {
+          "title": "requisition cannot be over-purchased or completed while receipt is outstanding",
+          "mode": "unchanged"
+        },
+        {
+          "title": "controlled purchasing requires approval and records rejection reason",
+          "mode": "unchanged"
+        },
+        {
+          "title": "disabled stock stages reject writes while preserving historical reads and independent location configuration",
+          "mode": "unchanged"
+        },
+        {
+          "title": "end-to-end recipe sale, count variance, replenishment, partial receipt and next-shift continuity",
+          "mode": "unchanged"
+        },
+        {
+          "title": "staff can resume their selected closed-shift count without broad history access",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closed-shift handoff needs Dashboard and a Daily Sales & Stock grant, not POS or reporting",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual close counts configured items, does not seed PAR orders, and keeps purchasing packs exact",
+          "mode": "unchanged"
+        },
+        {
+          "title": "nightly picker and writes do not expose another tenant catalogue",
+          "mode": "unchanged"
+        },
+        {
+          "title": "nightly count hints are scoped, optional and frozen with an existing count",
+          "mode": "unchanged"
+        },
+        {
+          "title": "nightly snapshot requires every original item and displays original bag and can unit after catalogue edits",
+          "mode": "unchanged"
+        },
+        {
+          "title": "a submitted legacy count stays as an unconverted base amount, and older drafts require re-entry",
+          "mode": "unchanged"
+        },
+        {
+          "title": "requisition snapshots, supplier copy and linked purchase ignore later catalogue price and conversion edits",
+          "mode": "unchanged"
+        },
+        {
+          "title": "rejected delivery frees only the rejected quantity and replacement contributes usable stock once",
+          "mode": "unchanged"
+        },
+        {
+          "title": "an entirely rejected shipment can be replaced without repeating approval",
+          "mode": "unchanged"
+        },
+        {
+          "title": "a case of 24 each at 325 ml stays one historical case rather than being re-priced at 355 ml",
+          "mode": "unchanged"
+        },
+        {
+          "title": "exact close checklist ignores scheduled, early, unrelated, ambiguous and archived evidence",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closing and requisition reject explicit foreign shift and mixed unattributed legacy ownership",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual requisition rejects conflicting count/request key and explicit disabled items without mutating history",
+          "mode": "unchanged"
+        },
+        {
+          "title": "receipt uses frozen linked pack, exact scope and durable hash without duplicating inventory or sale COGS",
+          "mode": "unchanged"
+        },
+        {
+          "title": "receiving checks scoped requisition parent before writing stock",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closing purchases feature is exact-scope default off and preserves ordinary stock settings",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closing purchase declaration preserves actual receipts, manual evidence and physical count on stale confirmation",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closing purchases route permits only scoped Dashboard grants",
+          "mode": "unchanged"
+        },
+        {
+          "title": "closing receipt projection proves frozen unit, refuses legacy unknown or changed dimension and preserves exact replay",
+          "mode": "unchanged"
+        },
+        {
+          "title": "shift-close wastage default off and exact device, permission and active shift scope",
+          "mode": "unchanged"
+        },
+        {
+          "title": "shift-close wastage evidence and stale review, atomic real movements, exact replay, no inferred stock",
+          "mode": "unchanged"
+        },
+        {
+          "title": "explicit no additional wastage retained without movement and legacy units shown unverified",
+          "mode": "unchanged"
+        },
+        {
+          "title": "shift close wastage requests enforce POS and explicit grant",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual closing purchase withholds both calculated and cached variance without mutating historical snapshot",
+          "mode": "unchanged"
+        },
+        {
+          "title": "daily form item/category gates independently affect future shifts only and never enable a count item",
+          "mode": "counterpart",
+          "proof": "fallback: persisted item/category visibility applies only to future shifts; denied writes never alter counts"
+        },
+        {
+          "title": "daily-form visibility category membership is explicitly reviewed, exact tenant owner scope and stale revision fail closed",
+          "mode": "counterpart",
+          "proof": "fallback: persisted category membership drift stays pending; refresh and all visibility writes denied"
+        },
+        {
+          "title": "hidden daily form rows refuse additional manual purchase but preserve exact recorded receipts and previous declaration",
+          "mode": "counterpart",
+          "proof": "fallback: persisted hidden rows reject additional manual purchase without losing receipts or declarations"
+        },
+        {
+          "title": "visibility writes default-off and wrong scope denied; stored visibility remains enforced read-only after disabling",
+          "mode": "counterpart",
+          "proof": "fallback: exact configured visibility writes still denied; persisted revision remains read-only and enforced"
+        }
+      ],
+      "proofFile": "stock-control-proof.mjs",
+      "proofSha256": "174a7a672d71af7a54166e8ed581a24c3bc74fb75b9135d17009672541c04c2f"
+    },
+    "qa/native-purchasing-shortlist.test.mjs": {
+      "blob": "a5afa2461f9152d6fcc920784885dcd41cd352de",
+      "cases": [
+        {
+          "title": "exact source shortlist keeps original active identity, holds inactive and incomplete current terms; native staff requisition blocked for extras but counts preserved",
+          "mode": "counterpart",
+          "proof": "shortlist-01: persisted identity, eligibility, historical recipe and ordinary requisition"
+        },
+        {
+          "title": "scope, digest, later values, unacknowledged holds, inactive categories and identity conflict fail closed",
+          "mode": "counterpart",
+          "proof": "shortlist-02: owner, exact digest, holds, unresolved category and foreign identity remain fail closed"
+        },
+        {
+          "title": "rollback refuses intervening count-policy changes; immutable applied history retained",
+          "mode": "counterpart",
+          "proof": "shortlist-03: intervening count-policy change and immutable audit not reverted"
+        },
+        {
+          "title": "staff purchasing groups never move linked or packaging ingredients into a recipe-ineligible category",
+          "mode": "counterpart",
+          "proof": "shortlist-04: linked ingredient category and recipe preserved"
+        },
+        {
+          "title": "mounted owner route requires exact 68 source mappings, reviewed tenant-created groups and source pin; staff never sees owner evidence",
+          "mode": "counterpart",
+          "proof": "shortlist-05: reviewed 68 identities, staff isolation, new and drifted item rejection, frozen requisition"
+        },
+        {
+          "title": "configured native slug is accepted with exact manifest scope while foreign or unsafe location is rejected; legacy Test source remains strict",
+          "mode": "counterpart",
+          "proof": "shortlist-06: exact location slug, foreign and traversal denied"
+        },
+        {
+          "title": "initial apply must attest synced local drafts and recheck open shift, stock/requisition/financial draft inside transaction",
+          "mode": "counterpart",
+          "proof": "shortlist-07: draft/open-shift and existing stock-policy unchanged while all writes held"
+        },
+        {
+          "title": "new native category creation requires configured exact pinned source, reads remain available when disabled",
+          "mode": "counterpart",
+          "proof": "shortlist-08: category reads continue in configured and disabled mode; category writes held"
+        }
+      ],
+      "proofFile": "shortlist-proof.mjs",
+      "proofSha256": "35ef82ea45a381b70d01dbc601426098e6500c5c0754aa87b6363146eb044c8c"
+    },
+    "qa/prospective-recipe-cost.test.mjs": {
+      "blob": "a7cdcd3cbf417c5d6e82d61a6281043bc0a2f909",
+      "cases": [
+        {
+          "title": "GET discovery never selects, explicit POST actual recorded 2kg purchase pack yields prospective 10 portions without repricing old 1kg catalogue",
+          "mode": "unchanged"
+        },
+        {
+          "title": "default disabled, wrong scope, manager and device denied; no writes or selections across unknown recipe line",
+          "mode": "unchanged"
+        },
+        {
+          "title": "manual exact approved physical link still retains prior estimate and requires explicit receipt selection; no name alias fallback",
+          "mode": "unchanged"
+        },
+        {
+          "title": "unverified each-to-mass conversion and fixed packaging allowance withholds full batch; no zero or hidden estimate",
+          "mode": "unchanged"
+        },
+        {
+          "title": "receipt price proof mismatch, changed unit, foreign supplier/receipt and effective-time conflict reject exact selection",
+          "mode": "unchanged"
+        },
+        {
+          "title": "owner explicitly approves prospective corrected 2kg pack; no price rewrite; immutable sale survives later catalogue price and refund",
+          "mode": "counterpart",
+          "proof": "prospective-01: owner explicitly approves prospective corrected 2kg pack; no price rewrite; immutable sale survives later catalogue price and refund"
+        },
+        {
+          "title": "missing pack evidence, stale fingerprint, wrong owner scope, disabled flag deny; changed yield leaves new sale standard not certified",
+          "mode": "counterpart",
+          "proof": "prospective-02: missing pack evidence, stale fingerprint, wrong owner scope, disabled flag deny; changed yield leaves new sale standard not certified"
+        },
+        {
+          "title": "same exact approved ingredient direct modifier adds cost once; modifier recipe approval and bundle ingredients use frozen cost",
+          "mode": "counterpart",
+          "proof": "prospective-03: same exact approved ingredient direct modifier adds cost once; modifier recipe approval and bundle ingredients use frozen cost"
+        },
+        {
+          "title": "actual revision handler requires exact scoped Owner, GET current revision and explicit POST; no hidden writes on invalid requests",
+          "mode": "counterpart",
+          "proof": "prospective-04: actual revision handler requires exact scoped Owner, GET current revision and explicit POST; no hidden writes on invalid requests"
+        },
+        {
+          "title": "true two-ingredient bundle uses both frozen lines; remove ingredient cost once; missing mapping remains incomplete",
+          "mode": "counterpart",
+          "proof": "prospective-05: true two-ingredient bundle uses both frozen lines; remove ingredient cost once; missing mapping remains incomplete"
+        },
+        {
+          "title": "approval cannot select older price when newer exact qualifying receipt is recorded",
+          "mode": "counterpart",
+          "proof": "prospective-06: approval cannot select older price when newer exact qualifying receipt is recorded"
+        },
+        {
+          "title": "newer recorded receipt signals future approved STANDARD review without auto-repricing immutable snapshot",
+          "mode": "counterpart",
+          "proof": "prospective-07: newer recorded receipt signals future approved STANDARD review without auto-repricing immutable snapshot"
+        },
+        {
+          "title": "lost or altered selected receipt audit leaves historical standard intact and flags only future sale for review",
+          "mode": "counterpart",
+          "proof": "prospective-08: lost or altered selected receipt audit leaves historical standard intact and flags only future sale for review"
+        }
+      ],
+      "proofFile": "prospective-proof.mjs",
+      "proofSha256": "5623e71f954ed3ac80ec0a42a29b2a81eb072e9825e9ba9c3f8b756df2f7bab6"
+    }
+  }
+}

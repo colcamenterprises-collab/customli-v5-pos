@@ -1,0 +1,68 @@
+{
+  "originalPath": "qa/stock-control.test.mjs",
+  "originalBlob": "e6a6ae510418e8a691f9b9dec253eabdbf209221",
+  "candidateCommit": "b662aa67d97dfe45d04d8d7ed23ad9811230d861",
+  "fallbackCommit": "efe7ac6355f71e700003ecefffec9e05dc8af336",
+  "unchanged": [
+    "closing catalogue shows active Purchasing category labels without changing item eligibility",
+    "item conversions and PAR rounding preserve dimensions",
+    "modifier snapshots add and remove stock consumption without making the sale incomplete",
+    "manual requisition quantity and supplier details come from the Purchasing List",
+    "manual requisition retries use a scoped request key without duplicate rows",
+    "stock schedule rows are reusable and scoped by tenant and location",
+    "count drafts distinguish blank from zero and enforce tenant and location",
+    "shared stock count rejects stale writers until they explicitly reconcile",
+    "checklist shift verification rejects cross-tenant and missing scope",
+    "a second authorised staff member completes a shared draft and receives submission credit",
+    "manual receipts cannot bypass purchase receiving; sale snapshots do not restore refunded stock",
+    "physical counts calculate interval variance and produce pack-rounded requisitions",
+    "partial receiving adds usable stock once and updates current purchase cost",
+    "requisition cannot be over-purchased or completed while receipt is outstanding",
+    "controlled purchasing requires approval and records rejection reason",
+    "disabled stock stages reject writes while preserving historical reads and independent location configuration",
+    "end-to-end recipe sale, count variance, replenishment, partial receipt and next-shift continuity",
+    "staff can resume their selected closed-shift count without broad history access",
+    "closed-shift handoff needs Dashboard and a Daily Sales & Stock grant, not POS or reporting",
+    "manual close counts configured items, does not seed PAR orders, and keeps purchasing packs exact",
+    "nightly picker and writes do not expose another tenant catalogue",
+    "nightly count hints are scoped, optional and frozen with an existing count",
+    "nightly snapshot requires every original item and displays original bag and can unit after catalogue edits",
+    "a submitted legacy count stays as an unconverted base amount, and older drafts require re-entry",
+    "requisition snapshots, supplier copy and linked purchase ignore later catalogue price and conversion edits",
+    "rejected delivery frees only the rejected quantity and replacement contributes usable stock once",
+    "an entirely rejected shipment can be replaced without repeating approval",
+    "a case of 24 each at 325 ml stays one historical case rather than being re-priced at 355 ml",
+    "exact close checklist ignores scheduled, early, unrelated, ambiguous and archived evidence",
+    "closing and requisition reject explicit foreign shift and mixed unattributed legacy ownership",
+    "manual requisition rejects conflicting count/request key and explicit disabled items without mutating history",
+    "receipt uses frozen linked pack, exact scope and durable hash without duplicating inventory or sale COGS",
+    "receiving checks scoped requisition parent before writing stock",
+    "closing purchases feature is exact-scope default off and preserves ordinary stock settings",
+    "closing purchase declaration preserves actual receipts, manual evidence and physical count on stale confirmation",
+    "closing purchases route permits only scoped Dashboard grants",
+    "closing receipt projection proves frozen unit, refuses legacy unknown or changed dimension and preserves exact replay",
+    "shift-close wastage default off and exact device, permission and active shift scope",
+    "shift-close wastage evidence and stale review, atomic real movements, exact replay, no inferred stock",
+    "explicit no additional wastage retained without movement and legacy units shown unverified",
+    "shift close wastage requests enforce POS and explicit grant",
+    "manual closing purchase withholds both calculated and cached variance without mutating historical snapshot"
+  ],
+  "replacements": [
+    {
+      "original": "daily form item/category gates independently affect future shifts only and never enable a count item",
+      "counterpart": "fallback: persisted item/category visibility applies only to future shifts; denied writes never alter counts"
+    },
+    {
+      "original": "daily-form visibility category membership is explicitly reviewed, exact tenant owner scope and stale revision fail closed",
+      "counterpart": "fallback: persisted category membership drift stays pending; refresh and all visibility writes denied"
+    },
+    {
+      "original": "hidden daily form rows refuse additional manual purchase but preserve exact recorded receipts and previous declaration",
+      "counterpart": "fallback: persisted hidden rows reject additional manual purchase without losing receipts or declarations"
+    },
+    {
+      "original": "visibility writes default-off and wrong scope denied; stored visibility remains enforced read-only after disabling",
+      "counterpart": "fallback: exact configured visibility writes still denied; persisted revision remains read-only and enforced"
+    }
+  ]
+}
