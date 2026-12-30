@@ -34,13 +34,15 @@ function snap(x){const db=new DatabaseSync(path.join(x.dir,'pos.sqlite'),{readOn
 const fenced=(credential)=>({V5_WRITER_FENCE:'1',V5_WRITER_EPOCH:String(credential.epoch),V5_WRITER_TOKEN:credential.token,V5_WRITER_CANDIDATE:candidate,V5_DEMO_SEED:'0'});
 
 // NON-AUTHORIZING root-owned synthetic registry in a disposable workspace only.
-// The sole lexical relocation of the fixed registry path is test-local; source cannot accept arbitrary registry paths.
+// Lexical test-only registry/evidence discriminator relocation is confined to disposable source; production never accepts synthetic evidence.
 assert.equal(process.getuid(),0,'Root-owned synthetic evidence fixture needs isolated root test environment');
 const sandbox=path.join(root,'isolated-root-evidence');mkdirSync(sandbox,{mode:0o700});const evidenceDir=path.join(sandbox,'stock-expand-v1-evidence');mkdirSync(evidenceDir,{mode:0o700});
 const registryFile=path.join(sandbox,'stock-expand-v1-approvals.json');
 function relocate(src,from,to){assert.equal(src.split(from).length,2,'exact single source relocation');return src.replace(from,to)}
 let mod=readFileSync(new URL('../gateway/stock-expand-v1.mjs',import.meta.url),'utf8');
 mod=relocate(mod,"'/etc/customli-v5-release/stock-expand-v1-approvals.json'",JSON.stringify(registryFile));
+// The deployed source rejects testOnly evidence; this isolated fixture deliberately requires it.
+mod=relocate(mod,'e.testOnly!==false','e.testOnly!==true');
 for(const name of ['schema-fingerprint.mjs','daily-form-visibility.mjs','native-purchasing-shortlist.mjs'])mod=relocate(mod,"'../"+name+"'",JSON.stringify(pathToFileURL(path.join(newRuntime,name)).href));
 const modulePath=path.join(sandbox,'stock-expand-v1.mjs');writeFileSync(modulePath,mod,{mode:0o600});
 let fenceSource=readFileSync(new URL('../gateway/durable-writer-fence.mjs',import.meta.url),'utf8');
@@ -88,6 +90,8 @@ try{
  writeFileSync(proof.prot.file,proof.prot.raw,{mode:0o600});assert.throws(()=>tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:'wrong'}),/scope key/);
  let foreign=new DatabaseSync(tf.params.database);foreign.prepare('UPDATE shifts SET tenant_id=? WHERE id=?').run(b.i.tenantId,sa.id);foreign.close();assert.throws(()=>tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:a.i.locationId}),/Foreign tenant rows/);assert.equal(tf.f.snapshot().stockExpansion,undefined);foreign=new DatabaseSync(tf.params.database);foreign.prepare('UPDATE shifts SET tenant_id=? WHERE id=?').run(a.i.tenantId,sa.id);foreign.close();
  assert.deepEqual(snap(a),before);
+ const foreignLocation=new DatabaseSync(tf.params.database);foreignLocation.prepare('INSERT INTO stock_settings(tenant_id,location_id,updated_at) VALUES(?,?,?)').run(a.i.tenantId,'synthetic-foreign-location',new Date().toISOString());foreignLocation.close();assert.throws(()=>tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:a.i.locationId}),/Foreign location rows/);const removeLocation=new DatabaseSync(tf.params.database);removeLocation.prepare('DELETE FROM stock_settings WHERE tenant_id=? AND location_id=?').run(a.i.tenantId,'synthetic-foreign-location');removeLocation.close();
+ const localDb=new DatabaseSync(tf.params.database);const printId=localDb.prepare('SELECT id FROM print_location').get().id;localDb.prepare('UPDATE print_location SET id=?').run('foreign-local-print');localDb.close();assert.throws(()=>tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:a.i.locationId}),/Foreign local print location rows/);const restorePrint=new DatabaseSync(tf.params.database);restorePrint.prepare('UPDATE print_location SET id=?').run(printId);restorePrint.close();assert.equal(tf.f.snapshot().stockExpansion,undefined);assert.deepEqual(snap(a),before);
  const applied=tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:a.i.locationId});assert.equal(applied.after,spec.after);
  assert.equal(tf.f.snapshot().stockExpansion.state,'complete');assert.deepEqual({...snap(a),schema:before.schema},before);
  assert.throws(()=>tf.f.installStockExpansionV1({tenantId:a.i.tenantId,location:a.i.locationId}),/consumed/);
