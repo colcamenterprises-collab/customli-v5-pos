@@ -29,7 +29,7 @@ def api(path):
 def main():
  p=argparse.ArgumentParser();p.add_argument('--candidate',required=True,type=pathlib.Path);p.add_argument('--fallback',required=True,type=pathlib.Path);p.add_argument('--contract',required=True,type=pathlib.Path);p.add_argument('--output',required=True,type=pathlib.Path);p.add_argument('--assets-dir',required=True,type=pathlib.Path);a=p.parse_args()
  candidate_tree=source(a.candidate,CANDIDATE);need(source(a.fallback,FALLBACK)==FALLBACK_TREE,'fallback tree changed')
- need(git(a.fallback,'rev-parse','HEAD^')==CANDIDATE,'fallback direct parent differs')
+ need(git(a.fallback,'rev-parse','HEAD^')==CANDIDATE and git(a.fallback,'show','-s','--format=%P','HEAD')==CANDIDATE,'fallback sole direct parent differs')
  for file,pin in FALLBACK_PINS.items():need(blob(a.fallback/file)==pin,'fallback runtime blob differs: '+file)
  contract=git(a.contract,'rev-parse','HEAD');need(re.fullmatch('[a-f0-9]{40}',contract),'trusted contract source identity')
  need(os.environ.get('GITHUB_REF')=='refs/heads/main' and os.environ.get('GITHUB_SHA')==contract and os.environ.get('GITHUB_REPOSITORY')==REPO and os.environ.get('GITHUB_EVENT_NAME')=='workflow_dispatch','trusted protected-main manual workflow identity required')
