@@ -1,7 +1,9 @@
 // P0-14 fixed stock schema expansion contract. Source only, no active admission or installed registry.
-// This module is NOT a supervisor. A future protected held-state metadata transaction must
-// call it after old-route, old-writer and worker exit proof. Never call it directly from a route.
-import {readFileSync, openSync, closeSync, fstatSync, constants, realpathSync, statSync} from 'node:fs';
+// Only the protected held-state metadata transaction calls the approval and fixed primitive.
+// Never call from a route. The root-owned registry is not installed by this source.
+import {readFileSync, openSync, closeSync, fstatSync, constants, realpathSync, statSync, lstatSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import path from 'node:path';
 import {schemaFingerprintConnection} from '../schema-fingerprint.mjs';
 import {migrateDailyFormVisibility} from '../daily-form-visibility.mjs';
 import {migrateNativePurchasingShortlistAudit} from '../native-purchasing-shortlist.mjs';
@@ -18,14 +20,29 @@ const deny=m=>{throw Error(m)};
 const sha=/^[a-f0-9]{64}$/;
 const key=/^[a-z0-9_-]{1,128}$/i;
 // Deliberately no override, no arbitrary SQL, no caller-chosen path.
-function rootRegistry(){
- if(realpathSync(REGISTRY)!==REGISTRY)deny('Canonical root approval file required');
- const parent=statSync('/etc/customli-v5-release');
- if(parent.uid!==0||(parent.mode&0o022))deny('Protected registry parent required');
- const fd=openSync(REGISTRY,constants.O_RDONLY|constants.O_NOFOLLOW);
- try{const s=fstatSync(fd);if(!s.isFile()||s.uid!==0||s.nlink!==1||(s.mode&0o022)||s.size>65536)deny('Protected root approval registry required');return JSON.parse(readFileSync(fd,'utf8'));}finally{closeSync(fd)}
+function protectedDirectory(dir){
+ if(realpathSync(dir)!==dir)deny('Canonical protected directory required');
+ for(let p=dir;;p=path.dirname(p)){const st=lstatSync(p);if(!st.isDirectory()||st.uid!==0||((st.mode&0o022)&&!(st.mode&0o1000)))deny('Root-owned protected ancestor required');if(path.dirname(p)===p)break;}
+ const st=statSync(dir,{bigint:true});if(st.mode&0o022n)deny('Immediate registry parent writable');return st;
 }
+const sameFile=(a,b)=>a.dev===b.dev&&a.ino===b.ino&&a.mode===b.mode&&a.uid===b.uid&&a.nlink===b.nlink;
+function readRootFile(file){
+ const parent=path.dirname(file),dirBefore=protectedDirectory(parent);
+ if(realpathSync(file)!==file)deny('Canonical root evidence file required');
+ const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+ try{
+  const st=fstatSync(fd,{bigint:true});if(!st.isFile()||st.uid!==0n||st.nlink!==1n||(st.mode&0o022n)||st.size>65536n)deny('Protected regular evidence file required');
+  if(!sameFile(st,lstatSync(file,{bigint:true})))deny('Evidence path identity changed');
+  const bytes=readFileSync(fd);const after=fstatSync(fd,{bigint:true});
+  if(BigInt(bytes.length)!==st.size||!sameFile(st,after)||after.mtimeNs!==st.mtimeNs||after.ctimeNs!==st.ctimeNs||after.size!==st.size||!sameFile(st,lstatSync(file,{bigint:true}))||!sameFile(dirBefore,protectedDirectory(parent)))deny('Protected evidence changed while reading');
+  return bytes;
+ }finally{closeSync(fd)}
+}
+function rootRegistry(){return JSON.parse(readRootFile(REGISTRY))}
+
 const exact=(a,b)=>a===b;
+const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
+const evidenceDir=path.join(path.dirname(REGISTRY),'stock-expand-v1-evidence');
 // Explicit approval is bound to tenant/location, DB identity, held epoch and exact reviewed pair.
 // Registry entry is a one-scope permit, not a role or a caller assertion. The actual protected
 // supervisor must atomically reserve/consume it and serialize metadata and DB work before calling.
@@ -40,7 +57,7 @@ export function validateStockExpandApproval(registry,request,state){
  if(e.status!=='approved'||e.old!==request.old||e.candidate!==request.candidate||e.fallback!==request.fallback||e.before!==request.before||e.after!==request.after||!sha.test(e.protectedEvidenceSha256)||!sha.test(e.routeFenceEvidenceSha256)||!sha.test(e.writerExitEvidenceSha256)||!sha.test(e.rollbackEvidenceSha256))deny('Protected exact approval/evidence required');
  if(e.oldConfigurationWritersFenced!==true||e.oldWorkerIngressFenced!==true||e.newFeatureScopesDisabled!==true||e.approvalConsumed!==false)deny('Legacy config and worker fencing plus disabled feature scopes required');
  if(!Number.isFinite(Date.parse(e.expiresAt))||Date.parse(e.expiresAt)<=Date.now())deny('Approval expired');
- return Object.freeze({protectedEvidenceSha256:e.protectedEvidenceSha256,routeFenceEvidenceSha256:e.routeFenceEvidenceSha256,writerExitEvidenceSha256:e.writerExitEvidenceSha256,rollbackEvidenceSha256:e.rollbackEvidenceSha256,plan:STOCK_EXPAND_V1.id});
+ return Object.freeze({protectedEvidenceSha256:e.protectedEvidenceSha256,routeFenceEvidenceSha256:e.routeFenceEvidenceSha256,writerExitEvidenceSha256:e.writerExitEvidenceSha256,rollbackEvidenceSha256:e.rollbackEvidenceSha256,approvalSha256:hash(JSON.stringify(e)),plan:STOCK_EXPAND_V1.id});
 }
 // Default deny currently: registry does not exist in deployed controller. Do not create it in QA.
 function currentIdentity(pid){
@@ -48,10 +65,28 @@ function currentIdentity(pid){
  try{const raw=readFileSync('/proc/'+pid+'/stat','utf8'),fields=raw.slice(raw.lastIndexOf(')')+2).split(' ');return {pid,boot:readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),start:fields[19],zombie:fields[0]==='Z'};}catch(e){if(e.code==='ENOENT')return null;throw e}
 }
 function sameProcess(a,b){return !!a&&!!b&&a.pid===b.pid&&a.boot===b.boot&&a.start===b.start}
+// Root collector evidence is content-addressed; no unverified caller-supplied evidence paths.
+function protectedEvidence(digest){
+ if(!sha.test(digest))deny('Exact evidence digest required');
+ const bytes=readRootFile(path.join(evidenceDir,digest+'.json'));if(hash(bytes)!==digest)deny('Protected evidence digest mismatch');return JSON.parse(bytes);
+}
+export function verifyStockExpandEvidence(kind,e,request,state){
+ if(!e||e.version!==1||e.kind!==kind||e.issuer!=='customli-protected-release-controller-v1'||!e.scope)deny('Wrong evidence type');
+ for(const field of ['tenant','location','databaseId','epoch','old','candidate','fallback','before','after'])if(e.scope[field]!==request[field])deny('Evidence scope mismatch');
+ const age=Date.now()-Date.parse(e.observedAt);if(!Number.isFinite(age)||age<0||age>300000)deny('Stale evidence');
+ if(kind==='protected-package'&&(!Number.isSafeInteger(e.runId)||e.runId<1||!Number.isSafeInteger(e.jobId)||e.jobId<1||e.conclusion!=='success'||e.exactPackageVerified!==true||!sha.test(e.artifactSha256)))deny('Protected actual package verification required');
+ if(kind==='route-fence'&&(e.legacyIngressClosed!==true||e.oldConfigurationWritersFenced!==true||e.oldWorkerIngressFenced!==true||e.newFeatureScopesDisabled!==true||!Number.isSafeInteger(e.registryRevision)||e.registryRevision<1))deny('Actual old route and configuration fencing required');
+ if(kind==='writer-exit'&&(e.verifiedExited!==true||!sameProcess(e.actor,state.actor)))deny('Actual tracked actor exit proof required');
+ if(kind==='rollback'&&(e.actualRuntimeVerified!==true||e.fixedPathVerified!==true||e.preservedHistory!==true||e.noLostOrDuplicateOrders!==true||e.compatibleFallback!==STOCK_EXPAND_V1.fallback||e.legacyConfigWritesDenied!==true))deny('Actual semantic rollback proof required');
+ if(!['protected-package','route-fence','writer-exit','rollback'].includes(kind))deny('Unknown evidence type');
+ return true;
+}
 export function readStockExpandApproval(request,state){
  if(!state||!sameProcess(state.owner,currentIdentity(process.pid))||!state.actor)deny('Current supervisor identity and tracked prior actor required');
  const prior=currentIdentity(state.actor.pid);if(sameProcess(state.actor,prior)&&!prior.zombie)deny('Tracked old actor still alive');
- return validateStockExpandApproval(rootRegistry(),request,state)
+ const approved=validateStockExpandApproval(rootRegistry(),request,state);
+ for(const [kind,digest] of [['protected-package',approved.protectedEvidenceSha256],['route-fence',approved.routeFenceEvidenceSha256],['writer-exit',approved.writerExitEvidenceSha256],['rollback',approved.rollbackEvidenceSha256]])verifyStockExpandEvidence(kind,protectedEvidence(digest),request,state);
+ return approved;
 }
 // Internal fixed migration primitive for the held durable metadata transaction and QA fixture.
 // Never perform while a fenced actor is alive; the source-only primitive has no route or generic
