@@ -48,10 +48,10 @@ const evidenceDir=path.join(path.dirname(REGISTRY),'stock-expand-v1-evidence');
 // supervisor must atomically reserve/consume it and serialize metadata and DB work before calling.
 export function validateStockExpandApproval(registry,request,state){
  if(!registry||registry.version!==1||!Array.isArray(registry.approvals))deny('No approved stock expansion scope');
- if(!request||typeof request.tenant!=='string'||!key.test(request.tenant)||typeof request.location!=='string'||!key.test(request.location)||typeof request.databaseId!=='string'||!/^\d+:\d+$/.test(request.databaseId)||!Number.isSafeInteger(request.epoch)||request.epoch<1)deny('Exact tenant/location/database/epoch required');
+ if(!request||typeof request.scopeKey!=='string'||!/^[a-f0-9]{40}$/.test(request.scopeKey)||typeof request.tenant!=='string'||!key.test(request.tenant)||typeof request.location!=='string'||!key.test(request.location)||typeof request.databaseId!=='string'||!/^\d+:\d+$/.test(request.databaseId)||!Number.isSafeInteger(request.epoch)||request.epoch<1)deny('Exact tenant/location/database/epoch required');
  if(!state||state.phase!=='held'||state.reason!=='tracked writer exited; explicit reserve required'||state.epoch!==request.epoch||state.token!==null||!state.actor||!state.owner)deny('Explicit verified writer exit required');
  if(!exact(request.old,STOCK_EXPAND_V1.old)||!exact(request.candidate,STOCK_EXPAND_V1.candidate)||!exact(request.fallback,STOCK_EXPAND_V1.fallback)||!exact(request.before,STOCK_EXPAND_V1.before)||!exact(request.after,STOCK_EXPAND_V1.after))deny('Unknown schema or runtime pair');
- const entries=registry.approvals.filter(x=>x&&x.tenant===request.tenant&&x.location===request.location&&x.databaseId===request.databaseId&&x.epoch===request.epoch);
+ const entries=registry.approvals.filter(x=>x&&x.tenant===request.tenant&&x.location===request.location&&x.scopeKey===request.scopeKey&&x.databaseId===request.databaseId&&x.epoch===request.epoch);
  if(entries.length!==1)deny('Exactly one reviewed stock expansion approval required');
  const e=entries[0];
  if(e.status!=='approved'||e.old!==request.old||e.candidate!==request.candidate||e.fallback!==request.fallback||e.before!==request.before||e.after!==request.after||!sha.test(e.protectedEvidenceSha256)||!sha.test(e.routeFenceEvidenceSha256)||!sha.test(e.writerExitEvidenceSha256)||!sha.test(e.rollbackEvidenceSha256))deny('Protected exact approval/evidence required');
@@ -72,7 +72,7 @@ function protectedEvidence(digest){
 }
 export function verifyStockExpandEvidence(kind,e,request,state){
  if(!e||e.version!==1||e.kind!==kind||e.issuer!=='customli-protected-release-controller-v1'||!e.scope)deny('Wrong evidence type');
- for(const field of ['tenant','location','databaseId','epoch','old','candidate','fallback','before','after'])if(e.scope[field]!==request[field])deny('Evidence scope mismatch');
+ for(const field of ['tenant','location','scopeKey','databaseId','epoch','old','candidate','fallback','before','after'])if(e.scope[field]!==request[field])deny('Evidence scope mismatch');
  const age=Date.now()-Date.parse(e.observedAt);if(!Number.isFinite(age)||age<0||age>300000)deny('Stale evidence');
  if(kind==='protected-package'&&(!Number.isSafeInteger(e.runId)||e.runId<1||!Number.isSafeInteger(e.jobId)||e.jobId<1||e.conclusion!=='success'||e.exactPackageVerified!==true||!sha.test(e.artifactSha256)))deny('Protected actual package verification required');
  if(kind==='route-fence'&&(e.legacyIngressClosed!==true||e.oldConfigurationWritersFenced!==true||e.oldWorkerIngressFenced!==true||e.newFeatureScopesDisabled!==true||!Number.isSafeInteger(e.registryRevision)||e.registryRevision<1))deny('Actual old route and configuration fencing required');
@@ -92,6 +92,24 @@ export function readStockExpandApproval(request,state){
 // Never perform while a fenced actor is alive; the source-only primitive has no route or generic
 // DDL authorization. Only exact old schema accepted. Exact after schema verified before commit.
 // Recovering a prepared metadata intent after business commit is a supervisor operation.
+// Verify the dedicated business scope on the actual open SQLite database. NULL legacy rows
+// require the exact dedicated DB/route evidence above; foreign non-NULL rows always hold.
+export function verifyDedicatedStockScope(db,tenant,location){
+ const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(x=>x.name);
+ if(!tables.includes('orders')||!tables.includes('shifts'))deny('Expected operational database tables missing');
+ const printLocations=tables.includes('print_location')?db.prepare('SELECT id FROM print_location').all():[];
+ if(printLocations.length>1)deny('Multiple local print locations require dedicated database review');
+ const printLocation=printLocations[0]?.id;
+ const localPrintTables=new Set(['native_print_owner','native_auto_jobs','native_printers','print_policies','receipt_templates','receipt_template_versions','receipt_customer_selection','receipt_assets','printer_devices','printer_routes','print_batches','print_jobs','print_events','packing_rules','order_packing_snapshots','packing_verifications','print_source_events','print_kds_cursor']);
+ for(const name of tables){
+  if(!/^[a-zA-Z0-9_]+$/.test(name))deny('Unexpected operational table identifier');
+  const columns=db.prepare('PRAGMA table_info("'+name+'")').all().map(x=>x.name);
+  if(columns.includes('tenant_id')&&db.prepare('SELECT 1 FROM "'+name+'" WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(tenant))deny('Foreign tenant rows require dedicated database review: '+name);
+  if(columns.includes('location_id')&&localPrintTables.has(name)){if(!printLocation&&db.prepare('SELECT 1 FROM "'+name+'" LIMIT 1').get())deny('Unbound local print location rows');if(printLocation&&db.prepare('SELECT 1 FROM "'+name+'" WHERE location_id IS NOT NULL AND location_id<>? LIMIT 1').get(printLocation))deny('Foreign local print location rows: '+name);}
+  else if(columns.includes('tenant_id')&&columns.includes('location_id')&&db.prepare('SELECT 1 FROM "'+name+'" WHERE location_id IS NOT NULL AND location_id<>? LIMIT 1').get(location))deny('Foreign location rows require dedicated database review: '+name);
+ }
+ return true;
+}
 export function installFixedStockExpansionV1(db){
  const initial=schemaFingerprintConnection(db);
  if(initial!==STOCK_EXPAND_V1.before)deny('Exact stock expansion before-schema required');
