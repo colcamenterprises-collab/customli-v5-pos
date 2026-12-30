@@ -234,16 +234,33 @@ test('case-collision on old SKU index aborts the swap without deleting rows or i
   assert.deepEqual(db.prepare('SELECT * FROM food_ingredients ORDER BY id').all(),rows);
  }finally{db.close()}
 });
-test('unbound tenant cannot access or implicitly claim legacy items',()=>{
+test('unbound scoped caller cannot read or mutate legacy items, suppliers, categories or indirect upload metadata',()=>{
  const db=fixture();try{
   const supplier=call(db,'/suppliers','POST',{name:'Makro'}).data.record;
-  const terms={name:'Exact source',supplierId:supplier.id,supplierSku:'A',packQuantity:6,packUnit:'each',purchaseCost:60};
+  const category=call(db,'/categories','POST',{name:'Legacy category'}).data.record;
+  const spare=call(db,'/categories','POST',{name:'Unused category'}).data.record;
+  const terms={name:'Exact source',supplierId:supplier.id,categoryId:category.id,supplierSku:'A',packQuantity:6,packUnit:'each',purchaseCost:60};
   const legacy=call(db,'/items','POST',terms).data.item,unbound={...owner,tenantId:'unbound'};
-  assert.deepEqual(call(db,'/items','GET',{},unbound).data.items,[]);
-  assert.equal(call(db,'/items/'+legacy.id+'/history','GET',{},unbound).status,404);
-  assert.equal(call(db,'/items/'+legacy.id,'PATCH',{purchaseCost:1},unbound).status,404);
-  assert.equal(call(db,'/import','POST',{records:[{...terms,id:legacy.id}]},unbound).status,409);
-  assert.equal(call(db,'/price-update','POST',{records:[{supplierId:supplier.id,supplierSku:'A',purchaseCost:1}]},unbound).status,409);
-  assert.equal(call(db,'/import','POST',{records:[terms]},unbound).data.summary.create,1);
+  const tables=['purchasing_suppliers','purchasing_categories','food_ingredients','food_model_audit','purchasing_price_history'];
+  const before=tables.map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all());
+  for(const [route,method,body] of [
+   ['/items','GET',{}],['/export','GET',{}],['/items/'+legacy.id+'/history','GET',{}],['/items/'+legacy.id,'PATCH',{purchaseCost:1}],['/items/'+legacy.id,'DELETE',{}],
+   ['/suppliers','GET',{}],['/suppliers','POST',{name:'Injected'}],['/suppliers/'+supplier.id,'PATCH',{name:'Hijacked supplier'}],
+   ['/categories','GET',{}],['/categories','POST',{name:'Injected'}],['/categories/'+category.id,'PATCH',{name:'Hijacked category'}],['/categories/'+spare.id,'DELETE',{}],
+   ['/import','POST',{records:[{...terms,id:legacy.id}]}],['/import','POST',{records:[{...terms,supplier:'Injected',category:'Injected'}],confirm:true}],
+   ['/price-update','POST',{records:[{supplierId:supplier.id,supplierSku:'A',purchaseCost:1}]}],['/authority','GET',{}],['/config','GET',{}]
+  ])assert.equal(call(db,route,method,body,unbound).status,403,route);
+  assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t+' ORDER BY rowid').all()),before);
+  // Dedicated configured owner retains exact legacy metadata access, while an
+  // unscoped legacy process retains its local owner workflows.
+  assert.equal(call(db,'/suppliers').status,200);
+  const previous=process.env.PLATFORM_TENANT_ID;process.env.PLATFORM_TENANT_ID='bound';
+  try{
+   const bound={...owner,tenantId:'bound'};
+   assert.equal(call(db,'/suppliers','GET',{},bound).status,200);
+   assert.equal(call(db,'/categories/'+category.id,'PATCH',{name:'Reviewed category'},bound).status,200);
+   assert.equal(call(db,'/categories/'+spare.id,'DELETE',{},bound).status,200);
+   assert.equal(call(db,'/suppliers','GET',{},unbound).status,403);
+  }finally{if(previous===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=previous}
  }finally{db.close()}
 });
