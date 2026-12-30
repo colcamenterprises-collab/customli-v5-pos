@@ -71,7 +71,7 @@ function protectedEvidence(digest){
  const bytes=readRootFile(path.join(evidenceDir,digest+'.json'));if(hash(bytes)!==digest)deny('Protected evidence digest mismatch');return JSON.parse(bytes);
 }
 export function verifyStockExpandEvidence(kind,e,request,state){
- if(!e||e.version!==1||e.kind!==kind||e.issuer!=='customli-protected-release-controller-v1'||!e.scope)deny('Wrong evidence type');
+ if(!e||e.version!==1||e.testOnly!==false||e.kind!==kind||e.issuer!=='customli-protected-release-controller-v1'||!e.scope)deny('Wrong evidence type');
  for(const field of ['tenant','location','scopeKey','databaseId','epoch','old','candidate','fallback','before','after'])if(e.scope[field]!==request[field])deny('Evidence scope mismatch');
  const age=Date.now()-Date.parse(e.observedAt);if(!Number.isFinite(age)||age<0||age>300000)deny('Stale evidence');
  if(kind==='protected-package'&&(!Number.isSafeInteger(e.runId)||e.runId<1||!Number.isSafeInteger(e.jobId)||e.jobId<1||e.conclusion!=='success'||e.exactPackageVerified!==true||!sha.test(e.artifactSha256)))deny('Protected actual package verification required');
