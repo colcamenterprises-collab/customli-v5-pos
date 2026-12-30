@@ -1,0 +1,119 @@
+name: POS compatibility fallback gate
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: customli-pos-compatibility-fallback
+  cancel-in-progress: false
+jobs:
+  compatibility-fallback:
+    name: POS compatibility fallback source and artifact gate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out trusted protected-main contract
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: contract
+          persist-credentials: false
+      - name: Check out exact protected candidate
+        uses: actions/checkout@v4
+        with:
+          ref: b662aa67d97dfe45d04d8d7ed23ad9811230d861
+          path: candidate
+          persist-credentials: false
+      - name: Check out exact restricted fallback
+        uses: actions/checkout@v4
+        with:
+          ref: efe7ac6355f71e700003ecefffec9e05dc8af336
+          path: fallback
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: fallback/package-lock.json
+      - name: Verify exact existing protected candidate run, release digests and fallback source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 contract/scripts/verify-fallback-source.py --candidate candidate --fallback fallback --contract contract --output "$RUNNER_TEMP/candidate-proof.json" --assets-dir "$RUNNER_TEMP/candidate-assets"
+      - name: Install exact candidate runtime dependencies for seeded compatibility proofs
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --omit=dev
+          test "$(git rev-parse HEAD)" = b662aa67d97dfe45d04d8d7ed23ad9811230d861
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Install exact fallback dependencies
+        working-directory: fallback
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run complete separate fallback test schedule
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 contract/scripts/fallback-release-gate.py --candidate candidate --fallback fallback --candidate-proof "$RUNNER_TEMP/candidate-proof.json" --attestation "$RUNNER_TEMP/fallback-attestation.json"
+      - name: Verify exact tested source and assemble fallback-only runtime artifact
+        shell: bash
+        env:
+          CONTRACT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 contract/scripts/fallback-release-gate.py --verify --candidate candidate --fallback fallback --candidate-proof "$RUNNER_TEMP/candidate-proof.json" --attestation "$RUNNER_TEMP/fallback-attestation.json"
+          mkdir "$RUNNER_TEMP/fallback-package" "$RUNNER_TEMP/fallback-artifact"
+          git -C fallback archive HEAD | tar -x -C "$RUNNER_TEMP/fallback-package"
+          npm ci --omit=dev --prefix "$RUNNER_TEMP/fallback-package"
+          cp -a fallback/test-dist "$RUNNER_TEMP/fallback-package/test-dist"
+          cp -a fallback/dist "$RUNNER_TEMP/fallback-package/dist"
+          test "$(git -C fallback rev-parse HEAD)" = efe7ac6355f71e700003ecefffec9e05dc8af336
+          printf '%s\n' efe7ac6355f71e700003ecefffec9e05dc8af336 > "$RUNNER_TEMP/fallback-package/CUSTOMLI_V5_SOURCE_COMMIT"
+          python3 fallback/scripts/generate-fraud-capability.py "$RUNNER_TEMP/fallback-package"
+          if find "$RUNNER_TEMP/fallback-package/node_modules" -type l ! -path '*/.bin/*' -print -quit | grep -q .; then
+            echo 'Unexpected dependency symlink in fallback package' >&2; exit 1
+          fi
+          find "$RUNNER_TEMP/fallback-package/node_modules" -type d -name .bin -prune -exec rm -rf {} +
+          python3 - "$RUNNER_TEMP/fallback-package" "$RUNNER_TEMP/fallback-attestation.json" <<'PY'
+          import hashlib,json,pathlib,subprocess,sys
+          root=pathlib.Path(sys.argv[1]);att=json.loads(pathlib.Path(sys.argv[2]).read_text())
+          def digest_files(files,base):
+              h=hashlib.sha256()
+              for f in sorted(files):h.update(str(f).encode()+b'\0');h.update((base/f).read_bytes());h.update(b'\0')
+              return h.hexdigest()
+          files=[pathlib.Path(p) for p in subprocess.check_output(['git','-C','fallback','ls-files'],text=True).splitlines() if (pathlib.Path('fallback')/p).is_file()]
+          if digest_files(files,root)!=att['state']['source']:raise SystemExit('Packaged fallback source differs from tested source')
+          for name in ('dist','test-dist'):
+              base=root/name;actual=digest_files([p.relative_to(base) for p in base.rglob('*') if p.is_file()],base)
+              if actual!=att['state']['builds'][name]:raise SystemExit('Packaged fallback build differs from tested build: '+name)
+          PY
+          (cd "$RUNNER_TEMP/fallback-package" && find . -mindepth 1 -printf '%P\0' | tar --no-recursion -czf "$RUNNER_TEMP/fallback-artifact/pos-compatibility-fallback.tar.gz" --null -T -)
+          cp "$RUNNER_TEMP/candidate-proof.json" "$RUNNER_TEMP/fallback-attestation.json" "$RUNNER_TEMP/fallback-artifact/"
+          python3 - "$RUNNER_TEMP/fallback-artifact" <<'PY'
+          import hashlib,json,os,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          def digest(name):
+              with (root/name).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          files={name:digest(name) for name in ('pos-compatibility-fallback.tar.gz','candidate-proof.json','fallback-attestation.json')}
+          proof=json.loads((root/'candidate-proof.json').read_text())
+          att=json.loads((root/'fallback-attestation.json').read_text())
+          if proof['contractCommit']!=os.environ['CONTRACT_SHA'] or att['state']['commit']!=proof['fallbackCommit'] or att['status']!='FALLBACK_SOURCE_ARTIFACT_PASS' or att['runtimeAdmission'] is not False or att['actualMixedRuntimeRestartVerified'] is not False:raise SystemExit('Fallback manifest identity differs')
+          manifest={'schema':'customli-pos-compatibility-fallback-artifact-v1','repository':os.environ['GITHUB_REPOSITORY'],'contractCommit':os.environ['CONTRACT_SHA'],'workflowPath':'.github/workflows/pos-compatibility-fallback-gate.yml','workflowSha256':proof['contractWorkflowSha256'],'workflowRunId':int(os.environ['GITHUB_RUN_ID']),'workflowRunAttempt':int(os.environ['GITHUB_RUN_ATTEMPT']),'candidateCommit':proof['candidateCommit'],'candidateProtectedRunId':proof['candidateRunId'],'fallbackCommit':proof['fallbackCommit'],'fallbackTree':proof['fallbackTree'],'sourceAndBuildState':att['state'],'filesSha256':files,'runtimeAdmission':False,'actualMixedRuntimeRestartVerified':False,'requiresCompletedProtectedRunAndJob':True,'expectedProtectedJobName':'POS compatibility fallback source and artifact gate','expectedProtectedSteps':['Check out trusted protected-main contract','Check out exact protected candidate','Check out exact restricted fallback','Verify exact existing protected candidate run, release digests and fallback source','Install exact candidate runtime dependencies for seeded compatibility proofs','Install exact fallback dependencies','Run complete separate fallback test schedule','Verify exact tested source and assemble fallback-only runtime artifact','Retain distinct fallback-only source/verification artifact']}
+          with (root/'fallback-artifact-manifest.json').open('x') as f:json.dump(manifest,f,sort_keys=True,separators=(',',':'));f.write('\n')
+          PY
+          (cd "$RUNNER_TEMP/fallback-artifact" && sha256sum pos-compatibility-fallback.tar.gz candidate-proof.json fallback-attestation.json fallback-artifact-manifest.json > fallback-artifact.sha256)
+      - name: Retain distinct fallback-only source/verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pos-compatibility-fallback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fallback-artifact/
+          if-no-files-found: error
+          retention-days: 3
