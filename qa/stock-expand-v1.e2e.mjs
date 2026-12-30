@@ -46,7 +46,7 @@ try{
  const cat=(s)=>{const db=new DatabaseSync(path.join(s.dir,'pos.sqlite'),{readOnly:true});try{return db.prepare('SELECT * FROM purchasing_categories ORDER BY id').all()}finally{db.close()}};
  assert(cat(a).length>0,'Legacy fresh tenant seeds default categories');assert.equal(cat(p).length,0,'New fresh tenant must have no defaults');
  const held={phase:'held',reason:'tracked writer exited; explicit reserve required',epoch:1,token:null,actor:{pid:1},owner:{pid:2}};
- const request={tenant:a.i.tenantId,location:a.i.locationId,databaseId:'1:2',epoch:1,...STOCK_EXPAND_V1};
+ const request={tenant:a.i.tenantId,location:a.i.locationId,databaseId:'1:2',scopeKey:'a'.repeat(40),epoch:1,...STOCK_EXPAND_V1};
  const approved={...request,status:'approved',protectedEvidenceSha256:'1'.repeat(64),routeFenceEvidenceSha256:'2'.repeat(64),writerExitEvidenceSha256:'3'.repeat(64),rollbackEvidenceSha256:'4'.repeat(64),oldConfigurationWritersFenced:true,oldWorkerIngressFenced:true,newFeatureScopesDisabled:true,approvalConsumed:false,expiresAt:'2099-01-01T00:00:00Z'};
  const registry={version:1,approvals:[approved]};assert.equal(validateStockExpandApproval(registry,request,held).plan,STOCK_EXPAND_V1.id);
  for(const alter of [{oldConfigurationWritersFenced:false},{oldWorkerIngressFenced:false},{newFeatureScopesDisabled:false},{approvalConsumed:true},{fallback:STOCK_EXPAND_V1.old},{protectedEvidenceSha256:'fake'},{expiresAt:'2000-01-01T00:00:00Z'}])assert.throws(()=>validateStockExpandApproval({version:1,approvals:[{...approved,...alter}]},request,held));
