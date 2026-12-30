@@ -115,4 +115,31 @@ try{
  releaseStop();assert.match((await limTransition).message,/exit not verified/);assert.equal(limits.state('b').phase,'held');
  assert.equal((await waitOrder()).status,503);
  console.log('PASS bounded queue overload/timeout and held route HTTP503; no financial writes');
+
+ // A stalled preflight must leave the old writer active; a stalled admitted
+ // request must hold the affected route without stopping/starting any writer.
+ const bounded=createOneWriterAdmission({a:a2.api,b:b.api},{preflightWaitMs:50,drainWaitMs:200,bodyWaitMs:5000});
+ const boundedServer=http.createServer(bounded.handler);await listen(boundedServer);
+ try{
+  const base='http://127.0.0.1:'+boundedServer.address().port;
+  const scoped=(key,i,route)=>fetch(base+'/tenant/'+key+route,{headers:{Authorization:'Bearer '+i.token,'X-Customli-Location':i.locationId}});
+  let releasePreflight,stopped=false, replacementStarted=false;
+  const preflightGate=new Promise(resolve=>{releasePreflight=resolve});
+  const callbacks={stopOld:async()=>{stopped=true;return false},startNew:async()=>{replacementStarted=true;return a2.api},verifyReady:async()=>true};
+  await assert.rejects(bounded.handoff('a',{...callbacks,preflight:()=>preflightGate}),/preflight deadline/);
+  releasePreflight(true);
+  assert.equal(bounded.state('a').phase,'active');assert.equal(stopped,false);
+  assert.equal((await scoped('a',a.i,'/shift')).status,200);
+  const before=snapshot(a2), drainCommand=command(pa,sa), bytes=JSON.stringify(drainCommand);
+  let stalled;const finished=new Promise((resolve,reject)=>{stalled=http.request(base+'/tenant/a/orders',{method:'POST',headers:{Authorization:'Bearer '+a.i.token,'X-Customli-Location':a.i.locationId,'Content-Type':'application/json','Content-Length':Buffer.byteLength(bytes)}},res=>{let raw='';res.on('data',c=>raw+=c);res.on('end',()=>resolve({status:res.statusCode,data:JSON.parse(raw)}));});stalled.on('error',reject);stalled.write(bytes.slice(0,-1));});
+  await until(()=>bounded.state('a').active===1,'stalled body not admitted');
+  await assert.rejects(bounded.handoff('a',{...callbacks,preflight:async()=>true}),/drain deadline/);
+  assert.equal(bounded.state('a').phase,'held');assert.equal(stopped,false);assert.equal(replacementStarted,false);assert.deepEqual(snapshot(a2),before);
+  assert.equal((await scoped('a',a.i,'/shift')).status,503);assert.equal((await scoped('b',b.i,'/shift')).status,200);
+  stalled.end(bytes.slice(-1));ok(await finished,201);
+  assert.equal(snapshot(a2).orders.length,before.orders.length+1);assert.equal(bounded.state('a').phase,'held');
+  await assert.rejects(bounded.handoff('a',{...callbacks,preflight:async()=>true}),/not available/);
+  assert.equal(stopped,false);assert.equal(replacementStarted,false);
+  console.log('PASS preflight deadline restores old admission; drain deadline holds only affected tenant, no lifecycle calls, already-admitted payment completes exactly once');
+ }finally{boundedServer.closeAllConnections();await new Promise(r=>boundedServer.close(r));}
 }finally{await Promise.all(children.map(stop));if(routerServer){routerServer.closeAllConnections();await new Promise(r=>routerServer.close(r));}if(timeoutServer){timeoutServer.closeAllConnections();await new Promise(r=>timeoutServer.close(r));}await new Promise(r=>auth.close(r));rmSync(root,{recursive:true,force:true})}

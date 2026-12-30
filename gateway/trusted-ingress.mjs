@@ -47,7 +47,7 @@ export function verifiedScope(identity){
 }
 const validPath=raw=>{if(typeof raw!=='string'||raw.length>8192||!raw.startsWith('/')||raw.startsWith('//')||/[\r\n]/.test(raw))return false;
  const path=raw.split('?')[0];return !path.includes('..')&&!path.includes('\\')&&!/%(?:2e|2f|5c)/i.test(path);};
-export function createTrustedIngress(entries,{verify,maxQueue=8,waitMs=4000,bodyWaitMs=10000,proxyWaitMs=15000,apiPrefix='/v5-test/api'}={}){
+export function createTrustedIngress(entries,{verify,maxQueue=8,waitMs=4000,bodyWaitMs=10000,proxyWaitMs=15000,preflightWaitMs=30000,drainWaitMs=45000,apiPrefix='/v5-test/api'}={}){
  if(typeof verify!=='function'||!['/v5-test/api','/v5/api'].includes(apiPrefix)||!Array.isArray(entries)||entries.length<1)throw Error('Verified ingress configuration required');
  const scopes=new Map(),keys=new Map(),targets=new Set();
  for(const e of entries){
@@ -59,7 +59,7 @@ export function createTrustedIngress(entries,{verify,maxQueue=8,waitMs=4000,body
   const route={...e,allowed,target,epoch:e.epoch};keys.set(e.key,route);scopes.set(scopeKey(e.tenantId,e.locationId),route);
  }
  const canForward=(key,target)=>{const e=keys.get(key);try{return !!e&&e.target===target&&e.allowed.has(target)&&e.fence.canAdmit({epoch:e.epoch})===true;}catch{return false;}};
- const admission=createOneWriterAdmission(Object.fromEntries([...keys].map(([k,e])=>[k,e.target])),{maxQueue,waitMs,bodyWaitMs,proxyWaitMs,canForward:async(key,target,req)=>{
+ const admission=createOneWriterAdmission(Object.fromEntries([...keys].map(([k,e])=>[k,e.target])),{maxQueue,waitMs,bodyWaitMs,proxyWaitMs,preflightWaitMs,drainWaitMs,canForward:async(key,target,req)=>{
   if(!canForward(key,target))return false;
   const e=keys.get(key),token=req.headers.authorization?.slice(7);
   try{const actual=verifiedScope(await verify(token));return actual.tenantId===e.tenantId&&actual.locationId===e.locationId&&canForward(key,target);}catch{return false;}

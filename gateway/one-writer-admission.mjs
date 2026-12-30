@@ -5,12 +5,18 @@ const HOP=new Set(['connection','keep-alive','proxy-authenticate','proxy-authori
 const endpoint=value=>{const u=new URL(value);if(u.protocol!=='http:'||u.hostname!=='127.0.0.1'||!u.port||u.username||u.password||u.search||u.hash||!['/v5-test/api','/v5/api'].includes(u.pathname))throw Error('Only fixed isolated loopback API endpoints');return u.href;};
 const json=(res,status,message)=>{if(!res.destroyed&&!res.headersSent){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store',...(status===503?{'Retry-After':'1'}:{})});res.end(JSON.stringify({message}));}};
 function body(req,ms){return new Promise((resolve,reject)=>{const chunks=[];let size=0,done=false;const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);req.off('data',data);req.off('end',end);req.off('aborted',abort);req.off('error',abort);if(error){req.once('error',()=>{});req.resume();reject(error);}else resolve(value);};const abort=()=>finish(Object.assign(Error('Request interrupted'),{status:400}));const data=c=>{size+=c.length;if(size>MAX_BODY)return finish(Object.assign(Error('Request too large'),{status:413}));chunks.push(c);};const end=()=>finish(null,Buffer.concat(chunks));const timer=setTimeout(()=>finish(Object.assign(Error('Request body timed out'),{status:408})),ms);req.on('data',data);req.once('end',end);req.once('aborted',abort);req.once('error',abort);if(req.readableEnded)end();if(req.aborted)abort();});}
+async function withDeadline(work,ms,message){
+ let timer;
+ try{return await Promise.race([Promise.resolve().then(work),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(message)),ms);})]);}
+ finally{clearTimeout(timer);}
+}
 function eligible(req,route,bytes){
  if(req.method!=='POST'||route!=='/orders'||!String(req.headers['content-type']||'').toLowerCase().startsWith('application/json'))return false;
  try{const p=JSON.parse(bytes.toString('utf8'));return typeof p.idempotencyKey==='string'&&p.idempotencyKey.length>0&&p.idempotencyKey.length<=100&&typeof p.expectedShiftId==='string'&&Number.isSafeInteger(p.expectedTotalMinor)&&Array.isArray(p.items)&&p.items.length>0;}catch{return false;}
 }
-export function createOneWriterAdmission(initial,{maxQueue=8,waitMs=4000,bodyWaitMs=10000,proxyWaitMs=15000,canForward=()=>true}={}){
+export function createOneWriterAdmission(initial,{maxQueue=8,waitMs=4000,bodyWaitMs=10000,proxyWaitMs=15000,preflightWaitMs=30000,drainWaitMs=45000,canForward=()=>true}={}){
  if(!Number.isSafeInteger(maxQueue)||maxQueue<1||maxQueue>16||!Number.isSafeInteger(waitMs)||waitMs<1||waitMs>10000||!Number.isSafeInteger(bodyWaitMs)||bodyWaitMs<1||bodyWaitMs>15000||!Number.isSafeInteger(proxyWaitMs)||proxyWaitMs<1||proxyWaitMs>30000)throw Error('Invalid bounded queue configuration');
+ if(!Number.isSafeInteger(preflightWaitMs)||preflightWaitMs<1||preflightWaitMs>120000||!Number.isSafeInteger(drainWaitMs)||drainWaitMs<1||drainWaitMs>120000)throw Error('Invalid bounded handoff deadlines');
  const routes=new Map(Object.entries(initial).map(([key,value])=>{if(!/^[a-z0-9-]{1,40}$/.test(key))throw Error('Invalid route key');return [key,{key,target:endpoint(value),phase:'active',active:0,waiting:[],reserved:0,idle:[],changing:false}]}));
  function hold(s){s.active++;return()=>{if(--s.active===0){for(const r of s.idle.splice(0))r();}};}
  function settle(s,item,ok){if(item.done)return;item.done=true;clearTimeout(item.timer);item.res.off('close',item.closed);const i=s.waiting.indexOf(item);if(i>=0)s.waiting.splice(i,1);item.resolve(ok);}
@@ -52,9 +58,12 @@ export function createOneWriterAdmission(initial,{maxQueue=8,waitMs=4000,bodyWai
    s.changing=true;
    try{
      // Candidate proof MUST be isolated from the operational DB and workers.
-     if(await preflight()!==true)throw Error('Candidate preflight refused');
-     s.phase='draining';if(s.active)await new Promise(resolve=>s.idle.push(resolve));
+     if(await withDeadline(preflight,preflightWaitMs,'Candidate preflight deadline exceeded')!==true)throw Error('Candidate preflight refused');
+     s.phase='draining';
      try{
+       if(s.active){let onIdle;try{await withDeadline(()=>new Promise(resolve=>{onIdle=resolve;s.idle.push(resolve);if(!s.active)resolve();}),drainWaitMs,'Admitted work drain deadline exceeded');}finally{const i=s.idle.indexOf(onIdle);if(i>=0)s.idle.splice(i,1);}}
+       // Never stop a writer while an admitted request is still outstanding.
+       if(s.active)throw Error('Admitted work still outstanding');
        if(await stopOld()!==true)throw Error('Old writer exit not verified');
        // Only after actual old-process exit may the replacement open this DB.
        const target=endpoint(await startNew());if(await verifyReady(target)!==true)throw Error('Replacement readiness refused');
