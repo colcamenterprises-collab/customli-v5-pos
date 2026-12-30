@@ -96,7 +96,10 @@ jobs:
               base=root/name;actual=digest_files([p.relative_to(base) for p in base.rglob('*') if p.is_file()],base)
               if actual!=att['state']['builds'][name]:raise SystemExit('Packaged fallback build differs from tested build: '+name)
           PY
-          (cd "$RUNNER_TEMP/fallback-package" && find . -mindepth 1 -printf '%P\0' | tar --no-recursion -czf "$RUNNER_TEMP/fallback-artifact/pos-compatibility-fallback.tar.gz" --null -T -)
+          # npm may use same-inode regular dependency files (esbuild); materialize each without following symlinks.
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s contract/scripts -p 'test_verify_fallback_package_tar.py'
+          (cd "$RUNNER_TEMP/fallback-package" && find . -mindepth 1 -printf '%P\0' | tar --hard-dereference --no-recursion -czf "$RUNNER_TEMP/fallback-artifact/pos-compatibility-fallback.tar.gz" --null -T -)
+          python3 contract/scripts/verify-fallback-package-tar.py --archive "$RUNNER_TEMP/fallback-artifact/pos-compatibility-fallback.tar.gz" --source "$RUNNER_TEMP/fallback-package"
           cp "$RUNNER_TEMP/candidate-proof.json" "$RUNNER_TEMP/fallback-attestation.json" "$RUNNER_TEMP/fallback-artifact/"
           python3 - "$RUNNER_TEMP/fallback-artifact" <<'PY'
           import hashlib,json,os,pathlib,sys
