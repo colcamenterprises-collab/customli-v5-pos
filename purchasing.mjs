@@ -39,9 +39,23 @@ export function migratePurchasing(db){
   db.exec('ALTER TABLE purchasing_categories ADD COLUMN recipe_eligible INTEGER NOT NULL DEFAULT 1');
   db.prepare("UPDATE purchasing_categories SET recipe_eligible=0 WHERE name IN ('Admin','Cleaning')").run();
  }
- db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS purchasing_supplier_sku ON food_ingredients(supplier_id,supplier_sku) WHERE supplier_id IS NOT NULL AND supplier_sku<>'';
- CREATE UNIQUE INDEX IF NOT EXISTS purchasing_supplier_product ON food_ingredients(supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE supplier_id IS NOT NULL;
- CREATE INDEX IF NOT EXISTS purchasing_category ON food_ingredients(category_id,active);`);
+ // Add nullable scope before the later generic tenant migration; do not adopt legacy rows.
+ // Keep historical index names so older startup migrations cannot recreate global uniqueness.
+ // NOCASE matches the API identity lookup. An existing case collision fails without changing rows.
+ db.exec('BEGIN IMMEDIATE');try{
+  if(!hasColumn(db,'food_ingredients','tenant_id'))db.exec('ALTER TABLE food_ingredients ADD COLUMN tenant_id TEXT');
+  const indexes={
+   purchasing_supplier_sku:"CREATE UNIQUE INDEX purchasing_supplier_sku ON food_ingredients(tenant_id,supplier_id,supplier_sku COLLATE NOCASE) WHERE tenant_id IS NOT NULL AND supplier_id IS NOT NULL AND supplier_sku<>''",
+   purchasing_supplier_product:"CREATE UNIQUE INDEX purchasing_supplier_product ON food_ingredients(tenant_id,supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE tenant_id IS NOT NULL AND supplier_id IS NOT NULL",
+   purchasing_supplier_sku_legacy:"CREATE UNIQUE INDEX purchasing_supplier_sku_legacy ON food_ingredients(supplier_id,supplier_sku COLLATE NOCASE) WHERE tenant_id IS NULL AND supplier_id IS NOT NULL AND supplier_sku<>''",
+   purchasing_supplier_product_legacy:"CREATE UNIQUE INDEX purchasing_supplier_product_legacy ON food_ingredients(supplier_id,name COLLATE NOCASE,brand COLLATE NOCASE) WHERE tenant_id IS NULL AND supplier_id IS NOT NULL"
+  };
+  for(const [index,sql] of Object.entries(indexes)){
+   const existing=db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(index)?.sql;
+   if(existing!==sql){db.exec('DROP INDEX IF EXISTS '+index);db.exec(sql)}
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS purchasing_category ON food_ingredients(category_id,active);CREATE INDEX IF NOT EXISTS food_ingredients_tenant_id ON food_ingredients(tenant_id);COMMIT');
+ }catch(e){db.exec('ROLLBACK');throw e}
  // Seed once, never on every restart. Renamed/deleted categories, even an intentionally
  // empty catalogue, must remain the tenant's choice. Existing catalogues are left intact.
  db.exec('CREATE TABLE IF NOT EXISTS purchasing_catalogue_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
@@ -68,8 +82,13 @@ function tenantCurrency(db){
  if(table){const row=db.prepare("SELECT profile_json FROM restaurant_setup WHERE id='primary'").get();if(row){try{const value=JSON.parse(row.profile_json).currency;if(/^[A-Z]{3}$/.test(value))return value}catch{}}}
  return process.env.V5_CURRENCY||'THB';
 }
-const getItem=(db,id)=>db.prepare(itemQuery+' WHERE i.id=?').get(id);
-function dedicatedTenant(db,user){const configured=process.env.PLATFORM_TENANT_ID,tenant=configured||user.tenantId||null;if(configured&&user.tenantId!==configured)error(403,'This restaurant is unavailable.');for(const table of ['food_ingredients','purchasing_categories'])if(hasColumn(db,table,'tenant_id')){const foreign=tenant?db.prepare('SELECT 1 FROM '+table+' WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(tenant):db.prepare('SELECT 1 FROM '+table+' WHERE tenant_id IS NOT NULL LIMIT 1').get();if(foreign)error(403,'This purchasing catalogue requires exact restaurant scope.');}return tenant;}
+// NULL records are visible only to an unscoped legacy process or the configured
+// dedicated tenant. Never let an unbound tenant read a legacy item by explicit ID.
+const legacyVisible=tenant=>tenant===null||process.env.PLATFORM_TENANT_ID===tenant;
+const visibleItems=(alias='i')=>`(${alias}.tenant_id IS ? OR (${alias}.tenant_id IS NULL AND ?=1))`;
+const scopeArgs=tenant=>[tenant,Number(legacyVisible(tenant))];
+const getItem=(db,id,tenant=null)=>db.prepare(itemQuery+' WHERE i.id=? AND '+visibleItems()).get(id,...scopeArgs(tenant));
+function dedicatedTenant(db,user){const configured=process.env.PLATFORM_TENANT_ID,tenant=configured||user.tenantId||null;/* Suppliers and legacy categories are dedicated-store metadata, not shared tenant tables. */if(!configured&&user.tenantId||configured&&user.tenantId!==configured)error(403,'This restaurant is unavailable.');for(const table of ['food_ingredients','purchasing_categories'])if(hasColumn(db,table,'tenant_id')){const foreign=tenant?db.prepare('SELECT 1 FROM '+table+' WHERE tenant_id IS NOT NULL AND tenant_id<>? LIMIT 1').get(tenant):db.prepare('SELECT 1 FROM '+table+' WHERE tenant_id IS NOT NULL LIMIT 1').get();if(foreign)error(403,'This purchasing catalogue requires exact restaurant scope.');}return tenant;}
 function linkedHistory(db,id){return [['food_recipe_components','ingredient_id'],['recipe_cost_lines','item_id'],['food_modifier_ingredients','ingredient_id'],['stock_count_entries','item_id'],['stock_movements','item_id'],['stock_item_policies','item_id'],['stock_requisition_items','item_id'],['stock_purchase_lines','item_id'],['stock_schedule_items','item_id'],['stock_count_hints','item_id'],['purchasing_price_history','item_id']].some(([table,column])=>hasTable(db,table)&&hasColumn(db,table,column)&&db.prepare('SELECT 1 FROM '+table+' WHERE '+column+'=? LIMIT 1').get(id))||[['order_item_cost_snapshots','components_json'],['stock_audit','previous_json'],['stock_audit','next_json'],['stock_closing_purchase_declarations','entries_json'],['stock_closing_purchase_declarations','receipts_json'],['stock_variance_snapshots','calculation_json']].some(([table,column])=>hasTable(db,table)&&hasColumn(db,table,column)&&db.prepare('SELECT 1 FROM '+table+' WHERE instr(lower(CAST('+column+' AS TEXT)),lower(?))>0 LIMIT 1').get(id));}
 function getAvailabilityItem(db,user,id){
  const hasTenant=db.prepare('PRAGMA table_info(food_ingredients)').all().some(column=>column.name==='tenant_id');
@@ -81,15 +100,23 @@ function getAvailabilityItem(db,user,id){
  return db.prepare(itemQuery+' WHERE i.id=? AND '+condition).get(id,tenant);
 }
 const norm=value=>String(value??'').trim().toLocaleLowerCase();
-function match(db,row){
- if(row.id){const found=getItem(db,String(row.id));if(!found)error(409,'An item selected for update no longer exists. Refresh the preview.');return found}
- const skuMatches=row.supplierId&&row.supplierSku?db.prepare('SELECT id FROM food_ingredients WHERE supplier_id=? AND supplier_sku=? COLLATE NOCASE').all(row.supplierId,row.supplierSku):[];
+function match(db,row,tenant){
+ const visible=visibleItems('i'),scope=scopeArgs(tenant);
+ // A legacy-only implicit hit is not a tenant-owned item. Explicit IDs can
+ // select it (in its configured dedicated process); imports must not adopt it.
+ const own=hits=>hits.filter(hit=>hit.tenant_id===tenant);
+ if(row.id){const found=getItem(db,String(row.id),tenant);if(!found)error(409,'An item selected for update no longer exists. Refresh the preview.');return found}
+ const skuVisible=row.supplierId&&row.supplierSku?db.prepare('SELECT i.id,i.tenant_id FROM food_ingredients i WHERE i.supplier_id=? AND i.supplier_sku=? COLLATE NOCASE AND '+visible).all(row.supplierId,row.supplierSku,...scope):[];
+ if(skuVisible.length>1)error(409,'Several visible items share this supplier SKU. Choose the correct item.');
+ const skuMatches=own(skuVisible);
  if(skuMatches.length>1)error(409,'Several items share this supplier SKU. Choose the correct item.');
- const extMatches=row.externalId?db.prepare('SELECT i.id,i.supplier_id,i.supplier_sku,i.name,i.brand,s.name AS supplier_name FROM food_ingredients i LEFT JOIN purchasing_suppliers s ON s.id=i.supplier_id WHERE i.external_id=?').all(row.externalId).filter(x=>row.supplierId?x.supplier_id===row.supplierId:row.supplier?norm(x.supplier_name)===norm(row.supplier):!x.supplier_id):[];
+ const extVisible=row.externalId?db.prepare('SELECT i.id,i.tenant_id,i.supplier_id,i.supplier_sku,i.name,i.brand,s.name AS supplier_name FROM food_ingredients i LEFT JOIN purchasing_suppliers s ON s.id=i.supplier_id WHERE i.external_id=? AND '+visible).all(row.externalId,...scope).filter(x=>row.supplierId?x.supplier_id===row.supplierId:row.supplier?norm(x.supplier_name)===norm(row.supplier):!x.supplier_id):[];
+ if(extVisible.length>1||skuVisible.length&&extVisible.length&&skuVisible[0].id!==extVisible[0].id)error(409,'Supplier SKU and source ID identify conflicting purchasing items. Choose the correct item.');
+ const extMatches=own(extVisible);
  if(extMatches.length>1||skuMatches.length&&extMatches.length&&skuMatches[0].id!==extMatches[0].id)error(409,'Supplier SKU and source ID identify conflicting purchasing items. Choose the correct item.');
- if(skuMatches.length){const existing=getItem(db,skuMatches[0].id);if(row.externalId&&existing.external_id&&existing.external_id!==row.externalId)error(409,'This SKU belongs to another source item. Review the exact identity.');return existing;}
- if(extMatches.length){const hit=extMatches[0];if(norm(hit.name)!==norm(row.name)||norm(hit.brand)!==norm(row.brand)||row.supplierSku&&hit.supplier_sku&&norm(hit.supplier_sku)!==norm(row.supplierSku))error(409,'This previous item ID belongs to another product or supplier SKU. Choose the correct item.');return getItem(db,hit.id)}
- const options=db.prepare("SELECT id FROM food_ingredients WHERE name=? COLLATE NOCASE AND brand=? COLLATE NOCASE AND COALESCE(supplier_id,'')=?").all(row.name,row.brand||'',row.supplierId||'');
+ if(skuMatches.length){const existing=getItem(db,skuMatches[0].id,tenant);if(row.externalId&&existing.external_id&&existing.external_id!==row.externalId)error(409,'This SKU belongs to another source item. Review the exact identity.');return existing;}
+ if(extMatches.length){const hit=extMatches[0];if(norm(hit.name)!==norm(row.name)||norm(hit.brand)!==norm(row.brand)||row.supplierSku&&hit.supplier_sku&&norm(hit.supplier_sku)!==norm(row.supplierSku))error(409,'This previous item ID belongs to another product or supplier SKU. Choose the correct item.');return getItem(db,hit.id,tenant)}
+ const options=db.prepare("SELECT id FROM food_ingredients WHERE name=? COLLATE NOCASE AND brand=? COLLATE NOCASE AND COALESCE(supplier_id,'')=? AND tenant_id IS ?").all(row.name,row.brand||'',row.supplierId||'',tenant);
  if(options.length)error(409,'An existing item has this supplier, brand and name. Choose its exact ID rather than update by name.');
  return null;
 }
@@ -123,7 +150,7 @@ function save(db,user,input,source='manual edit',existing=null){
   db.prepare(`UPDATE food_ingredients SET ${dbNames.map(x=>x+'=?').join(',')},updated_at=? WHERE id=?`).run(...fieldNames.map(x=>row[x]),now,id);
   history(db,user,id,existing.pack_cost_minor,row.purchaseCostMinor,row.lastUpdated,source);
  }else{const scoped=hasColumn(db,'food_ingredients','tenant_id')&&(process.env.PLATFORM_TENANT_ID||user.tenantId);const names=['id',...dbNames,'updated_at',...(scoped?['tenant_id']:[])],values=[id,...fieldNames.map(x=>row[x]),now,...(scoped?[scoped]:[])];db.prepare('INSERT INTO food_ingredients('+names.join(',')+') VALUES('+names.map(()=>'?').join(',')+')').run(...values);}
- audit(db,user,'purchasing_item',id,existing?'updated':'created');return getItem(db,id);
+ audit(db,user,'purchasing_item',id,existing?'updated':'created');return getItem(db,id,process.env.PLATFORM_TENANT_ID||user.tenantId||null);
 }
 function atomicSave(db,user,input,existing=null){db.exec('BEGIN IMMEDIATE');try{const item=save(db,user,input,'manual edit',existing);db.exec('COMMIT');return item}catch(e){db.exec('ROLLBACK');throw e}}
 const csvCell=value=>'"'+String(value??'').replaceAll('"','""')+'"';
@@ -171,7 +198,7 @@ export function handlePurchasing(url,method,res,db,user,body){
   if(p[0]==='export'&&method==='GET'){
    const ids=url.searchParams.get('ids')?.split(',').filter(Boolean)||null;
    if(ids?.length>5000)error(400,'Select fewer items for export.');
-   const all=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all().filter(r=>!ids||ids.includes(r.id));
+   const all=db.prepare(itemQuery+' WHERE '+visibleItems()+' ORDER BY i.name COLLATE NOCASE').all(...scopeArgs(tenant)).filter(r=>!ids||ids.includes(r.id));
    const csv=[exportFields.map(csvCell).join(','),...all.map(r=>exportFields.map(f=>csvCell(r[f])).join(','))].join('\r\n')+'\r\n';
    res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':'attachment; filename="purchasing.csv"','Cache-Control':'no-store'});res.end('\uFEFF'+csv);return true;
   }
@@ -182,10 +209,10 @@ export function handlePurchasing(url,method,res,db,user,body){
     const seen=new Set(),proposals=b.records.map((r,index)=>{
      const supplier=r.supplierId?db.prepare('SELECT id,name FROM purchasing_suppliers WHERE id=?').get(r.supplierId):db.prepare('SELECT id,name FROM purchasing_suppliers WHERE name=? COLLATE NOCASE').get(r.supplier||'');
      if(!supplier||r.supplier&&norm(r.supplier)!==norm(supplier.name))error(400,'Row '+(index+1)+': choose a known supplier.');
-     const sku=name(r.supplierSku,'supplier SKU'),matches=db.prepare('SELECT id FROM food_ingredients WHERE supplier_id=? AND supplier_sku=? COLLATE NOCASE').all(supplier.id,sku);
-     if(matches.length!==1)error(409,'Row '+(index+1)+': exactly one purchasing item must match this supplier and SKU.');
+     const sku=name(r.supplierSku,'supplier SKU'),matches=db.prepare('SELECT i.id,i.tenant_id FROM food_ingredients i WHERE i.supplier_id=? AND i.supplier_sku=? COLLATE NOCASE AND '+visibleItems()).all(supplier.id,sku,...scopeArgs(tenant));
+     if(matches.length!==1||matches[0].tenant_id!==tenant)error(409,'Row '+(index+1)+': exactly one purchasing item must match this supplier and SKU.');
      const id=matches[0].id;if(seen.has(id))error(409,'The same supplier SKU appears twice in the upload.');seen.add(id);
-     const item=getItem(db,id),newCost=r.purchaseCostMinor!==undefined?amount(r.purchaseCostMinor,'purchase cost'):money(r.purchaseCost);
+     const item=getItem(db,id,tenant),newCost=r.purchaseCostMinor!==undefined?amount(r.purchaseCostMinor,'purchase cost'):money(r.purchaseCost);
      const effective=r.lastUpdated||stamp().slice(0,10);if(!/^\d{4}-\d\d-\d\d$/.test(effective)||Number.isNaN(Date.parse(effective)))error(400,'Row '+(index+1)+': choose a valid effective date.');
      return {id,name:item.name,supplierId:supplier.id,supplierSku:sku,previousCostMinor:item.pack_cost_minor,newCostMinor:newCost,updatedAt:item.updated_at,effective,currentVersion:previewHash(item)};
     });
@@ -212,7 +239,7 @@ export function handlePurchasing(url,method,res,db,user,body){
      if(r.categoryId&&!category||category&&categoryLabel&&norm(category.name)!==norm(categoryLabel))error(409,'The selected category does not match the uploaded label.');
      if(categoryLabel&&!category){const prior=newCategories.get(norm(categoryLabel));if(prior&&prior!==categoryLabel)error(409,'Category labels conflict in the upload. Choose an exact label.');newCategories.set(norm(categoryLabel),categoryLabel);}
      const prepared={...r,supplier:supplierLabel??undefined,supplierId:supplier?.id||null,category:categoryLabel??undefined,categoryId:category?.id||null};
-     const existing=match(db,prepared);if(!categoryLabel&&!r.categoryId&&existing)prepared.categoryId=existing.category_id??null;
+     const existing=match(db,prepared,tenant);if(!categoryLabel&&!r.categoryId&&existing)prepared.categoryId=existing.category_id??null;
      const row=validate(db,prepared,existing);
      const key=existing?.id||norm((row.supplierId||supplierLabel)+'|'+row.supplierSku+'|'+row.name+'|'+row.brand);
      if(seen.has(key))error(409,'The upload contains the same item more than once. Review row '+(index+1)+'.');seen.add(key);
@@ -226,16 +253,16 @@ export function handlePurchasing(url,method,res,db,user,body){
     for(const proposal of proposals){const r={...proposal.prepared};
      if(!r.supplierId&&r.supplier)r.supplierId=db.prepare('SELECT id FROM purchasing_suppliers WHERE name=? COLLATE NOCASE').get(r.supplier).id;
      if(!r.categoryId&&r.category)r.categoryId=db.prepare('SELECT id FROM purchasing_categories WHERE name=? COLLATE NOCASE').get(r.category).id;
-     save(db,user,r,'CSV or XLSX import',proposal.id?getItem(db,proposal.id):null);
+     save(db,user,r,'CSV or XLSX import',proposal.id?getItem(db,proposal.id,tenant):null);
     }
     db.exec('COMMIT');send(res,200,{ok:true,created:summary.create,updated:summary.update,atomic:true});return true;
    }catch(e){if(commit)db.exec('ROLLBACK');throw e}
   }
   if(p[0]==='items'&&p.length===1&&method==='GET'){
-   const items=db.prepare(itemQuery+' ORDER BY i.name COLLATE NOCASE').all();send(res,200,{items:localizedStockItems(db,user,items)});return true;
+   const items=db.prepare(itemQuery+' WHERE '+visibleItems()+' ORDER BY i.name COLLATE NOCASE').all(...scopeArgs(tenant));send(res,200,{items:localizedStockItems(db,user,items)});return true;
   }
   if(p[0]==='items'&&p[1]&&p[2]==='history'&&method==='GET'){
-   if(!getItem(db,p[1]))error(404,'Item not found.');send(res,200,{history:db.prepare('SELECT * FROM purchasing_price_history WHERE item_id=? ORDER BY recorded_at DESC').all(p[1])});return true;
+   if(!getItem(db,p[1],tenant))error(404,'Item not found.');send(res,200,{history:db.prepare('SELECT * FROM purchasing_price_history WHERE item_id=? ORDER BY recorded_at DESC').all(p[1])});return true;
   }
   if(p[0]==='items'&&method==='POST'&&!p[1]){const item=atomicSave(db,user,b);send(res,201,{item});return true}
   if(p[0]==='items'&&p[1]){
@@ -251,7 +278,7 @@ export function handlePurchasing(url,method,res,db,user,body){
     }catch(e){db.exec('ROLLBACK');throw e}
     send(res,200,{item});return true;
    }
-   const existing=getItem(db,p[1]);if(!existing)error(404,'Item not found.');
+   const existing=getItem(db,p[1],tenant);if(!existing)error(404,'Item not found.');
    if(method==='PATCH'){
     const merged={...existing,name:b.name??existing.name,brand:b.brand??existing.brand,supplierId:Object.hasOwn(b,'supplierId')?b.supplierId:existing.supplier_id,supplierSku:b.supplierSku??existing.supplier_sku,supplierProductName:b.supplierProductName??existing.supplier_product_name,supplierUrl:b.supplierUrl??existing.supplier_url,currency:b.currency??existing.currency,categoryId:Object.hasOwn(b,'categoryId')?b.categoryId:existing.category_id,packType:b.packType??existing.pack_type,unitsPerPack:Object.hasOwn(b,'unitsPerPack')?b.unitsPerPack:existing.units_per_pack,eachQuantity:Object.hasOwn(b,'eachQuantity')?b.eachQuantity:existing.each_quantity,eachUnit:Object.hasOwn(b,'eachUnit')?b.eachUnit:existing.each_unit,packQuantity:Object.hasOwn(b,'packQuantity')?b.packQuantity:existing.pack_quantity,packUnit:Object.hasOwn(b,'packUnit')?b.packUnit:existing.pack_unit,purchaseCostMinor:b.purchaseCostMinor!==undefined?b.purchaseCostMinor:b.purchaseCost!==undefined?undefined:existing.pack_cost_minor,purchaseCost:b.purchaseCost,lastUpdated:b.lastUpdated??existing.last_updated,notes:b.notes??existing.notes,promotion:b.promotion??existing.promotion,externalId:b.externalId??existing.external_id,sourceBaseUnit:b.sourceBaseUnit??existing.source_base_unit,sourceUnitCost:b.sourceUnitCost??existing.source_unit_cost,equivalenceKey:b.equivalenceKey??existing.equivalence_key,active:b.active??existing.active};
     const item=atomicSave(db,user,merged,existing);send(res,200,{item});return true;

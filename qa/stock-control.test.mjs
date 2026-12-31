@@ -20,7 +20,7 @@ function fixture(){const db=new DatabaseSync(':memory:');db.exec(`PRAGMA foreign
  INSERT INTO shifts VALUES('shift','2026-11-20T00:00:00Z',NULL,0);`);
  migrateFoodModel(db);migratePurchasing(db);migrateRecipeCosting(db);migrateStockControl(db);migrateShiftReconciliation(db);
  migrateMenuAdmin(db);db.exec("INSERT INTO categories(id,name) VALUES('burgers-category','Burgers')");
- db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('beef','Beef','g',1,'kg',30000,'2026-11-20',1,'each'),('roll','Roll','each',12,'each',12000,'2026-11-20',1,'each')");return db}
+ db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit,tenant_id) VALUES('beef','Beef','g',1,'kg',30000,'2026-11-20',1,'each','a'),('roll','Roll','each',12,'each',12000,'2026-11-20',1,'each','a')");return db}
 function call(db,path,method='GET',body={},user={id:'owner',role:'Owner',tenantId:'a',device:{locationId:'one'}}){let result;const res={writeHead(status){result={status}},end(s){result.body=JSON.parse(s)}};handleStockControl(new URL('https://example.test/v5/api/stock-control'+path),method,res,db,user,body);return result}
 
 test('closing catalogue shows active Purchasing category labels without changing item eligibility',()=>{
@@ -386,7 +386,7 @@ test('manual close counts configured items, does not seed PAR orders, and keeps 
 
 test('nightly picker and writes do not expose another tenant catalogue',()=>{
  const db=fixture();
- db.exec("ALTER TABLE food_ingredients ADD COLUMN tenant_id TEXT; UPDATE food_ingredients SET tenant_id='b',supplier_sku='other-secret-sku' WHERE id='beef';");
+ db.exec("UPDATE food_ingredients SET tenant_id='b',supplier_sku='other-secret-sku' WHERE id='beef'; UPDATE food_ingredients SET tenant_id=NULL WHERE id='roll';");
  const original=process.env.PLATFORM_TENANT_ID;process.env.PLATFORM_TENANT_ID='a';
  try{
   const current=call(db,'/items');
@@ -425,7 +425,7 @@ test('nightly count hints are scoped, optional and frozen with an existing count
 
 test('nightly snapshot requires every original item and displays original bag and can unit after catalogue edits',()=>{
  const db=fixture();
- db.exec("UPDATE food_ingredients SET name='Frozen fries',pack_quantity=2,pack_type='Bag' WHERE id='beef'; INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit) VALUES('drink','Soda can','ml',24,'each',18000,'now',325,'ml');");
+ db.exec("UPDATE food_ingredients SET name='Frozen fries',pack_quantity=2,pack_type='Bag' WHERE id='beef'; INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit,tenant_id) VALUES('drink','Soda can','ml',24,'each',18000,'now',325,'ml','a');");
  assert.equal(call(db,'/items/beef/nightly','PATCH',{countEnabled:true,countUnit:'purchase'}).status,200);
  assert.equal(call(db,'/items/drink/nightly','PATCH',{countEnabled:true,countUnit:'each'}).status,200);
  const started=call(db,'/counts','POST',{shiftId:'shift'}).body;
@@ -522,7 +522,7 @@ test('an entirely rejected shipment can be replaced without repeating approval',
 });
 
 test('a case of 24 each at 325 ml stays one historical case rather than being re-priced at 355 ml',()=>{
- const db=fixture();db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit,pack_type,currency) VALUES('cola','Canned cola','ml',24,'each',14000,'then',325,'ml','Case','THB');");
+ const db=fixture();db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,each_quantity,each_unit,pack_type,currency,tenant_id) VALUES('cola','Canned cola','ml',24,'each',14000,'then',325,'ml','Case','THB','a');");
  const id=call(db,'/requisitions','POST',{shiftId:'shift',mode:'manual'}).body.id,path='/requisitions/'+id;
  assert.equal(call(db,path+'/items','PUT',{items:[{itemId:'cola',quantity:1,unit:'purchase'}]}).status,200);
  assert.equal(call(db,path+'/submit','POST').status,200);
@@ -894,7 +894,7 @@ test('daily form item/category gates independently affect future shifts only and
  const change=(kind,id,visible,expectedRevision)=>request('/daily-form-visibility','PUT',{kind,id,visible,expectedRevision});
  try{
   Object.assign(process.env,{PLATFORM_TENANT_ID:env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:env.PLATFORM_LOCATION_ID});
-  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; INSERT INTO purchasing_categories(id,name,active) VALUES('fresh','Fresh Food',1),('shelf','Shelf Items',1); UPDATE food_ingredients SET category_id='fresh' WHERE id IN ('beef','roll'); INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id) VALUES('sauce','Sauce','g',1,'kg',15000,'2026-11-20','shelf');");
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; INSERT INTO purchasing_categories(id,name,active) VALUES('fresh','Fresh Food',1),('shelf','Shelf Items',1); UPDATE food_ingredients SET category_id='fresh' WHERE id IN ('beef','roll'); INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id,tenant_id) VALUES('sauce','Sauce','g',1,'kg',15000,'2026-11-20','shelf','a');");
   assert.equal(request('/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
   for(const [id,unit] of [['beef','kg'],['roll','each']])assert.equal(request('/items/'+id,'PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:unit}).status,200);
   const initial=request('/daily-form-visibility').body;assert.equal(initial.revision,0);assert.ok(initial.items.every(row=>row.itemVisible&&row.effectiveVisible));

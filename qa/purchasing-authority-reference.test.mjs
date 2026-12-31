@@ -34,6 +34,8 @@ test('unavailable source is not a fixture fallback and no recipe/count/history r
  try{
   for(const k of Object.keys(f.env))delete process.env[k];
   function route(method){let response;const res={writeHead(status){response={status}},end(s){response.body=JSON.parse(s)}};assert.equal(handlePurchasing(new URL('https://example.test/v5-test/api/purchasing/authority'),method,res,db,owner,{}),true);return response}
+  assert.equal(route('GET').status,403);assert.equal(route('POST').status,403);
+  process.env.PLATFORM_TENANT_ID=tenant; // bound dedicated runtime, source reference remains disabled
   assert.deepEqual(route('GET'),{status:200,body:{enabled:false}});assert.equal(route('POST').status,405);
   Object.assign(process.env,f.env);process.env.V5_SBB_PURCHASING_AUTHORITY_SHA256='0'.repeat(64);
   assert.equal(route('GET').status,503);assert.equal(snapshot(),before);
