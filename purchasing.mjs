@@ -152,7 +152,7 @@ function validate(db,input,existing=null){
  if(!/^[A-Z]{3}$/.test(row.currency))error(400,'Choose a three-letter currency.');
  if(row.supplierUrl){try{const url=new URL(row.supplierUrl);if(!['http:','https:'].includes(url.protocol))throw Error()}catch{error(400,'Enter a valid supplier product URL.')}}
  if(row.supplierId&&!db.prepare('SELECT id FROM purchasing_suppliers WHERE id=?').get(row.supplierId))error(400,'Choose an existing supplier.');
- if(!row.categoryId&&!existing)error(400,'Choose one of the five purchasing categories.');
+ if(!row.categoryId)error(400,'Choose one of the five purchasing categories.');
  if(row.categoryId){const category=db.prepare('SELECT id,name,active FROM purchasing_categories WHERE id=? AND (active=1 OR id=?)').get(row.categoryId,existing?.category_id??'');if(!category||!fixedPurchasingCategories.includes(category.name))error(400,'Choose one of the five active purchasing categories.');}
  const base=units[row.packUnit==='each'&&row.eachUnit!=='each'?row.eachUnit:row.packUnit][0];if(existing&&existing.base_unit!==base&&linkedHistory(db,existing.id))error(409,'This item has recipe, stock or price history. Choose a distinct unit identity rather than change its measurement type.');
  const purchaseCostMinor=input.purchaseCostMinor!==undefined?amount(input.purchaseCostMinor,'purchase cost'):money(input.purchaseCost,'purchase cost');
