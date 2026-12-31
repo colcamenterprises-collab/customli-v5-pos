@@ -37,7 +37,7 @@ test('migration allows equivalent names across suppliers without changing recipe
 });
 test('supplier, category, search data, price history and safe deletion',()=>{
  const db=fixture();const s=call(db,'/suppliers','POST',{name:'Makro',website:'https://makro.pro'}).data.record;
- const c=call(db,'/categories','POST',{name:'Fresh Food',recipeEligible:true}).data.record;
+ const c=call(db,'/categories').data.categories.find(row=>row.name==='Fresh Food');
  const item=call(db,'/items','POST',{name:'Burger Beef',brand:'Local',supplierId:s.id,supplierSku:'BB-90',categoryId:c.id,packQuantity:1,packUnit:'kg',purchaseCost:300,currency:'THB'}).data.item;
  assert.equal(item.supplier,'Makro');assert.equal(item.category,'Fresh Food');
  assert.equal(call(db,'/items/'+item.id,'PATCH',{purchaseCostMinor:35000,active:false}).data.item.active,0);
@@ -71,26 +71,29 @@ test('atomic import preview, stale confirmation and CSV reimport',()=>{
 test('new suppliers and categories join the same transaction as imported items',()=>{
  const db=fixture();const records=[{name:'Paper sleeves',supplier:'Other supplier',supplierSku:'P-1',category:'Packaging',packQuantity:100,packUnit:'each',purchaseCost:50,currency:'THB'}];
  const preview=call(db,'/import','POST',{records}).data;
- assert.deepEqual(preview.summary.newSuppliers,['Other supplier']);
+ assert.deepEqual(preview.summary.newSuppliers,['Other supplier']);assert.deepEqual(preview.summary.newCategories,[]);
  assert.equal(call(db,'/suppliers').data.suppliers.length,0);
  const expected=preview.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
  const committed=call(db,'/import','POST',{records,confirm:true,expected,expectedPreviewVersion:preview.previewVersion});assert.equal(committed.status,200);
  assert.equal(call(db,'/items').data.items[0].supplier,'Other supplier');
  assert.equal(call(db,'/items').data.items[0].category,'Packaging');
 });
-test('failed commit rolls back its new supplier, category, item and audit entries',()=>{
- const db=fixture();const records=[{name:'Sleeve',brand:'House',supplier:'New supplier',supplierSku:'A',category:'New category',packQuantity:100,packUnit:'each',purchaseCost:10},{name:'Sleeve',brand:'House',supplier:'New supplier',supplierSku:'B',category:'New category',packQuantity:100,packUnit:'each',purchaseCost:12}];
- const preview=call(db,'/import','POST',{records});assert.equal(preview.status,200);
- const expected=preview.data.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
- assert.equal(call(db,'/import','POST',{records,confirm:true,expected,expectedPreviewVersion:preview.data.previewVersion}).status,409);
- assert.equal(call(db,'/items').data.items.length,0);
- assert.equal(call(db,'/suppliers').data.suppliers.length,0);
- assert.equal(call(db,'/categories').data.categories.some(x=>x.name==='New category'),false);
- assert.equal(db.prepare("SELECT COUNT(*) AS n FROM food_model_audit WHERE entity_type='purchasing_item'").get().n,0);
+test('failed import commit rolls back its new supplier, item and audit entries',()=>{
+ const db=fixture();try{
+  const records=[{name:'Sleeve',brand:'House',supplier:'New supplier',supplierSku:'A',category:'Packaging',packQuantity:100,packUnit:'each',purchaseCost:10}];
+  const preview=call(db,'/import','POST',{records});assert.equal(preview.status,200);
+  const expected=preview.data.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
+  db.exec("CREATE TRIGGER reject_purchasing_item BEFORE INSERT ON food_ingredients BEGIN SELECT RAISE(ABORT,'injected write failure'); END");
+  assert.equal(call(db,'/import','POST',{records,confirm:true,expected,expectedPreviewVersion:preview.data.previewVersion}).status,409);
+  assert.equal(call(db,'/items').data.items.length,0);
+  assert.equal(call(db,'/suppliers').data.suppliers.length,0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM food_model_audit WHERE entity_type='purchasing_item'").get().n,0);
+ }finally{db.close()}
 });
-test('renamed admin categories stay excluded from recipe selection',()=>{
- const db=fixture(),category=call(db,'/categories','POST',{name:'Admin',recipeEligible:false}).data.record;assert.equal(category.recipe_eligible,0);
- const renamed=call(db,'/categories/'+category.id,'PATCH',{name:'Office supplies',recipeEligible:false}).data.record;assert.equal(renamed.recipe_eligible,0);
+test('purchasing categories are fixed and kitchen supplies stay out of recipe selection',()=>{
+ const db=fixture(),category=call(db,'/categories').data.categories.find(row=>row.name==='Kitchen Supplies');
+ assert.ok(category);assert.equal(call(db,'/categories','POST',{name:'Admin'}).status,409);
+ assert.equal(call(db,'/categories/'+category.id,'PATCH',{name:'Office supplies'}).status,409);
  const item=call(db,'/items','POST',{name:'Paper',categoryId:category.id,packQuantity:100,packUnit:'each',purchaseCost:40}).data.item;
  assert.equal(item.recipe_eligible,0);
 });
@@ -133,28 +136,22 @@ test('SBB source measurements and historical unit cost survive export and reimpo
  assert.equal(call(db,'/items').data.items.length,1);
 });
 
-test('fresh purchasing categories are empty, explicit tenant-created/imported names only, and old migration does not reseed',()=>{
+test('five purchasing categories are fixed across tenants and every item needs one',()=>{
  const db=fixture();try{
-  assert.deepEqual(call(db,'/categories').data.categories,[]);
+  const categories=call(db,'/categories').data.categories;
+  assert.deepEqual(categories.map(row=>row.name).sort(),['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'].sort());
   assert.equal(db.prepare("SELECT value FROM purchasing_catalogue_meta WHERE key='defaults_seeded'").get().value,'1');
+  assert.equal(call(db,'/categories','POST',{name:'Admin'}).status,409);
+  assert.equal(call(db,'/categories/'+categories[0].id,'PATCH',{name:'Other'}).status,409);
   const previous=process.env.PLATFORM_TENANT_ID;process.env.PLATFORM_TENANT_ID='tenant-one';
   try{
-   const scoped={...owner,tenantId:'tenant-one'},manager={id:'mgr',tenantId:'tenant-one',role:'Manager',permissions:new Set(['operations.purchasing'])};
-   const record={name:'Sample food',category:'Tenant uploaded exact label',packQuantity:2,packUnit:'kg',purchaseCost:123};
-   const preview=call(db,'/import','POST',{records:[record]},manager).data;
-   assert.deepEqual(preview.summary.newCategories,['Tenant uploaded exact label']);assert.deepEqual(call(db,'/categories','GET',{},scoped).data.categories,[]);
-   const expected=preview.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
-   assert.equal(call(db,'/import','POST',{records:[{...record,category:'Changed label'}],confirm:true,expected,expectedPreviewVersion:preview.previewVersion},manager).status,409);
-   assert.equal(call(db,'/import','POST',{records:[record],confirm:true,expected},manager).status,409);
-   assert.equal(call(db,'/import','POST',{records:[record],confirm:true,expected,expectedPreviewVersion:preview.previewVersion},manager).status,200);
-   const c=call(db,'/categories','GET',{},scoped).data.categories;assert.equal(c.length,1);assert.equal(c[0].name,'Tenant uploaded exact label');assert.equal(c[0].tenant_id,'tenant-one');
-   assert.equal(call(db,'/categories','GET',{},owner).status,403);
-   assert.equal(call(db,'/categories','GET',{}, {...owner,tenantId:'foreign'}).status,403);
-   const ownerMade=call(db,'/categories','POST',{name:'Owner own category',recipeEligible:false},scoped).data.record;
-   assert.equal(ownerMade.tenant_id,'tenant-one');assert.equal(ownerMade.recipe_eligible,0);
-   migratePurchasing(db);assert.equal(call(db,'/categories','GET',{},scoped).data.categories.length,2);
-   const uncategorised=call(db,'/items','POST',{name:'No category',packQuantity:1,packUnit:'each',purchaseCost:0},scoped).data.item;
-   assert.equal(uncategorised.category_id,null);assert.equal(uncategorised.pack_cost_minor,0);
+   const scoped={...owner,tenantId:'tenant-one'};
+   assert.equal(call(db,'/categories','GET',{},scoped).data.categories.length,5);
+   const paper=call(db,'/items','POST',{name:'Paper',categoryId:categories.find(x=>x.name==='Packaging').id,packQuantity:100,packUnit:'each',purchaseCost:40},scoped).data.item;
+   assert.equal(paper.category,'Packaging');
+   assert.equal(call(db,'/items/'+paper.id,'PATCH',{categoryId:null},scoped).status,400);
+   assert.equal(call(db,'/items','POST',{name:'No category',packQuantity:1,packUnit:'each',purchaseCost:0},scoped).status,400);
+   migratePurchasing(db);assert.deepEqual(call(db,'/categories','GET',{},scoped).data.categories.map(row=>row.name).sort(),['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'].sort());
   }finally{if(previous===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=previous;}
  }finally{db.close();}
 });
@@ -177,7 +174,7 @@ test('only exact upload price and measured purchasing terms can be confirmed; no
 });
 test('name-only reimport cannot alter existing ingredient identity and missing category on update preserves existing explicit category',()=>{
  const db=fixture();try{
-  const cat=call(db,'/categories','POST',{name:'Tenant category'}).data.record;
+  const cat=call(db,'/categories').data.categories.find(row=>row.name==='Fresh Food');
   const item=call(db,'/items','POST',{name:'Loose product',categoryId:cat.id,packQuantity:1,packUnit:'kg',purchaseCost:10}).data.item;
   const row={name:'Loose product',packQuantity:1,packUnit:'kg',purchaseCost:11};assert.equal(call(db,'/import','POST',{records:[row]}).status,409);
   const explicit={...row,id:item.id},p=call(db,'/import','POST',{records:[explicit]}).data;
