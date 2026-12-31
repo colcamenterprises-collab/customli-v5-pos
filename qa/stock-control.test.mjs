@@ -376,8 +376,8 @@ test('manual close counts configured items, does not seed PAR orders, and keeps 
  const req=call(db,'/requisitions','POST',{shiftId:'shift',countId:count.id,mode:'manual'},cashier).body.id;
  assert.ok(req);assert.deepEqual(call(db,'/requisitions/'+req,'GET',{},cashier).body.items,[]);
  const orderItems={items:[{itemId:'beef',quantity:1,unit:'purchase'},{itemId:'roll',quantity:2,unit:'purchase'}]};
- assert.equal(call(db,'/requisitions/'+req+'/items','PUT',orderItems,cashier).status,409);
- assert.deepEqual(call(db,'/requisitions/'+req,'GET',{},cashier).body.items,[]);
+ assert.equal(call(db,'/requisitions/'+req+'/items','PUT',orderItems,cashier).status,200,'daily requisition visibility is controlled by the purchasing list switch, not the legacy global policy');
+ assert.deepEqual(call(db,'/requisitions/'+req,'GET',{},cashier).body.items.map(row=>row.item_id),['beef','roll']);
  assert.equal(call(db,'/items/beef','PUT',{countEnabled:true,countUnit:'g',requisitionEnabled:true,frequency:'weekly',par:12000,tolerance:25,storage:'Freezer'}).status,200);
  assert.equal(call(db,'/requisitions/'+req+'/items','PUT',orderItems,cashier).status,200);
  assert.deepEqual(call(db,'/requisitions/'+req,'GET',{},cashier).body.items.map(row=>[row.item_id,row.requested_base]),[['beef',1000],['roll',24]]);
@@ -590,12 +590,12 @@ test('manual requisition rejects conflicting count/request key and explicit disa
  const policyBody={countEnabled:true,requisitionEnabled:false,frequency:'shift',countUnit:'kg'};
  assert.equal(call(db,'/items/beef','PUT',policyBody).status,200);
  const set=n=>call(db,path+'/items','PUT',{items:[{itemId:'beef',quantity:n,unit:'purchase'}]});
- assert.equal(set(1).status,409);assert.equal(call(db,path).body.items.length,0);
+ assert.equal(set(1).status,200,'default visible purchasing items remain orderable when the legacy policy flag is off');assert.equal(call(db,path).body.items.length,1);
  assert.equal(call(db,'/items/beef','PUT',{...policyBody,requisitionEnabled:true}).status,200);
  assert.equal(set(2).status,200);assert.equal(call(db,'/items/beef','PUT',policyBody).status,200);
- assert.equal(set(3).status,409);assert.equal(set(2).status,200);assert.equal(set(1).status,200);
- assert.equal(call(db,path+'/submit','POST').status,409);assert.equal(call(db,path).body.requisition.status,'draft');
- assert.equal(call(db,path+'/items','PUT',{items:[]}).status,200);assert.equal(call(db,path+'/submit','POST').status,200);assert.equal(call(db,path+'/submit','POST').status,200);db.close();
+ assert.equal(set(3).status,200,'legacy policy edits do not override the independent purchasing-list visibility switch');assert.equal(set(2).status,200);assert.equal(set(1).status,200);
+ assert.equal(call(db,path+'/submit','POST').status,200,'an enabled purchasing-list item can be submitted without a count-policy gate');assert.equal(call(db,path).body.requisition.status,'submitted');
+ assert.equal(call(db,path+'/items','PUT',{items:[]}).status,409,'submitted requisition history is locked');assert.equal(call(db,path+'/submit','POST').status,200);db.close();
 });
 
 test('receipt uses frozen linked pack, exact scope and durable hash without duplicating inventory or sale COGS',()=>{
@@ -894,12 +894,12 @@ test('daily form item/category gates independently affect future shifts only and
  const change=(kind,id,visible,expectedRevision)=>request('/daily-form-visibility','PUT',{kind,id,visible,expectedRevision});
  try{
   Object.assign(process.env,{PLATFORM_TENANT_ID:env.PLATFORM_TENANT_ID,PLATFORM_LOCATION_ID:env.PLATFORM_LOCATION_ID});
-  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; INSERT INTO purchasing_categories(id,name,active) VALUES('fresh','Fresh Food',1),('shelf','Shelf Items',1); UPDATE food_ingredients SET category_id='fresh' WHERE id IN ('beef','roll'); INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id) VALUES('sauce','Sauce','g',1,'kg',15000,'2026-11-20','shelf');");
+  db.exec("ALTER TABLE shifts ADD COLUMN tenant_id TEXT; UPDATE shifts SET tenant_id='a' WHERE id='shift'; UPDATE food_ingredients SET category_id=(SELECT id FROM purchasing_categories WHERE name='Fresh Food') WHERE id IN ('beef','roll'); INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id) VALUES('sauce','Sauce','g',1,'kg',15000,'2026-11-20',(SELECT id FROM purchasing_categories WHERE name='Shelf Items'));");
   assert.equal(request('/settings','PUT',{model:'basic',salesEnabled:true,countsEnabled:true,requisitionsEnabled:true,timezone:'Asia/Bangkok'}).status,200);
   for(const [id,unit] of [['beef','kg'],['roll','each']])assert.equal(request('/items/'+id,'PUT',{countEnabled:true,requisitionEnabled:true,frequency:'daily',countUnit:unit}).status,200);
   const initial=request('/daily-form-visibility').body;assert.equal(initial.revision,0);assert.ok(initial.items.every(row=>row.itemVisible&&row.effectiveVisible));
   const draft=request('/counts','POST',{shiftId:'shift'},staff).body;assert.deepEqual(draft.requiredItems.map(row=>row.id).sort(),['beef','roll']);
-  const off=change('category','fresh',false,0);assert.equal(off.status,200);assert.equal(off.body.currentShift.revision,0);assert.equal(off.body.items.find(row=>row.itemId==='roll').itemVisible,true);assert.equal(off.body.items.find(row=>row.itemId==='roll').effectiveVisible,false);assert.equal(off.body.items.find(row=>row.itemId==='roll').currentVisible,true);
+  const off=change('category',db.prepare("SELECT id FROM purchasing_categories WHERE name='Fresh Food'").get().id,false,0);assert.equal(off.status,200);assert.equal(off.body.currentShift.revision,0);assert.equal(off.body.items.find(row=>row.itemId==='roll').itemVisible,true);assert.equal(off.body.items.find(row=>row.itemId==='roll').effectiveVisible,false);assert.equal(off.body.items.find(row=>row.itemId==='roll').currentVisible,true);
   at='2026-11-20T11:00:00Z';const itemOff=change('item','roll',false,1);assert.equal(itemOff.status,200);
   db.exec("UPDATE shifts SET closed_at='2026-11-20T12:00:00Z' WHERE id='shift'; INSERT INTO shifts(id,opened_at,closed_at,opening_cash,tenant_id) VALUES('hidden','2026-11-20T12:01:00Z','2026-11-20T13:00:00Z',0,'a');");
   assert.equal(request('/counts','POST',{shiftId:'hidden'},staff).status,409,'visible but not count-enabled buying item cannot complete an empty count');
@@ -912,14 +912,14 @@ test('daily form item/category gates independently affect future shifts only and
   const oldItems=request('/items?shiftId=shift','GET',{},staff).body;assert.equal(oldItems.dailyFormVisibility.revision,0);assert.ok(oldItems.items.every(row=>row.daily_form_visible));
   assert.equal(request('/counts/'+draft.id+'/entries','PUT',{expectedRevision:0,entries:[{itemId:'beef',quantity:1},{itemId:'roll',quantity:0}]},staff).status,200);
   assert.equal(request('/counts/'+draft.id+'/submit','POST',{},staff).status,200,'old frozen required rows still required and complete');
-  at='2026-11-20T14:00:00Z';const on=change('category','fresh',true,2);assert.equal(on.status,200);assert.equal(on.body.items.find(row=>row.itemId==='roll').itemVisible,false);assert.equal(on.body.items.find(row=>row.itemId==='roll').effectiveVisible,false);assert.equal(on.body.items.find(row=>row.itemId==='beef').effectiveVisible,true);
+  at='2026-11-20T14:00:00Z';const on=change('category',db.prepare("SELECT id FROM purchasing_categories WHERE name='Fresh Food'").get().id,true,2);assert.equal(on.status,200);assert.equal(on.body.items.find(row=>row.itemId==='roll').itemVisible,false);assert.equal(on.body.items.find(row=>row.itemId==='roll').effectiveVisible,false);assert.equal(on.body.items.find(row=>row.itemId==='beef').effectiveVisible,true);
   db.exec("INSERT INTO shifts(id,opened_at,closed_at,opening_cash,tenant_id) VALUES('next','2026-11-20T15:00:00Z','2026-11-20T16:00:00Z',0,'a');");
   const visible=request('/items?shiftId=next','GET',{},staff).body;assert.equal(visible.dailyFormVisibility.revision,3);assert.equal(visible.items.find(row=>row.id==='roll').daily_form_visible,false);assert.equal(visible.items.find(row=>row.id==='sauce').daily_form_visible,true);
   const count=request('/counts','POST',{shiftId:'next'},staff).body;assert.deepEqual(count.requiredItems.map(row=>row.id),['beef']);
   const req=request('/requisitions','POST',{shiftId:'next',mode:'manual'},staff).body.id;
   assert.equal(request('/requisitions/'+req+'/items','PUT',{items:[{itemId:'roll',quantity:1,unit:'purchase'}]},staff).status,409);
   assert.equal(request('/requisitions/'+req+'/items','PUT',{items:[{itemId:'beef',quantity:1,unit:'purchase'}]},staff).status,200);
-  at='2026-11-20T17:00:00Z';assert.equal(change('category','fresh',false,3).status,200);
+  at='2026-11-20T17:00:00Z';assert.equal(change('category',db.prepare("SELECT id FROM purchasing_categories WHERE name='Fresh Food'").get().id,false,3).status,200);
   assert.equal(request('/requisitions/'+req+'/submit','POST',{},staff).status,200,'the selected shift policy cannot change after draft');
   assert.deepEqual(request('/counts/'+count.id+'?shiftId=next','GET',{},staff).body.requiredItems.map(row=>row.id),['beef']);
   assert.equal(db.prepare('SELECT active FROM food_ingredients WHERE id=?').get('beef').active,1);

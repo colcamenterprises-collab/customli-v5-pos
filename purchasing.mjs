@@ -18,6 +18,48 @@ const amount=(value,field)=>{if(!Number.isSafeInteger(value)||value<0||value>1e1
 const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 const audit=(db,user,type,id,action)=>db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,type,id,action,stamp());
 const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:"TEXT NOT NULL DEFAULT ''",supplier_product_name:"TEXT NOT NULL DEFAULT ''",supplier_url:"TEXT NOT NULL DEFAULT ''",currency:"TEXT NOT NULL DEFAULT 'THB'",category_id:'TEXT',pack_type:"TEXT NOT NULL DEFAULT ''",units_per_pack:'REAL NOT NULL DEFAULT 1',each_quantity:'REAL NOT NULL DEFAULT 1',each_unit:"TEXT NOT NULL DEFAULT 'each'",equivalence_key:"TEXT NOT NULL DEFAULT ''",active:'INTEGER NOT NULL DEFAULT 1',notes:"TEXT NOT NULL DEFAULT ''",promotion:"TEXT NOT NULL DEFAULT ''",external_id:"TEXT NOT NULL DEFAULT ''",source_base_unit:"TEXT NOT NULL DEFAULT ''",source_unit_cost:"TEXT NOT NULL DEFAULT ''",last_updated:'TEXT'};
+const fixedPurchasingCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'];
+const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\s_-]+/g,' ');
+const categoryAliases=new Map([
+ ...[['fresh food','fresh food'],['fresh items','fresh food'],['vegetables','fresh food'],['dairy','fresh food'],['meat','fresh food'],['chicken','fresh food'],['bread','fresh food'],['bread items','fresh food']].map(([a,b])=>[a,b]),
+ ...[['frozen food','frozen food'],['frozen items','frozen food'],['frozen','frozen food']].map(([a,b])=>[a,b]),
+ ...[['kitchen supplies','kitchen supplies'],['kitchen items','kitchen supplies'],['cleaning','kitchen supplies'],['cleaning supplies','kitchen supplies'],['admin','kitchen supplies']].map(([a,b])=>[a,b]),
+ ...[['packaging','packaging'],['packaging items','packaging']].map(([a,b])=>[a,b]),
+ ...[['shelf items','shelf items'],['shelf','shelf items'],['drinks','shelf items'],['beverages','shelf items'],['sauces','shelf items'],['sauce','shelf items'],['seasonings','shelf items'],['condiments','shelf items']].map(([a,b])=>[a,b])
+]);
+function canonicalPurchasingCategoryName(value){return categoryAliases.get(canonicalCategoryKey(value))||null}
+function inferredPurchasingCategory(itemName){
+ const n=String(itemName??'').toLocaleLowerCase();
+ if(/frozen|fries|nugget|karaage|chicken fillet|sweet potato/.test(n))return 'Frozen Food';
+ if(/packaging|wrap paper|food bag|carry bag|box|fork|spoon|cutlery|container|tray|label/.test(n))return 'Packaging';
+ if(/cleaner|saniti[sz]er|glove|paper towel|serviette|foil|food wrap|cling film/.test(n))return 'Kitchen Supplies';
+ if(/beef|meat|bacon|burger bun|bread|cheese|milk|cabbage|lettuce|tomato|onion|jalapeno|coleslaw|pickle/.test(n))return 'Fresh Food';
+ return 'Shelf Items';
+}
+function migrateCanonicalPurchasingCategories(db){
+ const done=db.prepare("SELECT 1 FROM purchasing_catalogue_meta WHERE key='canonical_five_v1'").get();
+ if(done)return;
+ db.exec('BEGIN IMMEDIATE');
+ try{
+  const recipeFlags={'Fresh Food':1,'Frozen Food':1,'Kitchen Supplies':0,'Packaging':1,'Shelf Items':1};
+  for(const name of fixedPurchasingCategories)if(!db.prepare('SELECT 1 FROM purchasing_categories WHERE name=? COLLATE NOCASE').get(name))db.prepare('INSERT INTO purchasing_categories(id,name,active,recipe_eligible,tenant_id) VALUES(?,?,1,?,NULL)').run(randomUUID(),name,recipeFlags[name]);
+  const categoryRows=db.prepare('SELECT id,name FROM purchasing_categories').all(),targets=new Map(fixedPurchasingCategories.map(name=>[name,categoryRows.find(row=>canonicalCategoryKey(row.name)===canonicalCategoryKey(name))?.id]).filter(([,id])=>id));
+  if(targets.size!==fixedPurchasingCategories.length)throw Error('Canonical purchasing categories could not be prepared.');
+  for(const name of fixedPurchasingCategories)db.prepare('UPDATE purchasing_categories SET name=?,active=1 WHERE id=?').run(name,targets.get(name));
+  const targetIds=new Set(targets.values());
+  const byId=new Map(categoryRows.map(row=>[row.id,row.name]));
+  const items=db.prepare('SELECT id,name,category_id FROM food_ingredients').all();
+  for(const row of items){
+   const oldName=byId.get(row.category_id),target=canonicalPurchasingCategoryName(oldName)||inferredPurchasingCategory(row.name),targetId=targets.get(target);
+   if(!targetId)throw Error('Purchasing item could not be assigned to a canonical category.');
+   if(row.category_id!==targetId)db.prepare('UPDATE food_ingredients SET category_id=? WHERE id=?').run(targetId,row.id);
+  }
+  for(const row of categoryRows)if(!targetIds.has(row.id))db.prepare('DELETE FROM purchasing_categories WHERE id=?').run(row.id);
+  db.prepare("INSERT INTO purchasing_catalogue_meta(key,value) VALUES('canonical_five_v1','1')").run();
+  db.exec('COMMIT');
+ }catch(error){db.exec('ROLLBACK');throw error}
+}
+
 
 export function migratePurchasing(db){
  // The legacy table made names globally unique. Equivalent products from different
@@ -46,6 +88,7 @@ export function migratePurchasing(db){
  // empty catalogue, must remain the tenant's choice. Existing catalogues are left intact.
  db.exec('CREATE TABLE IF NOT EXISTS purchasing_catalogue_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
  if(!hasColumn(db,'purchasing_categories','tenant_id'))db.exec('ALTER TABLE purchasing_categories ADD COLUMN tenant_id TEXT');
+ migrateCanonicalPurchasingCategories(db);
  // Preserve all historical tenant-created and legacy categories. Mark the old migration
  // complete without generating default categories, including when an older binary rolls back.
  if(!db.prepare("SELECT 1 FROM purchasing_catalogue_meta WHERE key='defaults_seeded'").get()){
@@ -110,7 +153,8 @@ function validate(db,input,existing=null){
  if(!/^[A-Z]{3}$/.test(row.currency))error(400,'Choose a three-letter currency.');
  if(row.supplierUrl){try{const url=new URL(row.supplierUrl);if(!['http:','https:'].includes(url.protocol))throw Error()}catch{error(400,'Enter a valid supplier product URL.')}}
  if(row.supplierId&&!db.prepare('SELECT id FROM purchasing_suppliers WHERE id=?').get(row.supplierId))error(400,'Choose an existing supplier.');
- if(row.categoryId&&!db.prepare('SELECT id FROM purchasing_categories WHERE id=? AND (active=1 OR id=?)').get(row.categoryId,existing?.category_id??''))error(400,'Choose an active purchasing category.');
+ if(!row.categoryId)error(400,'Choose one of the five purchasing categories.');
+ if(row.categoryId){const category=db.prepare('SELECT id,name,active FROM purchasing_categories WHERE id=? AND (active=1 OR id=?)').get(row.categoryId,existing?.category_id??'');if(!category||!fixedPurchasingCategories.includes(category.name))error(400,'Choose one of the five active purchasing categories.');}
  const base=units[row.packUnit==='each'&&row.eachUnit!=='each'?row.eachUnit:row.packUnit][0];if(existing&&existing.base_unit!==base&&linkedHistory(db,existing.id))error(409,'This item has recipe, stock or price history. Choose a distinct unit identity rather than change its measurement type.');
  const purchaseCostMinor=input.purchaseCostMinor!==undefined?amount(input.purchaseCostMinor,'purchase cost'):money(input.purchaseCost,'purchase cost');
  return {...row,baseUnit:base,purchaseCostMinor};
@@ -140,6 +184,7 @@ export function handlePurchasing(url,method,res,db,user,body){
    const categories=p[0]==='categories',table=categories?'purchasing_categories':'purchasing_suppliers';
    if(method==='GET'){send(res,200,{[p[0]]:db.prepare(`SELECT * FROM ${table} ORDER BY name COLLATE NOCASE`).all()});return true}
    if(categories&&user.role!=='Owner')error(403,'Owner access is required to manage purchasing categories.');
+   if(categories&&['POST','PATCH','DELETE'].includes(method))error(409,'The five purchasing categories are fixed. Reassign items within those groups.');
    if(categories&&method==='DELETE'&&p[1]&&p.length===2){
     db.exec('BEGIN IMMEDIATE');try{
      if(!db.prepare('SELECT id FROM purchasing_categories WHERE id=?').get(p[1]))error(404,'Record not found.');
@@ -207,12 +252,15 @@ export function handlePurchasing(url,method,res,db,user,body){
      const supplier=r.supplierId?db.prepare('SELECT id,name FROM purchasing_suppliers WHERE id=?').get(r.supplierId):supplierLabel?db.prepare('SELECT id,name FROM purchasing_suppliers WHERE name=? COLLATE NOCASE').get(supplierLabel):null;
      if(r.supplierId&&!supplier||supplier&&supplierLabel&&norm(supplier.name)!==norm(supplierLabel))error(409,'The selected supplier does not match the upload label.');
      if(supplierLabel&&!supplier){const prior=newSuppliers.get(norm(supplierLabel));if(prior&&prior!==supplierLabel)error(409,'Supplier labels conflict in the upload. Choose an exact name.');newSuppliers.set(norm(supplierLabel),supplierLabel);}
-     const categoryLabel=r.category==null||r.category===''?null:name(r.category,'category name');
+     const rawCategoryLabel=r.category==null||r.category===''?null:name(r.category,'category name');
+     const categoryLabel=rawCategoryLabel?canonicalPurchasingCategoryName(rawCategoryLabel):null;
+     if(rawCategoryLabel&&!categoryLabel)error(400,'Choose Fresh Food, Frozen Food, Kitchen Supplies, Packaging or Shelf Items.');
      const category=r.categoryId?db.prepare('SELECT id,name,active,recipe_eligible,tenant_id FROM purchasing_categories WHERE id=?').get(r.categoryId):categoryLabel?db.prepare('SELECT id,name,active,recipe_eligible,tenant_id FROM purchasing_categories WHERE name=? COLLATE NOCASE').get(categoryLabel):null;
      if(r.categoryId&&!category||category&&categoryLabel&&norm(category.name)!==norm(categoryLabel))error(409,'The selected category does not match the uploaded label.');
      if(categoryLabel&&!category){const prior=newCategories.get(norm(categoryLabel));if(prior&&prior!==categoryLabel)error(409,'Category labels conflict in the upload. Choose an exact label.');newCategories.set(norm(categoryLabel),categoryLabel);}
      const prepared={...r,supplier:supplierLabel??undefined,supplierId:supplier?.id||null,category:categoryLabel??undefined,categoryId:category?.id||null};
      const existing=match(db,prepared);if(!categoryLabel&&!r.categoryId&&existing)prepared.categoryId=existing.category_id??null;
+     if(!prepared.categoryId&&!existing)error(400,'Choose one of the five purchasing categories for every new item.');
      const row=validate(db,prepared,existing);
      const key=existing?.id||norm((row.supplierId||supplierLabel)+'|'+row.supplierSku+'|'+row.name+'|'+row.brand);
      if(seen.has(key))error(409,'The upload contains the same item more than once. Review row '+(index+1)+'.');seen.add(key);
