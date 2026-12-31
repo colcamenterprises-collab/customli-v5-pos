@@ -19,7 +19,8 @@ function food(db,path,method='GET',body={}){
  handleFoodModel(new URL('http://localhost/v5/api/food-model'+path),method,res,db,owner,body);return res;
 }
 test('migration preserves legacy ingredient IDs and costs',()=>{
- const db=fixture(),legacy=food(db,'/ingredients','POST',{name:'Beef',packQuantity:1,packUnit:'kg',packCostMinor:30000}).data.ingredient;
+ const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON; CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);');migrateFoodModel(db);
+ const legacy=food(db,'/ingredients','POST',{name:'Beef',packQuantity:1,packUnit:'kg',packCostMinor:30000}).data.ingredient;
  migratePurchasing(db);
  assert.equal(call(db,'/items').data.items[0].id,legacy.id);
  assert.equal(call(db,'/items/'+legacy.id,'PATCH',{pack_cost_minor:999,purchaseCostMinor:40000}).data.item.pack_cost_minor,40000);
@@ -84,7 +85,7 @@ test('failed import commit rolls back its new supplier, item and audit entries',
   const preview=call(db,'/import','POST',{records});assert.equal(preview.status,200);
   const expected=preview.data.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt}));
   db.exec("CREATE TRIGGER reject_purchasing_item BEFORE INSERT ON food_ingredients BEGIN SELECT RAISE(ABORT,'injected write failure'); END");
-  assert.equal(call(db,'/import','POST',{records,confirm:true,expected,expectedPreviewVersion:preview.data.previewVersion}).status,409);
+  assert.equal(call(db,'/import','POST',{records,confirm:true,expected,expectedPreviewVersion:preview.data.previewVersion}).status,500,'injected database write failure is reported and the transaction rolls back');
   assert.equal(call(db,'/items').data.items.length,0);
   assert.equal(call(db,'/suppliers').data.suppliers.length,0);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM food_model_audit WHERE entity_type='purchasing_item'").get().n,0);
