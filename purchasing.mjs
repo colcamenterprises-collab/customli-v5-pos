@@ -45,6 +45,7 @@ function migrateCanonicalPurchasingCategories(db){
   for(const name of fixedPurchasingCategories)if(!db.prepare('SELECT 1 FROM purchasing_categories WHERE name=? COLLATE NOCASE').get(name))db.prepare('INSERT INTO purchasing_categories(id,name,active,recipe_eligible,tenant_id) VALUES(?,?,1,?,NULL)').run(randomUUID(),name,recipeFlags[name]);
   const categoryRows=db.prepare('SELECT id,name FROM purchasing_categories').all(),targets=new Map(categoryRows.filter(row=>fixedPurchasingCategories.includes(row.name)).map(row=>[row.name,row.id]));
   if(targets.size!==fixedPurchasingCategories.length)throw Error('Canonical purchasing categories could not be prepared.');
+  for(const name of fixedPurchasingCategories)db.prepare('UPDATE purchasing_categories SET active=1 WHERE id=?').run(targets.get(name));
   const byId=new Map(categoryRows.map(row=>[row.id,row.name]));
   const items=db.prepare('SELECT id,name,category_id FROM food_ingredients').all();
   for(const row of items){
