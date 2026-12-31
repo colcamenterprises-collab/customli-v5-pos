@@ -19,7 +19,7 @@ const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application
 const audit=(db,user,type,id,action)=>db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,type,id,action,stamp());
 const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:"TEXT NOT NULL DEFAULT ''",supplier_product_name:"TEXT NOT NULL DEFAULT ''",supplier_url:"TEXT NOT NULL DEFAULT ''",currency:"TEXT NOT NULL DEFAULT 'THB'",category_id:'TEXT',pack_type:"TEXT NOT NULL DEFAULT ''",units_per_pack:'REAL NOT NULL DEFAULT 1',each_quantity:'REAL NOT NULL DEFAULT 1',each_unit:"TEXT NOT NULL DEFAULT 'each'",equivalence_key:"TEXT NOT NULL DEFAULT ''",active:'INTEGER NOT NULL DEFAULT 1',notes:"TEXT NOT NULL DEFAULT ''",promotion:"TEXT NOT NULL DEFAULT ''",external_id:"TEXT NOT NULL DEFAULT ''",source_base_unit:"TEXT NOT NULL DEFAULT ''",source_unit_cost:"TEXT NOT NULL DEFAULT ''",last_updated:'TEXT'};
 const fixedPurchasingCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'];
-const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\\s_-]+/g,' ');
+const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\s_-]+/g,' ');
 const categoryAliases=new Map([
  ...[['fresh food','fresh food'],['fresh items','fresh food'],['vegetables','fresh food'],['dairy','fresh food'],['meat','fresh food'],['chicken','fresh food'],['bread','fresh food'],['bread items','fresh food']].map(([a,b])=>[a,b]),
  ...[['frozen food','frozen food'],['frozen items','frozen food'],['frozen','frozen food']].map(([a,b])=>[a,b]),
