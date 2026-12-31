@@ -181,7 +181,7 @@ test('name-only reimport cannot alter existing ingredient identity and missing c
   const explicit={...row,id:item.id},p=call(db,'/import','POST',{records:[explicit]}).data;
   assert.equal(call(db,'/import','POST',{records:[explicit],confirm:true,expected:p.proposals.map(({action,id,updatedAt})=>({action,id,updatedAt})),expectedPreviewVersion:p.previewVersion}).status,200);
   assert.equal(call(db,'/items').data.items[0].category_id,cat.id);
-  assert.equal(call(db,'/items/'+item.id,'PATCH',{categoryId:null}).status,400);assert.equal(call(db,'/items/'+item.id).data.item.category_id,cat.id);
+  assert.equal(call(db,'/items/'+item.id,'PATCH',{categoryId:null}).status,400);assert.equal(call(db,'/items').data.items.find(row=>row.id===item.id).category_id,cat.id);
   assert.equal(call(db,'/items/'+item.id,'PATCH',{packQuantity:null}).status,400);
  }finally{db.close()}
 });
