@@ -43,9 +43,10 @@ function migrateCanonicalPurchasingCategories(db){
  try{
   const recipeFlags={'Fresh Food':1,'Frozen Food':1,'Kitchen Supplies':0,'Packaging':1,'Shelf Items':1};
   for(const name of fixedPurchasingCategories)if(!db.prepare('SELECT 1 FROM purchasing_categories WHERE name=? COLLATE NOCASE').get(name))db.prepare('INSERT INTO purchasing_categories(id,name,active,recipe_eligible,tenant_id) VALUES(?,?,1,?,NULL)').run(randomUUID(),name,recipeFlags[name]);
-  const categoryRows=db.prepare('SELECT id,name FROM purchasing_categories').all(),targets=new Map(categoryRows.filter(row=>fixedPurchasingCategories.includes(row.name)).map(row=>[row.name,row.id]));
+  const categoryRows=db.prepare('SELECT id,name FROM purchasing_categories').all(),targets=new Map(fixedPurchasingCategories.map(name=>[name,categoryRows.find(row=>canonicalCategoryKey(row.name)===canonicalCategoryKey(name))?.id]).filter(([,id])=>id));
   if(targets.size!==fixedPurchasingCategories.length)throw Error('Canonical purchasing categories could not be prepared.');
-  for(const name of fixedPurchasingCategories)db.prepare('UPDATE purchasing_categories SET active=1 WHERE id=?').run(targets.get(name));
+  for(const name of fixedPurchasingCategories)db.prepare('UPDATE purchasing_categories SET name=?,active=1 WHERE id=?').run(name,targets.get(name));
+  const targetIds=new Set(targets.values());
   const byId=new Map(categoryRows.map(row=>[row.id,row.name]));
   const items=db.prepare('SELECT id,name,category_id FROM food_ingredients').all();
   for(const row of items){
@@ -53,7 +54,7 @@ function migrateCanonicalPurchasingCategories(db){
    if(!targetId)throw Error('Purchasing item could not be assigned to a canonical category.');
    if(row.category_id!==targetId)db.prepare('UPDATE food_ingredients SET category_id=? WHERE id=?').run(targetId,row.id);
   }
-  for(const row of categoryRows)if(!targets.has(row.name))db.prepare('DELETE FROM purchasing_categories WHERE id=?').run(row.id);
+  for(const row of categoryRows)if(!targetIds.has(row.id))db.prepare('DELETE FROM purchasing_categories WHERE id=?').run(row.id);
   db.prepare("INSERT INTO purchasing_catalogue_meta(key,value) VALUES('canonical_five_v1','1')").run();
   db.exec('COMMIT');
  }catch(error){db.exec('ROLLBACK');throw error}
