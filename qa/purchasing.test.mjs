@@ -26,6 +26,43 @@ test('migration preserves legacy ingredient IDs and costs',()=>{
  assert.equal(call(db,'/items/'+legacy.id,'PATCH',{pack_cost_minor:999,purchaseCostMinor:40000}).data.item.pack_cost_minor,40000);
  assert.equal(call(db,'/items/'+legacy.id+'/history').data.history[0].change_minor,10000);
 });
+test('legacy purchasing categories migrate to the five canonical groups and safely rerun',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  db.exec('PRAGMA foreign_keys=ON; CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER);');
+  migrateFoodModel(db);
+  db.exec(`CREATE TABLE purchasing_categories(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE COLLATE NOCASE,active INTEGER NOT NULL DEFAULT 1,recipe_eligible INTEGER NOT NULL DEFAULT 1);
+   ALTER TABLE food_ingredients ADD COLUMN category_id TEXT;`);
+  const legacyCategories=[
+   ['legacy-fresh','Fresh Food','Fresh Food'],
+   ['legacy-frozen','Frozen Food','Frozen Food'],
+   ['legacy-shelf','Shelf Items','Shelf Items'],
+   ['legacy-beverages','Beverages','Shelf Items'],
+   ['legacy-packaging','Packaging','Packaging'],
+   ['legacy-admin','Admin','Kitchen Supplies'],
+   ['legacy-cleaning','Cleaning','Kitchen Supplies']
+  ];
+  const insertCategory=db.prepare('INSERT INTO purchasing_categories(id,name,active,recipe_eligible) VALUES(?,?,1,1)');
+  const insertItem=db.prepare('INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id) VALUES(?,?,?,1,?,100,\'2026-12-31\',?)');
+  for(const [categoryId,legacyName] of legacyCategories){
+   insertCategory.run(categoryId,legacyName);
+   insertItem.run('item-'+categoryId,'Item '+legacyName,'each','each',categoryId);
+  }
+  assert.doesNotThrow(()=>migratePurchasing(db));
+  const expectedCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'].sort();
+  const categoryNames=()=>db.prepare('SELECT name FROM purchasing_categories ORDER BY name').all().map(row=>row.name);
+  const assignments=()=>Object.fromEntries(db.prepare('SELECT i.id,c.name AS category FROM food_ingredients i JOIN purchasing_categories c ON c.id=i.category_id').all().map(row=>[row.id,row.category]));
+  const expectedAssignments=Object.fromEntries(legacyCategories.map(([id,,canonical])=>['item-'+id,canonical]));
+  assert.deepEqual(categoryNames(),expectedCategories);
+  assert.equal(categoryNames().length,5);
+  assert.deepEqual(assignments(),expectedAssignments);
+  assert.doesNotThrow(()=>migratePurchasing(db));
+  assert.deepEqual(categoryNames(),expectedCategories);
+  assert.equal(categoryNames().length,5);
+  assert.deepEqual(assignments(),expectedAssignments);
+ }finally{db.close()}
+});
+
 test('migration allows equivalent names across suppliers without changing recipe IDs',()=>{
  const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON;CREATE TABLE products(id TEXT PRIMARY KEY,name TEXT,active INTEGER,price INTEGER)');migrateFoodModel(db);
  db.exec("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at) VALUES('legacy','Bun','each',12,'each',12000,'2026-11-19');INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,instructions,updated_at) VALUES('recipe','Single',1,0,0,'','2026-11-19');INSERT INTO food_recipe_components VALUES('recipe','legacy',1)");

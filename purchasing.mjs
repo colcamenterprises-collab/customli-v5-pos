@@ -21,11 +21,11 @@ const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:
 const fixedPurchasingCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'];
 const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\s_-]+/g,' ');
 const categoryAliases=new Map([
- ...[['fresh food','fresh food'],['fresh items','fresh food'],['vegetables','fresh food'],['dairy','fresh food'],['meat','fresh food'],['chicken','fresh food'],['bread','fresh food'],['bread items','fresh food']].map(([a,b])=>[a,b]),
- ...[['frozen food','frozen food'],['frozen items','frozen food'],['frozen','frozen food']].map(([a,b])=>[a,b]),
- ...[['kitchen supplies','kitchen supplies'],['kitchen items','kitchen supplies'],['cleaning','kitchen supplies'],['cleaning supplies','kitchen supplies'],['admin','kitchen supplies']].map(([a,b])=>[a,b]),
- ...[['packaging','packaging'],['packaging items','packaging']].map(([a,b])=>[a,b]),
- ...[['shelf items','shelf items'],['shelf','shelf items'],['drinks','shelf items'],['beverages','shelf items'],['sauces','shelf items'],['sauce','shelf items'],['seasonings','shelf items'],['condiments','shelf items']].map(([a,b])=>[a,b])
+ ...[['fresh food','Fresh Food'],['fresh items','Fresh Food'],['vegetables','Fresh Food'],['dairy','Fresh Food'],['meat','Fresh Food'],['chicken','Fresh Food'],['bread','Fresh Food'],['bread items','Fresh Food']].map(([a,b])=>[a,b]),
+ ...[['frozen food','Frozen Food'],['frozen items','Frozen Food'],['frozen','Frozen Food']].map(([a,b])=>[a,b]),
+ ...[['kitchen supplies','Kitchen Supplies'],['kitchen items','Kitchen Supplies'],['cleaning','Kitchen Supplies'],['cleaning supplies','Kitchen Supplies'],['admin','Kitchen Supplies']].map(([a,b])=>[a,b]),
+ ...[['packaging','Packaging'],['packaging items','Packaging']].map(([a,b])=>[a,b]),
+ ...[['shelf items','Shelf Items'],['shelf','Shelf Items'],['drinks','Shelf Items'],['beverages','Shelf Items'],['sauces','Shelf Items'],['sauce','Shelf Items'],['seasonings','Shelf Items'],['condiments','Shelf Items']].map(([a,b])=>[a,b])
 ]);
 function canonicalPurchasingCategoryName(value){return categoryAliases.get(canonicalCategoryKey(value))||null}
 function inferredPurchasingCategory(itemName){
