@@ -121,6 +121,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
   run('node','qa/checkout-recovery.e2e.mjs',env={**os.environ,'CHECKOUT_QA_DIST':native_dist,'CHECKOUT_QA_NATIVE':'1'})
   run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
   run('node','qa/ticket-journal.e2e.mjs',env={**os.environ,'TICKET_QA_NATIVE':'1','TICKET_QA_DIST':native_dist})
+ run('python3','qa/android-standalone-release.py')
  visual_gate_failures=[]
  for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
   try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})

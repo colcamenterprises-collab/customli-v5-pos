@@ -12,10 +12,58 @@ def discover_repo_tests(root: pathlib.Path) -> list[str]:
 
 
 def explicitly_referenced_tests(root: pathlib.Path) -> set[str]:
-    gate_txt = (root / 'scripts/release-gate.py').read_text(encoding='utf-8') if (root / 'scripts/release-gate.py').is_file() else ''
-    pkg_txt = (root / 'package.json').read_text(encoding='utf-8') if (root / 'package.json').is_file() else ''
-    loc_txt = (root / 'qa/locale-release-gate.mjs').read_text(encoding='utf-8') if (root / 'qa/locale-release-gate.mjs').is_file() else ''
-    combined = gate_txt + '\n' + pkg_txt + '\n' + loc_txt
+    """Only tests invoked by the release gate, directly or through invoked runners, count as gated."""
+    gate_path = root / 'scripts/release-gate.py'
+    gate_txt = gate_path.read_text(encoding='utf-8') if gate_path.is_file() else ''
+    pkg_path = root / 'package.json'
+    scripts = json.loads(pkg_path.read_text(encoding='utf-8') or '{}').get('scripts', {}) if pkg_path.is_file() else {}
+    texts = [gate_txt]
+    locale = False
+    seen: set[str] = set()
+
+    def visit_script(name: str):
+        nonlocal locale
+        if name in seen:
+            return
+        seen.add(name)
+        if name not in scripts:
+            raise SystemExit(f'BLOCKED: release gate invokes missing package script: {name}')
+        # npm runs lifecycle hooks around the requested script.
+        for hook in ('pre' + name, name, 'post' + name):
+            if hook != name and hook not in scripts:
+                continue
+            command = scripts[hook]
+            if hook == name:
+                texts.append(command)
+            elif hook not in seen:
+                seen.add(hook)
+                texts.append(command)
+            if 'qa/locale-release-gate.mjs' in command:
+                locale = True
+            for nested in re.findall(r'\bnpm\s+(?:run(?:-script)?)\s+([\w:@./-]+)', command):
+                visit_script(nested)
+
+    try:
+        tree = ast.parse(gate_txt)
+    except SyntaxError as e:
+        raise SystemExit(f'BLOCKED: cannot parse release gate: {e}')
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'run'):
+            continue
+        args = [a.value if isinstance(a, ast.Constant) else None for a in node.args]
+        if len(args) >= 3 and args[0] == 'npm' and args[1] in ('run', 'run-script') and isinstance(args[2], str):
+            visit_script(args[2])
+        for runner in ('qa/locale-release-gate.mjs', 'qa/android-standalone-release.py'):
+            if len(args) >= 2 and args[1] == runner:
+                if runner == 'qa/locale-release-gate.mjs':
+                    locale = True
+                else:
+                    nested_path = root / runner
+                    if nested_path.is_file():
+                        texts.append(nested_path.read_text(encoding='utf-8'))
+    loc_path = root / 'qa/locale-release-gate.mjs'
+    loc_txt = loc_path.read_text(encoding='utf-8') if locale and loc_path.is_file() else ''
+    combined = '\n'.join(texts + [loc_txt])
     out = set()
     for f in discover_repo_tests(root):
         if f in combined or (f.startswith('qa/') and f[3:] in loc_txt):

@@ -79,8 +79,11 @@ test('Approved discounts are server-enforced without manager PIN', async () => {
     r = await req('/orders', 'POST', { ...base, idempotencyKey: randomUUID(), discountId: id });
     assert.equal(r.status, 400);
   } finally {
-    proc.kill('SIGTERM');
-    await new Promise((res) => proc.once('exit', res));
+    if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise((res) => proc.once('exit', res));
+      proc.kill('SIGTERM');
+      await exited;
+    }
     await identity.close();
     rmSync(dir, { recursive: true, force: true });
   }

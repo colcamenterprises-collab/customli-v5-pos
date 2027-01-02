@@ -73,8 +73,11 @@ test('checkout enforces cashier permissions, manager PIN, role restriction and a
   let output = '';
   child.stderr.on('data', (b) => { output += String(b).slice(0, 500); });
   t.after(async () => {
-    child.kill('SIGTERM');
-    await new Promise((res) => child.once('exit', res));
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((res) => child.once('exit', res));
+      child.kill('SIGTERM');
+      await exited;
+    }
     await identity.close();
     rmSync(dir, { recursive: true, force: true });
   });

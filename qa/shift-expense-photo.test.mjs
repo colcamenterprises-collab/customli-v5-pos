@@ -66,8 +66,11 @@ try {
   db.close();
   console.log('PASS: expense camera JPEG persists transactionally with shift close; authenticated manager retrieval; missing receipt 404');
 } finally {
-  child.kill('SIGTERM');
-  await new Promise((res) => child.once('exit', res));
+  if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise((res) => child.once('exit', res));
+    child.kill('SIGTERM');
+    await exited;
+  }
   await identity.close();
   rmSync(data, { recursive: true, force: true });
 }

@@ -97,5 +97,45 @@ class ReleaseGateDiscoveryTests(unittest.TestCase):
         self.assertEqual(calls, [mod.discovered_test_command(ROOT, f) for f in mod.plan_discovered_tests(ROOT)])
         self.assertIn(expected['qa/test_android_bootstrap.py'], calls)
 
+    def test_only_package_scripts_invoked_by_gate_exclude_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            subprocess.check_call(['git', 'init', '-q'], cwd=p)
+            (p / 'scripts').mkdir(); (p / 'qa').mkdir()
+            for f in ('qa/used.test.mjs', 'qa/nested.test.mjs', 'qa/unused.test.mjs'):
+                (p / f).write_text('')
+            (p / 'qa/test-quarantine.json').write_text(json.dumps({'schema': 1, 'max_count': 0, 'quarantined': {}}))
+            (p / 'package.json').write_text(json.dumps({'scripts': {
+                'used': 'node --test qa/used.test.mjs && npm run nested',
+                'nested': 'node --test qa/nested.test.mjs',
+                'unused': 'node --test qa/unused.test.mjs',
+            }}))
+            gate = p / 'scripts/release-gate.py'
+            gate.write_text("# npm run unused\nrun('npm', 'run', 'used')\n")
+            subprocess.check_call(['git', 'add', '.'], cwd=p)
+            self.assertEqual(mod.plan_discovered_tests(p), ['qa/unused.test.mjs'])
+            (p / 'qa/unused.test.mjs').rename(p / 'qa/unused.e2e.mjs')
+            pkg = json.loads((p / 'package.json').read_text())
+            pkg['scripts']['unused'] = 'node qa/unused.e2e.mjs'
+            (p / 'package.json').write_text(json.dumps(pkg))
+            subprocess.check_call(['git', 'add', '-A'], cwd=p)
+            with self.assertRaises(SystemExit) as ctx:
+                mod.plan_discovered_tests(p)
+            self.assertIn('qa/unused.e2e.mjs', str(ctx.exception))
+        referenced = mod.explicitly_referenced_tests(ROOT)
+        self.assertIn('android-v5/asset-contract.test.mjs', referenced)
+        self.assertIn('android-v5/universal-shell.e2e.mjs', referenced)
+
+    def test_server_fixtures_do_not_wait_for_already_exited_processes(self):
+        cleanup = {
+            'discount-catalog.test.mjs': 'proc',
+            'qa/discount-checkout.test.mjs': 'child',
+            'qa/shift-expense-photo.test.mjs': 'child',
+        }
+        for f, var in cleanup.items():
+            text = (ROOT / f).read_text()
+            self.assertIn(f'{var}.exitCode === null && {var}.signalCode === null', text)
+            self.assertNotIn(f"await new Promise((res) => {var}.once('exit', res));", text)
+
 if __name__ == '__main__':
     unittest.main()
