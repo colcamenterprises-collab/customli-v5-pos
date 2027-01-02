@@ -124,10 +124,26 @@ export function handleRecipeCosting(url,method,res,db,user,body){
   if(user.permissions?!user.permissions.has('operations.recipes')||!user.permissions.has('operations.costing'):user.role!=='Owner')fail(403,'Recipe costing access is required.');
   if(user.tenantId&&process.env.PLATFORM_TENANT_ID&&user.tenantId!==process.env.PLATFORM_TENANT_ID)fail(403,'This restaurant is unavailable.');
   const p=path.slice('/recipe-costing'.length).split('/').filter(Boolean),b=body||{};
-  if(method==='GET'&&p.length===1&&p[0]==='ingredients'){
+  if(p.length===1&&p[0]==='ingredients'){
    const tenant=user.tenantId||process.env.PLATFORM_TENANT_ID;
    if(!tenant)fail(403,'Restaurant identity required.');
-   send(res,200,{ingredients:db.prepare('SELECT id,name,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor FROM recipe_ingredient_library WHERE tenant_id=? ORDER BY name COLLATE NOCASE,pack_cost_minor').all(tenant)});return true;
+   if(method==='GET'){
+    send(res,200,{ingredients:db.prepare('SELECT id,name,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor FROM recipe_ingredient_library WHERE tenant_id=? ORDER BY name COLLATE NOCASE,pack_cost_minor').all(tenant)});return true;
+   }
+   if(method==='POST'){
+    const ingName=string(b.name,120);if(!ingName)fail(400,'Enter an ingredient name.');
+    const packQuantity=positive(b.packQuantity,'pack quantity');
+    const packUnit=string(b.packUnit,10);if(!units[packUnit]||packUnit==='mg')fail(400,'Choose a valid pack unit.');
+    const eachQuantity=b.eachQuantity===undefined||b.eachQuantity===null||b.eachQuantity===''?1:positive(b.eachQuantity,'each quantity');
+    const eachUnit=b.eachUnit===undefined||b.eachUnit===null||b.eachUnit===''?'each':string(b.eachUnit,10);
+    if(!units[eachUnit]||eachUnit==='mg')fail(400,'Choose a valid each unit.');
+    const packCostMinor=minor(b.packCostMinor,'pack cost');if(packCostMinor===null)fail(400,'Enter a valid pack cost.');
+    const nameKey=ingName.toLocaleLowerCase();
+    const id=randomUUID(),now=new Date().toISOString();
+    db.prepare('INSERT OR IGNORE INTO recipe_ingredient_library(id,tenant_id,name,name_key,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(id,tenant,ingName,nameKey,packQuantity,packUnit,eachQuantity,eachUnit,packCostMinor,now);
+    const saved=db.prepare('SELECT id,name,pack_quantity,pack_unit,each_quantity,each_unit,pack_cost_minor FROM recipe_ingredient_library WHERE tenant_id=? AND name_key=? AND pack_quantity=? AND pack_unit=? AND each_quantity=? AND each_unit=? AND pack_cost_minor=?').get(tenant,nameKey,packQuantity,packUnit,eachQuantity,eachUnit,packCostMinor);
+    send(res,201,{ingredient:saved});return true;
+   }
   }
   if(method==='GET'&&p.length===0){send(res,200,{recipes:db.prepare('SELECT * FROM food_recipes ORDER BY name COLLATE NOCASE').all().map(r=>costRecipe(db,r))});return true}
   if(p[0]==='import'&&method==='POST'){

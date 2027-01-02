@@ -17,7 +17,7 @@ const money=(value,field='purchase cost')=>{const raw=String(value??'').trim(),n
 const amount=(value,field)=>{if(!Number.isSafeInteger(value)||value<0||value>1e11)error(400,'Enter a valid '+field+'.');return value};
 const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
 const audit=(db,user,type,id,action)=>db.prepare('INSERT INTO food_model_audit(id,actor_id,entity_type,entity_id,action,created_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,type,id,action,stamp());
-const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:"TEXT NOT NULL DEFAULT ''",supplier_product_name:"TEXT NOT NULL DEFAULT ''",supplier_url:"TEXT NOT NULL DEFAULT ''",currency:"TEXT NOT NULL DEFAULT 'THB'",category_id:'TEXT',pack_type:"TEXT NOT NULL DEFAULT ''",units_per_pack:'REAL NOT NULL DEFAULT 1',each_quantity:'REAL NOT NULL DEFAULT 1',each_unit:"TEXT NOT NULL DEFAULT 'each'",equivalence_key:"TEXT NOT NULL DEFAULT ''",active:'INTEGER NOT NULL DEFAULT 1',notes:"TEXT NOT NULL DEFAULT ''",promotion:"TEXT NOT NULL DEFAULT ''",external_id:"TEXT NOT NULL DEFAULT ''",source_base_unit:"TEXT NOT NULL DEFAULT ''",source_unit_cost:"TEXT NOT NULL DEFAULT ''",last_updated:'TEXT'};
+const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:"TEXT NOT NULL DEFAULT ''",supplier_product_name:"TEXT NOT NULL DEFAULT ''",supplier_url:"TEXT NOT NULL DEFAULT ''",currency:"TEXT NOT NULL DEFAULT 'THB'",category_id:'TEXT',pack_type:"TEXT NOT NULL DEFAULT ''",units_per_pack:'REAL NOT NULL DEFAULT 1',each_quantity:'REAL NOT NULL DEFAULT 1',each_unit:"TEXT NOT NULL DEFAULT 'each'",equivalence_key:"TEXT NOT NULL DEFAULT ''",active:'INTEGER NOT NULL DEFAULT 1',show_on_requisition:'INTEGER NOT NULL DEFAULT 1',stock_count_eligible:'INTEGER NOT NULL DEFAULT 1',notes:"TEXT NOT NULL DEFAULT ''",promotion:"TEXT NOT NULL DEFAULT ''",external_id:"TEXT NOT NULL DEFAULT ''",source_base_unit:"TEXT NOT NULL DEFAULT ''",source_unit_cost:"TEXT NOT NULL DEFAULT ''",last_updated:'TEXT'};
 const fixedPurchasingCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'];
 const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\s_-]+/g,' ');
 const categoryAliases=new Map([
@@ -123,6 +123,38 @@ function getAvailabilityItem(db,user,id){
  const condition=ownsLegacy?'(i.tenant_id=? OR i.tenant_id IS NULL)':'i.tenant_id=?';
  return db.prepare(itemQuery+' WHERE i.id=? AND '+condition).get(id,tenant);
 }
+const controlFields=['showOnRequisition','stockCountEligible','show_on_requisition','stock_count_eligible'];
+const isControlOnly=b=>typeof b==='object'&&b!==null&&!Array.isArray(b)&&Object.keys(b).length>0&&Object.keys(b).every(k=>controlFields.includes(k));
+function dedicatedCatalogueAllowed(db,user){
+ try{dedicatedTenant(db,user);return true}catch(e){if(e.status===403)return false;throw e}
+}
+// Shared catalogues may expose only linked supplier/category data owned by the caller.
+function getControlItem(db,user,id){
+ const row=getAvailabilityItem(db,user,id);
+ if(!row||dedicatedCatalogueAllowed(db,user))return row;
+ const result={...row},tenant=user.tenantId,ownsLegacy=process.env.PLATFORM_TENANT_ID===tenant;
+ const allowed=(value)=>value===tenant||(value==null&&ownsLegacy);
+ if(row.supplier_id){
+  let visible=true;
+  if(hasColumn(db,'purchasing_suppliers','tenant_id')){
+   const supplier=db.prepare('SELECT tenant_id FROM purchasing_suppliers WHERE id=?').get(row.supplier_id);
+   visible=!!supplier&&allowed(supplier.tenant_id);
+  }else if(!ownsLegacy){
+   // Legacy supplier records have no owner. Do not return a supplier used by another tenant.
+   const foreign=db.prepare('SELECT 1 FROM food_ingredients WHERE supplier_id=? AND (tenant_id IS NULL OR tenant_id<>?) LIMIT 1').get(row.supplier_id,tenant);
+   visible=!foreign;
+  }
+  if(!visible){result.supplier=null;result.supplier_id=null;}
+ }
+ if(row.category_id&&hasColumn(db,'purchasing_categories','tenant_id')){
+  const category=db.prepare('SELECT name,tenant_id FROM purchasing_categories WHERE id=?').get(row.category_id);
+  // NULL-owned canonical categories are the global fixed category definitions.
+  const globalDefault=category&&category.tenant_id==null&&fixedPurchasingCategories.includes(category.name);
+  if(category&&!allowed(category.tenant_id)&&!globalDefault){result.category=null;result.recipe_eligible=null;result.category_id=null;}
+ }
+ return result;
+}
+const parseControlFlag=(value,fallback,field)=>{if(value===undefined)return fallback?1:0;if(![true,false,0,1].includes(value))error(400,'Choose a valid '+field+'.');return Number(!!value);};
 const norm=value=>String(value??'').trim().toLocaleLowerCase();
 function match(db,row){
  if(row.id){const found=getItem(db,String(row.id));if(!found)error(409,'An item selected for update no longer exists. Refresh the preview.');return found}
@@ -138,7 +170,7 @@ function match(db,row){
 }
 function validate(db,input,existing=null){
  for(const key of ['supplierId','categoryId'])if(input[key]!=null&&input[key]!==''&&typeof input[key]!=='string')error(400,'Choose an exact supplier or category identifier.');
- const row={name:name(input.name,'item name'),brand:optional(input.brand,120),supplierId:input.supplierId||null,supplierSku:optional(input.supplierSku,120),supplierProductName:optional(input.supplierProductName,200),supplierUrl:optional(input.supplierUrl,500),currency:name(input.currency||tenantCurrency(db),'currency',3).toUpperCase(),categoryId:input.categoryId||null,packType:optional(input.packType,60),unitsPerPack:null,eachQuantity:null,eachUnit:null,packQuantity:positive(input.packQuantity,'pack quantity'),packUnit:input.packUnit,equivalenceKey:optional(input.equivalenceKey,120),active:input.active===false||input.active===0?0:1,notes:optional(input.notes,5000),promotion:optional(input.promotion,1000),externalId:optional(input.externalId,120),sourceBaseUnit:optional(input.sourceBaseUnit,500),sourceUnitCost:optional(input.sourceUnitCost,120),lastUpdated:input.lastUpdated||stamp().slice(0,10)};
+ const row={name:name(input.name,'item name'),brand:optional(input.brand,120),supplierId:input.supplierId||null,supplierSku:optional(input.supplierSku,120),supplierProductName:optional(input.supplierProductName,200),supplierUrl:optional(input.supplierUrl,500),currency:name(input.currency||tenantCurrency(db),'currency',3).toUpperCase(),categoryId:input.categoryId||null,packType:optional(input.packType,60),unitsPerPack:null,eachQuantity:null,eachUnit:null,packQuantity:positive(input.packQuantity,'pack quantity'),packUnit:input.packUnit,equivalenceKey:optional(input.equivalenceKey,120),active:input.active===false||input.active===0?0:1,showOnRequisition:parseControlFlag(input.showOnRequisition??input.show_on_requisition,existing?existing.show_on_requisition!==0:true,'show on requisition setting'),stockCountEligible:parseControlFlag(input.stockCountEligible??input.stock_count_eligible,existing?existing.stock_count_eligible!==0:true,'stock count eligible setting'),notes:optional(input.notes,5000),promotion:optional(input.promotion,1000),externalId:optional(input.externalId,120),sourceBaseUnit:optional(input.sourceBaseUnit,500),sourceUnitCost:optional(input.sourceUnitCost,120),lastUpdated:input.lastUpdated||stamp().slice(0,10)};
  if(!units[row.packUnit])error(400,'Choose a valid purchase measurement unit.');
  if(row.packUnit==='each'&&!Number.isSafeInteger(row.packQuantity))error(400,'Enter a whole number of units in the purchase pack.');
  if(input.unitsPerPack!==undefined)row.unitsPerPack=integer(input.unitsPerPack,'number of units per pack');else row.unitsPerPack=existing?.units_per_pack??(row.packUnit==='each'?row.packQuantity:1);
@@ -159,8 +191,8 @@ function validate(db,input,existing=null){
  const purchaseCostMinor=input.purchaseCostMinor!==undefined?amount(input.purchaseCostMinor,'purchase cost'):money(input.purchaseCost,'purchase cost');
  return {...row,baseUnit:base,purchaseCostMinor};
 }
-const fieldNames=['name','brand','supplierId','supplierSku','supplierProductName','supplierUrl','currency','categoryId','packType','unitsPerPack','eachQuantity','eachUnit','packQuantity','packUnit','baseUnit','purchaseCostMinor','equivalenceKey','active','notes','promotion','externalId','sourceBaseUnit','sourceUnitCost','lastUpdated'];
-const dbNames=['name','brand','supplier_id','supplier_sku','supplier_product_name','supplier_url','currency','category_id','pack_type','units_per_pack','each_quantity','each_unit','pack_quantity','pack_unit','base_unit','pack_cost_minor','equivalence_key','active','notes','promotion','external_id','source_base_unit','source_unit_cost','last_updated'];
+const fieldNames=['name','brand','supplierId','supplierSku','supplierProductName','supplierUrl','currency','categoryId','packType','unitsPerPack','eachQuantity','eachUnit','packQuantity','packUnit','baseUnit','purchaseCostMinor','equivalenceKey','active','showOnRequisition','stockCountEligible','notes','promotion','externalId','sourceBaseUnit','sourceUnitCost','lastUpdated'];
+const dbNames=['name','brand','supplier_id','supplier_sku','supplier_product_name','supplier_url','currency','category_id','pack_type','units_per_pack','each_quantity','each_unit','pack_quantity','pack_unit','base_unit','pack_cost_minor','equivalence_key','active','show_on_requisition','stock_count_eligible','notes','promotion','external_id','source_base_unit','source_unit_cost','last_updated'];
 function save(db,user,input,source='manual edit',existing=null){
  const row=validate(db,input,existing),id=existing?.id||randomUUID(),now=stamp();
  if(existing){
@@ -176,8 +208,17 @@ export function handlePurchasing(url,method,res,db,user,body){
  const path=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');if(!path.startsWith('/purchasing'))return false;
  try{
   if(user.permissions?!user.permissions.has('operations.purchasing'):user.role!=='Owner')error(403,'Purchasing access is required.');
-  const tenant=dedicatedTenant(db,user);
   const p=path.slice('/purchasing'.length).split('/').filter(Boolean),b=body||{};
+  // Only exact Form 2 control updates support shared catalogues. Every other operation
+  // retains the dedicated-catalogue restriction.
+  const sharedControlUpdate=method==='PATCH'&&p.length===2&&p[0]==='items'&&isControlOnly(b)&&hasColumn(db,'food_ingredients','tenant_id');
+  let tenant;
+  if(sharedControlUpdate){
+   const configured=process.env.PLATFORM_TENANT_ID;
+   if(configured&&user.tenantId!==configured)error(403,'This restaurant is unavailable.');
+   tenant=user.tenantId||null;
+   if(!tenant)error(403,'Restaurant identity required.');
+  }else tenant=dedicatedTenant(db,user);
   if(p[0]==='authority'&&p.length===1){if(method!=='GET')error(405,'Purchasing authority is read only.');send(res,200,purchasingAuthorityReference(user,url.searchParams.get('includeInactive')==='1'));return true}
   if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db),canManageCategories:user.role==='Owner'});return true}
   if(p[0]==='categories'||p[0]==='suppliers'){
@@ -299,9 +340,29 @@ export function handlePurchasing(url,method,res,db,user,body){
     }catch(e){db.exec('ROLLBACK');throw e}
     send(res,200,{item});return true;
    }
+   if(method==='PATCH'&&Object.keys(b).length>0&&Object.keys(b).every(k=>controlFields.includes(k))){
+    const reqInput=Object.hasOwn(b,'showOnRequisition')?b.showOnRequisition:b.show_on_requisition;
+    const countInput=Object.hasOwn(b,'stockCountEligible')?b.stockCountEligible:b.stock_count_eligible;
+    if(reqInput!==undefined&&![true,false,0,1].includes(reqInput))error(400,'Choose a valid show on requisition setting.');
+    if(countInput!==undefined&&![true,false,0,1].includes(countInput))error(400,'Choose a valid stock count eligible setting.');
+    let item;db.exec('BEGIN IMMEDIATE');try{
+     const existing=getControlItem(db,user,p[1]);if(!existing)error(404,'Item not found.');
+     const nextReq=reqInput===undefined?existing.show_on_requisition:Number(!!reqInput);
+     const nextCount=countInput===undefined?existing.stock_count_eligible:Number(!!countInput);
+     if(nextReq!==existing.show_on_requisition||nextCount!==existing.stock_count_eligible){
+      const changed=hasColumn(db,'food_ingredients','tenant_id')
+        ?db.prepare('UPDATE food_ingredients SET show_on_requisition=?,stock_count_eligible=?,updated_at=? WHERE id=? AND tenant_id IS ?').run(nextReq,nextCount,stamp(),existing.id,existing.tenant_id)
+        :db.prepare('UPDATE food_ingredients SET show_on_requisition=?,stock_count_eligible=?,updated_at=? WHERE id=?').run(nextReq,nextCount,stamp(),existing.id);
+      if(Number(changed.changes)!==1)error(404,'Item not found.');
+      audit(db,user,'purchasing_item',existing.id,'controls_updated');
+     }
+     item=getControlItem(db,user,existing.id);db.exec('COMMIT');
+    }catch(e){db.exec('ROLLBACK');throw e}
+    send(res,200,{item});return true;
+   }
    const existing=getItem(db,p[1]);if(!existing)error(404,'Item not found.');
    if(method==='PATCH'){
-    const merged={...existing,name:b.name??existing.name,brand:b.brand??existing.brand,supplierId:Object.hasOwn(b,'supplierId')?b.supplierId:existing.supplier_id,supplierSku:b.supplierSku??existing.supplier_sku,supplierProductName:b.supplierProductName??existing.supplier_product_name,supplierUrl:b.supplierUrl??existing.supplier_url,currency:b.currency??existing.currency,categoryId:Object.hasOwn(b,'categoryId')?b.categoryId:existing.category_id,packType:b.packType??existing.pack_type,unitsPerPack:Object.hasOwn(b,'unitsPerPack')?b.unitsPerPack:existing.units_per_pack,eachQuantity:Object.hasOwn(b,'eachQuantity')?b.eachQuantity:existing.each_quantity,eachUnit:Object.hasOwn(b,'eachUnit')?b.eachUnit:existing.each_unit,packQuantity:Object.hasOwn(b,'packQuantity')?b.packQuantity:existing.pack_quantity,packUnit:Object.hasOwn(b,'packUnit')?b.packUnit:existing.pack_unit,purchaseCostMinor:b.purchaseCostMinor!==undefined?b.purchaseCostMinor:b.purchaseCost!==undefined?undefined:existing.pack_cost_minor,purchaseCost:b.purchaseCost,lastUpdated:b.lastUpdated??existing.last_updated,notes:b.notes??existing.notes,promotion:b.promotion??existing.promotion,externalId:b.externalId??existing.external_id,sourceBaseUnit:b.sourceBaseUnit??existing.source_base_unit,sourceUnitCost:b.sourceUnitCost??existing.source_unit_cost,equivalenceKey:b.equivalenceKey??existing.equivalence_key,active:b.active??existing.active};
+    const merged={...existing,name:b.name??existing.name,brand:b.brand??existing.brand,supplierId:Object.hasOwn(b,'supplierId')?b.supplierId:existing.supplier_id,supplierSku:b.supplierSku??existing.supplier_sku,supplierProductName:b.supplierProductName??existing.supplier_product_name,supplierUrl:b.supplierUrl??existing.supplier_url,currency:b.currency??existing.currency,categoryId:Object.hasOwn(b,'categoryId')?b.categoryId:existing.category_id,packType:b.packType??existing.pack_type,unitsPerPack:Object.hasOwn(b,'unitsPerPack')?b.unitsPerPack:existing.units_per_pack,eachQuantity:Object.hasOwn(b,'eachQuantity')?b.eachQuantity:existing.each_quantity,eachUnit:Object.hasOwn(b,'eachUnit')?b.eachUnit:existing.each_unit,packQuantity:Object.hasOwn(b,'packQuantity')?b.packQuantity:existing.pack_quantity,packUnit:Object.hasOwn(b,'packUnit')?b.packUnit:existing.pack_unit,purchaseCostMinor:b.purchaseCostMinor!==undefined?b.purchaseCostMinor:b.purchaseCost!==undefined?undefined:existing.pack_cost_minor,purchaseCost:b.purchaseCost,lastUpdated:b.lastUpdated??existing.last_updated,notes:b.notes??existing.notes,promotion:b.promotion??existing.promotion,externalId:b.externalId??existing.external_id,sourceBaseUnit:b.sourceBaseUnit??existing.source_base_unit,sourceUnitCost:b.sourceUnitCost??existing.source_unit_cost,equivalenceKey:b.equivalenceKey??existing.equivalence_key,active:b.active??existing.active,showOnRequisition:Object.hasOwn(b,'showOnRequisition')?b.showOnRequisition:(Object.hasOwn(b,'show_on_requisition')?b.show_on_requisition:existing.show_on_requisition),stockCountEligible:Object.hasOwn(b,'stockCountEligible')?b.stockCountEligible:(Object.hasOwn(b,'stock_count_eligible')?b.stock_count_eligible:existing.stock_count_eligible)};
     const item=atomicSave(db,user,merged,existing);send(res,200,{item});return true;
    }
    if(method==='DELETE'){
