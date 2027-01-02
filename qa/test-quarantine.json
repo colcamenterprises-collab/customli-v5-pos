@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "max_count": 12,
+  "note": "Every POS test file not run by scripts/release-gate.py is listed here with owner and reason. max_count must strictly equal len(quarantined); growing this list fails the release gate.",
+  "quarantined": {
+    "android-v5/shift-close-handoff.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires compiled Android universal shell APK build (run in Android build gate, not web POS gate)."
+    },
+    "qa/native-cds-menu-language.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires compiled Android/Capacitor native shell dist (run in Android build gate)."
+    },
+    "qa/native-language.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires compiled Android/Capacitor native shell dist (run in Android build gate)."
+    },
+    "qa/native-launcher-setup.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires production-mode Android launcher build (run in Android build gate)."
+    },
+    "qa/native-launcher.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires production-mode Android launcher build (run in Android build gate)."
+    },
+    "qa/native-pos-recovery.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires compiled Android/Capacitor native shell dist and currently fails native POS recovery assertion; tracked for follow-up fix."
+    },
+    "qa/native-pos-safe-navigation.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires compiled Android/Capacitor native shell dist (run in Android build gate)."
+    },
+    "qa/print-studio.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Fixed login label to 'Username or email'; still requires built private customli-v5-dashboard dist not present in standalone POS repo CI."
+    },
+    "qa/select.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Standalone Playwright component harness for qa/select-harness.html (requires separate browser harness run)."
+    },
+    "qa/stock-expand-v1.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Pins historical fallback commit efe7ac6; run in pos-compatibility-fallback-gate.yml."
+    },
+    "qa/stock-expanded-held-fence.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires root privileges for OS-level durable writer fence verification."
+    },
+    "qa/trusted-ingress-real-auth.e2e.mjs": {
+      "owner": "Customli Lead Developer",
+      "reason": "Requires live external Platform Auth service instance."
+    }
+  }
+}

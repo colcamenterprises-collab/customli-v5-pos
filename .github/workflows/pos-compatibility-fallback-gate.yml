@@ -16,25 +16,25 @@ jobs:
       actions: read
     steps:
       - name: Check out trusted protected-main contract
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           path: contract
           persist-credentials: false
       - name: Check out exact protected candidate
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: b662aa67d97dfe45d04d8d7ed23ad9811230d861
           path: candidate
           persist-credentials: false
       - name: Check out exact restricted fallback
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: efe7ac6355f71e700003ecefffec9e05dc8af336
           path: fallback
           fetch-depth: 2 # Exact parent must exist for the fail-closed ancestry check.
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           cache: npm
@@ -115,7 +115,7 @@ jobs:
           PY
           (cd "$RUNNER_TEMP/fallback-artifact" && sha256sum pos-compatibility-fallback.tar.gz candidate-proof.json fallback-attestation.json fallback-artifact-manifest.json > fallback-artifact.sha256)
       - name: Retain distinct fallback-only source/verification artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pos-compatibility-fallback-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fallback-artifact/

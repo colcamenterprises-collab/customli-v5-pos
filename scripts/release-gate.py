@@ -26,6 +26,11 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('node','--check','server.mjs')
  run('python3','-m','py_compile','scripts/customli-v5-publish-pos-test.py','qa/pos-publisher.test.py')
  run('python3','qa/pos-publisher.test.py')
+ import importlib.util
+ _dspec=importlib.util.spec_from_file_location('release_gate_discovery',ROOT/'scripts/release-gate-discovery.py')
+ _dmod=importlib.util.module_from_spec(_dspec);_dspec.loader.exec_module(_dmod)
+ for _auto_test in _dmod.plan_discovered_tests(ROOT):
+  run(*_dmod.discovered_test_command(ROOT, _auto_test))
  run('node','qa/css-contract.mjs')
  run('npm','run','build');run('node','node_modules/vite/bin/vite.js','build','--base=/v5-test/','--outDir','test-dist',env={**os.environ,'VITE_API_BASE':'/v5-test/api'})
  tested=state()
@@ -116,6 +121,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
   run('node','qa/checkout-recovery.e2e.mjs',env={**os.environ,'CHECKOUT_QA_DIST':native_dist,'CHECKOUT_QA_NATIVE':'1'})
   run('node','qa/cleared-tickets.e2e.mjs',env={**os.environ,'CLEARED_TICKET_QA_DIST':native_dist})
   run('node','qa/ticket-journal.e2e.mjs',env={**os.environ,'TICKET_QA_NATIVE':'1','TICKET_QA_DIST':native_dist})
+ run('python3','qa/android-standalone-release.py')
  visual_gate_failures=[]
  for dist,base in [('dist','/v5/'),('test-dist','/v5-test/')]:
   try:run('node','qa/ui-release.mjs',env={**os.environ,'UI_DIST':dist,'UI_BASE':base,'ALLOW_VISUAL_BASELINE_UPDATE':''})

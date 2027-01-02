@@ -24,7 +24,25 @@ const staticServer=http.createServer((req,res)=>{let p=new URL(req.url,'http://l
 await new Promise(r=>staticServer.listen(0,'127.0.0.1',r));const uiBase='http://127.0.0.1:'+staticServer.address().port;
 let browser;
 try {
- let ready=false;for(let i=0;i<150;i++){try{await fetch(api+'/health');ready=true;break}catch{await new Promise(r=>setTimeout(r,50))}}assert(ready,'Isolated API did not start: '+log);
+ let ready=false;
+ // Health from another listener (for example the static fixture server on a
+ // reused port) does not prove that this test's own database is initialized.
+ for(let i=0;i<200;i++){
+  if(child.exitCode!==null||child.signalCode!==null)break;
+  let probeDb;
+  try{
+   const response=await fetch(api+'/readyz',{signal:AbortSignal.timeout(1000)});
+   const body=response.ok?await response.json():null;
+   const file=path.join(dir,'pos.sqlite');
+   if(body?.ready===true&&existsSync(file)){
+    probeDb=new DatabaseSync(file,{readOnly:true});
+    const table=probeDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='products'").get();
+    if(table&&probeDb.prepare('SELECT 1 FROM products LIMIT 1').get()){ready=true;break;}
+   }
+  }catch{}finally{if(probeDb)probeDb.close();}
+  await new Promise(r=>setTimeout(r,50));
+ }
+ assert(ready,'Isolated API did not start: '+log);
  const db=new DatabaseSync(path.join(dir,'pos.sqlite')),product=db.prepare('SELECT * FROM products LIMIT 1').get(),ts=new Date().toISOString(),price=product.price+100;
  db.prepare('UPDATE products SET tenant_id=? WHERE id=?').run(identity.tenantId,product.id);
  db.prepare("INSERT INTO sales_channels(id,name,kind,active,is_default,created_at,updated_at,tenant_id) VALUES(?,?,'direct',1,0,?,?,?)").run(channel,'Fixture Online',ts,ts,identity.tenantId);
