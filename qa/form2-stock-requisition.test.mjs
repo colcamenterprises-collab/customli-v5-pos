@@ -329,3 +329,102 @@ test('AC5 & tenant isolation: tenant A cannot see or submit against tenant B ite
   if(prevS===undefined)delete process.env.V5_DAILY_FORM_VISIBILITY_SCOPE;else process.env.V5_DAILY_FORM_VISIBILITY_SCOPE=prevS;
  }
 });
+
+function withoutPlatformTenant(fn){
+ const previous=process.env.PLATFORM_TENANT_ID;
+ delete process.env.PLATFORM_TENANT_ID;
+ try{return fn()}finally{if(previous===undefined)delete process.env.PLATFORM_TENANT_ID;else process.env.PLATFORM_TENANT_ID=previous}
+}
+
+function sharedCatalogue(){
+ const db=makeDb(),fresh=categoryId(db,'Fresh Food');
+ db.prepare("INSERT INTO food_ingredients(id,name,base_unit,pack_quantity,pack_unit,pack_cost_minor,updated_at,category_id,tenant_id,active,show_on_requisition,stock_count_eligible) VALUES('shared-a','Tenant A Fries','g',1,'kg',18000,'2027-01-01',?,'tenant-a',1,1,1),('shared-b','Tenant B Fries','g',1,'kg',19000,'2027-01-01',?,'tenant-b',1,1,1),('shared-legacy','Legacy Fries','g',1,'kg',20000,'2027-01-01',?,NULL,1,1,1)").run(fresh,fresh,fresh);
+ return db;
+}
+
+test('shared catalogue: each tenant can toggle the Form 2 controls on its own items',()=>withoutPlatformTenant(()=>{
+ const db=sharedCatalogue();
+ try{
+  const row=id=>({...db.prepare('SELECT * FROM food_ingredients WHERE id=?').get(id)});
+  const beforeA=row('shared-a'),beforeB=row('shared-b');
+  const a=call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a','PATCH',{showOnRequisition:false});
+  assert.equal(a.status,200);
+  assert.equal(a.data.item.id,'shared-a');
+  assert.equal(a.data.item.show_on_requisition,0);
+  assert.equal(a.data.item.stock_count_eligible,1);
+  assert.equal(a.data.item.category,'Fresh Food');
+  assert.deepEqual(row('shared-b'),beforeB);
+
+  const a2=call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a','PATCH',{stock_count_eligible:false});
+  assert.equal(a2.status,200);
+  assert.equal(row('shared-a').show_on_requisition,0);
+  assert.equal(row('shared-a').stock_count_eligible,0);
+  for(const key of Object.keys(beforeA))if(!['show_on_requisition','stock_count_eligible','updated_at'].includes(key))assert.deepEqual(row('shared-a')[key],beforeA[key]);
+
+  const b=call(handlePurchasing,db,ownerB,'/purchasing/items/shared-b','PATCH',{showOnRequisition:false,stockCountEligible:false});
+  assert.equal(b.status,200);
+  assert.equal(row('shared-b').show_on_requisition,0);
+  assert.equal(row('shared-b').stock_count_eligible,0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM food_model_audit WHERE action='controls_updated'").get().n,3);
+ }finally{db.close()}
+}));
+
+test('shared catalogue: cross-tenant control toggles and unscoped purchasing access are denied',()=>withoutPlatformTenant(()=>{
+ const db=sharedCatalogue();
+ try{
+  const snapshot=()=>JSON.stringify({
+   items:db.prepare('SELECT * FROM food_ingredients ORDER BY id').all(),
+   audit:db.prepare('SELECT * FROM food_model_audit ORDER BY 1').all()
+  });
+  const missing=call(handlePurchasing,db,ownerA,'/purchasing/items/does-not-exist','PATCH',{showOnRequisition:false});
+  assert.equal(missing.status,404);
+  const before=snapshot();
+  for(const [user,id] of [[ownerA,'shared-b'],[ownerB,'shared-a'],[ownerA,'shared-legacy'],[ownerB,'shared-legacy']]){
+   for(const body of [{showOnRequisition:false},{stockCountEligible:false},{show_on_requisition:false,stock_count_eligible:false},{showOnRequisition:true}]){
+    const denied=call(handlePurchasing,db,user,'/purchasing/items/'+id,'PATCH',body);
+    assert.equal(denied.status,404);
+    assert.deepEqual(denied.data,missing.data);
+   }
+  }
+  assert.equal(call(handlePurchasing,db,staffA,'/purchasing/items/shared-a','PATCH',{showOnRequisition:false}).status,403);
+  assert.equal(call(handlePurchasing,db,{id:'no-tenant',role:'Owner'},'/purchasing/items/shared-a','PATCH',{showOnRequisition:false}).status,403);
+  assert.equal(call(handlePurchasing,db,ownerA,'/purchasing/items/shared-b','PATCH',{showOnRequisition:false,tenant_id:'tenant-a'}).status,403);
+  assert.equal(call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a','PATCH',{showOnRequisition:false,name:'Mixed edit'}).status,403);
+  assert.equal(call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a/history','PATCH',{showOnRequisition:false}).status,403);
+  for(const [path,method] of [['/purchasing/items','GET'],['/purchasing/items/shared-b/history','GET'],['/purchasing/suppliers','GET']]){
+   const denied=call(handlePurchasing,db,ownerA,path,method);
+   assert.equal(denied.status,403);
+   assert.equal(JSON.stringify(denied.data).includes('Tenant B'),false);
+  }
+  assert.equal(call(handlePurchasing,db,ownerA,'/purchasing/items/shared-b','DELETE').status,403);
+
+  process.env.PLATFORM_TENANT_ID='tenant-a';
+  assert.equal(call(handlePurchasing,db,ownerB,'/purchasing/items/shared-b','PATCH',{showOnRequisition:false}).status,403);
+  assert.equal(call(handlePurchasing,db,ownerB,'/purchasing/items/shared-legacy','PATCH',{showOnRequisition:false}).status,403);
+  assert.equal(snapshot(),before);
+  assert.equal(call(handlePurchasing,db,ownerA,'/purchasing/items/shared-legacy','PATCH',{stockCountEligible:false}).status,200);
+ }finally{db.close()}
+}));
+
+test('shared catalogue: control update responses hide linked supplier and category data of another tenant',()=>withoutPlatformTenant(()=>{
+ const db=sharedCatalogue();
+ try{
+  db.exec("ALTER TABLE purchasing_suppliers ADD COLUMN tenant_id TEXT");
+  db.prepare("INSERT INTO purchasing_suppliers(id,name,tenant_id) VALUES('sup-a','Supplier A','tenant-a'),('sup-b','Private Supplier B','tenant-b')").run();
+  db.prepare("INSERT INTO purchasing_categories(id,name,tenant_id) VALUES('cat-b','Private Category B','tenant-b')").run();
+  db.prepare("UPDATE food_ingredients SET supplier_id='sup-a' WHERE id='shared-a'").run();
+  const own=call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a','PATCH',{showOnRequisition:false});
+  assert.equal(own.status,200);
+  assert.equal(own.data.item.supplier,'Supplier A');
+
+  db.prepare("UPDATE food_ingredients SET supplier_id='sup-b',category_id='cat-b' WHERE id='shared-a'").run();
+  const linked=call(handlePurchasing,db,ownerA,'/purchasing/items/shared-a','PATCH',{stockCountEligible:false});
+  assert.equal(linked.status,200);
+  assert.equal(linked.data.item.supplier,null);
+  assert.equal(linked.data.item.category,null);
+  assert.equal(JSON.stringify(linked.data).includes('Private'),false);
+  const stored=db.prepare("SELECT supplier_id,category_id FROM food_ingredients WHERE id='shared-a'").get();
+  assert.equal(stored.supplier_id,'sup-b');
+  assert.equal(stored.category_id,'cat-b');
+ }finally{db.close()}
+}));

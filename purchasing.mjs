@@ -123,6 +123,37 @@ function getAvailabilityItem(db,user,id){
  const condition=ownsLegacy?'(i.tenant_id=? OR i.tenant_id IS NULL)':'i.tenant_id=?';
  return db.prepare(itemQuery+' WHERE i.id=? AND '+condition).get(id,tenant);
 }
+const controlFields=['showOnRequisition','stockCountEligible','show_on_requisition','stock_count_eligible'];
+const isControlOnly=b=>typeof b==='object'&&b!==null&&!Array.isArray(b)&&Object.keys(b).length>0&&Object.keys(b).every(k=>controlFields.includes(k));
+function dedicatedCatalogueAllowed(db,user){
+ try{dedicatedTenant(db,user);return true}catch(e){if(e.status===403)return false;throw e}
+}
+// Shared catalogues may expose only linked supplier/category data owned by the caller.
+function getControlItem(db,user,id){
+ const row=getAvailabilityItem(db,user,id);
+ if(!row||dedicatedCatalogueAllowed(db,user))return row;
+ const result={...row},tenant=user.tenantId,ownsLegacy=process.env.PLATFORM_TENANT_ID===tenant;
+ const allowed=(value)=>value===tenant||(value==null&&ownsLegacy);
+ if(row.supplier_id){
+  let visible=true;
+  if(hasColumn(db,'purchasing_suppliers','tenant_id')){
+   const supplier=db.prepare('SELECT tenant_id FROM purchasing_suppliers WHERE id=?').get(row.supplier_id);
+   visible=!!supplier&&allowed(supplier.tenant_id);
+  }else if(!ownsLegacy){
+   // Legacy supplier records have no owner. Do not return a supplier used by another tenant.
+   const foreign=db.prepare('SELECT 1 FROM food_ingredients WHERE supplier_id=? AND (tenant_id IS NULL OR tenant_id<>?) LIMIT 1').get(row.supplier_id,tenant);
+   visible=!foreign;
+  }
+  if(!visible){result.supplier=null;result.supplier_id=null;}
+ }
+ if(row.category_id&&hasColumn(db,'purchasing_categories','tenant_id')){
+  const category=db.prepare('SELECT name,tenant_id FROM purchasing_categories WHERE id=?').get(row.category_id);
+  // NULL-owned canonical categories are the global fixed category definitions.
+  const globalDefault=category&&category.tenant_id==null&&fixedPurchasingCategories.includes(category.name);
+  if(category&&!allowed(category.tenant_id)&&!globalDefault){result.category=null;result.recipe_eligible=null;result.category_id=null;}
+ }
+ return result;
+}
 const parseControlFlag=(value,fallback,field)=>{if(value===undefined)return fallback?1:0;if(![true,false,0,1].includes(value))error(400,'Choose a valid '+field+'.');return Number(!!value);};
 const norm=value=>String(value??'').trim().toLocaleLowerCase();
 function match(db,row){
@@ -177,8 +208,17 @@ export function handlePurchasing(url,method,res,db,user,body){
  const path=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');if(!path.startsWith('/purchasing'))return false;
  try{
   if(user.permissions?!user.permissions.has('operations.purchasing'):user.role!=='Owner')error(403,'Purchasing access is required.');
-  const tenant=dedicatedTenant(db,user);
   const p=path.slice('/purchasing'.length).split('/').filter(Boolean),b=body||{};
+  // Only exact Form 2 control updates support shared catalogues. Every other operation
+  // retains the dedicated-catalogue restriction.
+  const sharedControlUpdate=method==='PATCH'&&p.length===2&&p[0]==='items'&&isControlOnly(b)&&hasColumn(db,'food_ingredients','tenant_id');
+  let tenant;
+  if(sharedControlUpdate){
+   const configured=process.env.PLATFORM_TENANT_ID;
+   if(configured&&user.tenantId!==configured)error(403,'This restaurant is unavailable.');
+   tenant=user.tenantId||null;
+   if(!tenant)error(403,'Restaurant identity required.');
+  }else tenant=dedicatedTenant(db,user);
   if(p[0]==='authority'&&p.length===1){if(method!=='GET')error(405,'Purchasing authority is read only.');send(res,200,purchasingAuthorityReference(user,url.searchParams.get('includeInactive')==='1'));return true}
   if(p[0]==='config'&&method==='GET'){send(res,200,{currency:tenantCurrency(db),canManageCategories:user.role==='Owner'});return true}
   if(p[0]==='categories'||p[0]==='suppliers'){
@@ -300,20 +340,23 @@ export function handlePurchasing(url,method,res,db,user,body){
     }catch(e){db.exec('ROLLBACK');throw e}
     send(res,200,{item});return true;
    }
-   if(method==='PATCH'&&Object.keys(b).length>0&&Object.keys(b).every(k=>['showOnRequisition','stockCountEligible','show_on_requisition','stock_count_eligible'].includes(k))){
+   if(method==='PATCH'&&Object.keys(b).length>0&&Object.keys(b).every(k=>controlFields.includes(k))){
     const reqInput=Object.hasOwn(b,'showOnRequisition')?b.showOnRequisition:b.show_on_requisition;
     const countInput=Object.hasOwn(b,'stockCountEligible')?b.stockCountEligible:b.stock_count_eligible;
     if(reqInput!==undefined&&![true,false,0,1].includes(reqInput))error(400,'Choose a valid show on requisition setting.');
     if(countInput!==undefined&&![true,false,0,1].includes(countInput))error(400,'Choose a valid stock count eligible setting.');
     let item;db.exec('BEGIN IMMEDIATE');try{
-     const existing=getAvailabilityItem(db,user,p[1]);if(!existing)error(404,'Item not found.');
+     const existing=getControlItem(db,user,p[1]);if(!existing)error(404,'Item not found.');
      const nextReq=reqInput===undefined?existing.show_on_requisition:Number(!!reqInput);
      const nextCount=countInput===undefined?existing.stock_count_eligible:Number(!!countInput);
      if(nextReq!==existing.show_on_requisition||nextCount!==existing.stock_count_eligible){
-      db.prepare('UPDATE food_ingredients SET show_on_requisition=?,stock_count_eligible=?,updated_at=? WHERE id=?').run(nextReq,nextCount,stamp(),existing.id);
+      const changed=hasColumn(db,'food_ingredients','tenant_id')
+        ?db.prepare('UPDATE food_ingredients SET show_on_requisition=?,stock_count_eligible=?,updated_at=? WHERE id=? AND tenant_id IS ?').run(nextReq,nextCount,stamp(),existing.id,existing.tenant_id)
+        :db.prepare('UPDATE food_ingredients SET show_on_requisition=?,stock_count_eligible=?,updated_at=? WHERE id=?').run(nextReq,nextCount,stamp(),existing.id);
+      if(Number(changed.changes)!==1)error(404,'Item not found.');
       audit(db,user,'purchasing_item',existing.id,'controls_updated');
      }
-     item=getAvailabilityItem(db,user,existing.id);db.exec('COMMIT');
+     item=getControlItem(db,user,existing.id);db.exec('COMMIT');
     }catch(e){db.exec('ROLLBACK');throw e}
     send(res,200,{item});return true;
    }
