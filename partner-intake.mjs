@@ -219,7 +219,7 @@ export function snapshotPartnerIntakeSale(db,user,b,shift,orderId){
  if(!o||o.status!=='paid'||o.shift_id!==shift.id||o.channel_id!==a.channel_id||o.total!==a.total_minor||o.discount_total!==0||!['Cash','QR'].includes(o.payment_method)||o.tenant_id&&o.tenant_id!==s.tenant)fail(409,'Recorded sale does not match held request');
  db.prepare('UPDATE orders SET tenant_id=? WHERE id=? AND tenant_id IS NULL').run(s.tenant,o.id);
  if(a.fee_minor>0)snapshotDeliveryCharge(db,s,a.id,o.id,feeOptions);
- db.prepare('INSERT INTO partner_order_attribution VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(o.id,s.tenant,s.location,a.venue_id,a.qr_id,a.scan_id,a.venue_name,venue.code,a.address_snapshot,a.fee_minor,a.total_minor,o.created_at);
+ db.prepare('INSERT INTO partner_order_attribution(order_id,tenant_id,location_id,venue_id,qr_id,scan_id,venue_name,venue_code,address_snapshot,delivery_fee_minor,total_minor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(o.id,s.tenant,s.location,a.venue_id,a.qr_id,a.scan_id,a.venue_name,venue.code,a.address_snapshot,a.fee_minor,a.total_minor,o.created_at);
  const r=db.prepare("UPDATE partner_intake_requests SET status='paid',paid_order_id=? WHERE id=? AND tenant_id=? AND location_id=? AND status='held' AND paid_order_id IS NULL").run(o.id,a.id,s.tenant,s.location);
  if(r.changes!==1)fail(409,'Held request already processed');
 }

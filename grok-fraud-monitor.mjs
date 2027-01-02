@@ -34,7 +34,7 @@ export function migrateGrokFraudMonitor(db){
 function putJob(db,scope,{kind,key,dueAt,shiftId=null,now}){
  scopeOf(scope);if(!kinds.has(kind))fail(400,'Invalid monitor job.');
  const jobKey=hash([kind,key]);
- const x=db.prepare('INSERT OR IGNORE INTO fraud_monitor_jobs VALUES(?,?,?,?,?,?,?,NULL)').run(scope.tenantId,scope.locationId,jobKey,kind,timing(dueAt),shiftId,timing(now));
+ const x=db.prepare('INSERT OR IGNORE INTO fraud_monitor_jobs(tenant_id,location_id,job_key,kind,due_at,shift_id,created_at,completed_at) VALUES(?,?,?,?,?,?,?,NULL)').run(scope.tenantId,scope.locationId,jobKey,kind,timing(dueAt),shiftId,timing(now));
  return {jobKey,created:x.changes===1};
 }
 // Job registration accepts only schedule supplied by owner-verified configuration.
@@ -103,7 +103,7 @@ export function stageFraudMonitorReports(db,scope,{jobKey,exceptions,sources,con
    // Dedup across run type (mid-shift/final/immediate). Higher severity creates a new notification; repeated same case does not.
    const reportKey=hash([configuredRecipient.id,eventKey]);
    const record={recipientReference:configuredRecipient.id,...payload,coverage:incomplete?'incomplete':'available'};
-   const ins=db.prepare("INSERT OR IGNORE INTO fraud_monitor_outbox VALUES(?,?,?,?,?,?,?,'pending',NULL,NULL,NULL)").run(scope.tenantId,scope.locationId,reportKey,eventKey,row.id,JSON.stringify(record),timing(now));staged+=ins.changes;
+   const ins=db.prepare("INSERT OR IGNORE INTO fraud_monitor_outbox(tenant_id,location_id,report_key,event_key,exception_id,payload_json,created_at,state,attempt_id,last_attempt_at,delivery_ref) VALUES(?,?,?,?,?,?,?,'pending',NULL,NULL,NULL)").run(scope.tenantId,scope.locationId,reportKey,eventKey,row.id,JSON.stringify(record),timing(now));staged+=ins.changes;
   }
   if(!incomplete)db.prepare('UPDATE fraud_monitor_jobs SET completed_at=? WHERE tenant_id=? AND location_id=? AND job_key=? AND completed_at IS NULL').run(timing(now),scope.tenantId,scope.locationId,jobKey);
   db.exec('RELEASE grok_stage_reports');

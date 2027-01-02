@@ -53,7 +53,7 @@ export async function handleShiftTasks(url,method,res,db,user,body,send){
   if(shift.closed_at||current)return error(409,'Walkaround notes are locked after assignment or shift close.');
   if(typeof body?.notes!=='string'||body.notes.length>1000)return error(400,'Use up to 1,000 characters.');
   const notes=body.notes.trim();
-  db.prepare('INSERT INTO shift_task_walkarounds VALUES(?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET notes=excluded.notes').run(s.tenant,s.location,shift.id,notes);
+  db.prepare('INSERT INTO shift_task_walkarounds(tenant_id,location_id,shift_id,notes) VALUES(?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET notes=excluded.notes').run(s.tenant,s.location,shift.id,notes);
   return reply(200,{notes});
  }
  const now=new Date().toISOString();
@@ -67,7 +67,7 @@ export async function handleShiftTasks(url,method,res,db,user,body,send){
   db.exec('BEGIN IMMEDIATE');try{
    if(db.prepare('SELECT closed_at FROM shifts WHERE id=?').get(shift.id)?.closed_at||shiftTasksFor(db,user,shift.id)){db.exec('ROLLBACK');return error(409,'This shift is closed or already has a checklist.');}
    db.prepare('INSERT INTO shift_task_batches(tenant_id,location_id,shift_id,created_by,created_at) VALUES(?,?,?,?,?)').run(s.tenant,s.location,shift.id,user.id,now);
-   if(typeof body.walkaroundNotes==='string')db.prepare('INSERT INTO shift_task_walkarounds VALUES(?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET notes=excluded.notes').run(s.tenant,s.location,shift.id,body.walkaroundNotes.trim());
+   if(typeof body.walkaroundNotes==='string')db.prepare('INSERT INTO shift_task_walkarounds(tenant_id,location_id,shift_id,notes) VALUES(?,?,?,?) ON CONFLICT(tenant_id,location_id,shift_id) DO UPDATE SET notes=excluded.notes').run(s.tenant,s.location,shift.id,body.walkaroundNotes.trim());
    const insert=db.prepare('INSERT INTO shift_task_items(id,tenant_id,location_id,shift_id,sort_order,task,assignee_id,assignee_name) VALUES(?,?,?,?,?,?,?,?)');
    rows.forEach((row,i)=>insert.run(randomUUID(),s.tenant,s.location,shift.id,i,row.task,'',row.assigneeName));
    db.exec('COMMIT');

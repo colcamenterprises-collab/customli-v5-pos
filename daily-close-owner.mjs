@@ -71,7 +71,7 @@ export function manageDailyClose(db,s,user,shift,record,method,b,audit){
   requireDailyCloseOwnerAuditGuards(db);
 
   if(method==='DELETE'){
-   db.prepare('INSERT INTO daily_close_archives VALUES(?,?,?,?,?)').run(s.tenant,s.location,shift.id,user.id,at);
+   db.prepare('INSERT INTO daily_close_archives(tenant_id,location_id,shift_id,actor_id,archived_at) VALUES(?,?,?,?,?)').run(s.tenant,s.location,shift.id,user.id,at);
    audit('owner_archived',{sales:prior},{reason});
   }else{
    const next={...prior};

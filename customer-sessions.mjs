@@ -11,7 +11,7 @@ export function loginCustomer(registry,{email,password}){
  const expected=Buffer.from(account.password_hash,'hex');
  if(hash.length!==expected.length||!timingSafeEqual(hash,expected))throw forbidden();
  const token=randomBytes(32).toString('hex');
- registry.db.prepare('INSERT INTO customer_sessions VALUES(?,?,?)').run(sha(token),account.id,new Date(Date.now()+12*3600*1000).toISOString());
+ registry.db.prepare('INSERT INTO customer_sessions(token_hash,account_id,expires_at) VALUES(?,?,?)').run(sha(token),account.id,new Date(Date.now()+12*3600*1000).toISOString());
  return {token,tenantId:account.tenant_id};
 }
 export function authenticateCustomer(registry,token){
@@ -23,7 +23,7 @@ export function saveOnboardingDraft(registry,session,{step,payload}){
  const owner=authenticateCustomer(registry,session);
  if(!['business','menu','ingredients','recipes','review'].includes(step)||!payload||typeof payload!=='object'||Array.isArray(payload))throw Object.assign(new Error('Invalid setup draft'),{status:400});
  const serialized=JSON.stringify(payload);if(serialized.length>100000)throw Object.assign(new Error('Setup draft too large'),{status:413});
- registry.db.prepare("INSERT INTO onboarding_drafts VALUES(?,?,?,?) ON CONFLICT(tenant_id) DO UPDATE SET step=excluded.step,payload=excluded.payload,updated_at=excluded.updated_at").run(owner.tenantId,step,serialized,new Date().toISOString());
+ registry.db.prepare("INSERT INTO onboarding_drafts(tenant_id,step,payload,updated_at) VALUES(?,?,?,?) ON CONFLICT(tenant_id) DO UPDATE SET step=excluded.step,payload=excluded.payload,updated_at=excluded.updated_at").run(owner.tenantId,step,serialized,new Date().toISOString());
  return {tenantId:owner.tenantId,step,saved:true};
 }
 export function loadOnboardingDraft(registry,session){

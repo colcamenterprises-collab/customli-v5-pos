@@ -129,7 +129,7 @@ export function modifierRoutes({db,p,method,b,user,res,send}){
   for(const id of ids)if(!db.prepare('SELECT id FROM modifier_groups WHERE id=? AND active=1').get(id))failure(400,'A modifier group is unavailable.');
   db.exec('BEGIN IMMEDIATE');
   try{db.prepare('DELETE FROM product_modifier_groups WHERE product_id=?').run(productId);
-   const insert=db.prepare('INSERT INTO product_modifier_groups VALUES(?,?)');
+   const insert=db.prepare('INSERT INTO product_modifier_groups(product_id,group_id) VALUES(?,?)');
    for(const id of ids)insert.run(productId,id);
    db.exec('COMMIT')
   }catch(e){db.exec('ROLLBACK');throw e}

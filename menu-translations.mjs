@@ -58,7 +58,7 @@ export function saveMenuTranslation(db,user,b,env=process.env){
   const prior=db.prepare('SELECT revision FROM menu_translations WHERE tenant_id=? AND location_id=? AND kind=? AND entity_id=? AND locale=?').get(...args);
   if((prior?.revision||0)!==b.revision||b.revision>=Number.MAX_SAFE_INTEGER)fail(409,'Translation changed. Refresh and try again.');
   const revision=b.revision+1;
-  db.prepare(`INSERT INTO menu_translations VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id,kind,entity_id,locale)
+  db.prepare(`INSERT INTO menu_translations(tenant_id,location_id,kind,entity_id,locale,source_name,translated_name,revision,updated_by,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,location_id,kind,entity_id,locale)
    DO UPDATE SET source_name=excluded.source_name,translated_name=excluded.translated_name,revision=excluded.revision,updated_by=excluded.updated_by,updated_at=excluded.updated_at`)
    .run(...args,entity.name,label,revision,user.id,new Date().toISOString());
   db.exec('COMMIT');return {kind:b.kind,id:b.id,locale:b.locale,sourceName:entity.name,label,revision};
