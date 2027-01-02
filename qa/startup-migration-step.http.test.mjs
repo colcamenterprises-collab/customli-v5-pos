@@ -55,4 +55,35 @@ try{
  const nodir=spawnSync(process.execPath,['scripts/migrate-pos.mjs'],{cwd:root,encoding:'utf8',env:{...process.env,V5_DATA_DIR:''}});
  assert.equal(nodir.status,2);
  console.log('PASS conflicting modes and missing V5_DATA_DIR are refused');
+
+ // 6. Audit tables that used to be created on the first request exist after the migration step,
+ // so a skip-migrations server can write staff password-reset and menu-layout audit rows.
+ const tables=(file,names)=>{const db=new DatabaseSync(file,{readOnly:true});try{return names.filter(n=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(n));}finally{db.close();}};
+ const audit=['staff_audit','menu_layout_audit'];
+ assert.deepEqual(tables(path.join(a,'pos.sqlite'),audit),audit,'migration step did not create audit tables');
+ const auditDb=new DatabaseSync(path.join(a,'pos.sqlite'));
+ auditDb.prepare('INSERT INTO staff_audit(id,actor_id,target_id,action,created_at,details) VALUES(?,?,?,?,?,?)').run('a1','actor','target','reset-password',new Date().toISOString(),'{}');
+ auditDb.prepare('INSERT INTO menu_layout_audit(id,actor_id,action,entity_id,details,created_at) VALUES(?,?,?,?,?,?)').run('m1','actor','layout','entity','{}',new Date().toISOString());
+ auditDb.close();
+ console.log('PASS migration step creates staff_audit and menu_layout_audit');
+
+ // 7. With kitchen printing configured, the migration step initializes the print cursor,
+ // and a skip-migrations server can then run the kitchen print worker.
+ const d=tmp();const kdsFile=path.join(d,'kds.sqlite');
+ const kds=new DatabaseSync(kdsFile);
+ kds.exec("CREATE TABLE events(seq INTEGER PRIMARY KEY,id TEXT,tenant_id TEXT,order_id TEXT,event_type TEXT,actor_id TEXT,device_id TEXT,occurred_at TEXT,data TEXT);CREATE TABLE orders(id TEXT PRIMARY KEY,source_order_id TEXT);INSERT INTO events VALUES(7,'e7','tenant-a','o','ready','w','d','2026-01-01T00:00:00.000Z','{}');");
+ kds.close();
+ const kenv={V5_PRINT_KDS_DB:kdsFile,V5_PRINT_KDS_TENANT:'tenant-a'};
+ const km=run(['scripts/migrate-pos.mjs'],{V5_DATA_DIR:d,...kenv});
+ assert.equal(km.status,0,km.stderr);
+ const pdb=new DatabaseSync(path.join(d,'pos.sqlite'),{readOnly:true});
+ const cursor=pdb.prepare('SELECT c.seq FROM print_kds_cursor c JOIN print_location l ON l.id=c.location_id').get();
+ pdb.close();
+ assert.equal(cursor?.seq,7,'migration step did not seed the kitchen print cursor');
+ const kserve=await serve(d,{V5_SKIP_STARTUP_MIGRATIONS:'1',...kenv});
+ assert.equal(kserve.ready,true,kserve.log());
+ await sleep(2500);
+ await kserve.stop();
+ assert.doesNotMatch(kserve.log(),/print_kds_cursor/,'skip-migrations server failed on the kitchen print cursor');
+ console.log('PASS migration step initializes the kitchen print cursor for skip-migrations serving');
 } finally { for(const d of dirs) rmSync(d,{recursive:true,force:true}); }

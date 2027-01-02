@@ -15,4 +15,4 @@ Test: qa/graceful-shutdown.http.test.mjs (in the release gate).
 
 ## Migration safety check
 
-scripts/migration-safety.py fails the release gate when runtime source adds a DROP TABLE, DROP COLUMN, RENAME TO/RENAME COLUMN or DROP INDEX/TRIGGER/VIEW that is not in qa/migration-safety-baseline.json. The baseline holds the four legacy rebuild statements in purchasing.mjs and reporting.mjs; max_count may not be exceeded. Destructive changes must use expand/contract across releases.
+scripts/migration-safety.py fails the release gate when runtime source adds a DROP TABLE, DROP COLUMN, RENAME TO/RENAME COLUMN or DROP INDEX/TRIGGER/VIEW that is not in qa/migration-safety-baseline.json. The baseline holds the four legacy rebuild statements in purchasing.mjs and reporting.mjs; max_count may not be exceeded. The check also detects these statements when SQL spans multiple source lines. Destructive changes must use expand/contract across releases.
