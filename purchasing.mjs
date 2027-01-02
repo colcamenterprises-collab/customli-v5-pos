@@ -16,7 +16,7 @@ const hasTable=(db,table)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type=
 const money=(value,field='purchase cost')=>{const raw=String(value??'').trim(),number=Number(raw);if(!/^\d+(?:\.\d{1,2})?$/.test(raw)||!Number.isFinite(number)||number>1e9)error(400,'Enter a valid '+field+'.');return Math.round(number*100)};
 const amount=(value,field)=>{if(!Number.isSafeInteger(value)||value<0||value>1e11)error(400,'Enter a valid '+field+'.');return value};
 const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data))};
-const audit=(db,user,type,id,action)=>db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,type,id,action,stamp());
+const audit=(db,user,type,id,action)=>db.prepare('INSERT INTO food_model_audit(id,actor_id,entity_type,entity_id,action,created_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,type,id,action,stamp());
 const columns={brand:"TEXT NOT NULL DEFAULT ''",supplier_id:'TEXT',supplier_sku:"TEXT NOT NULL DEFAULT ''",supplier_product_name:"TEXT NOT NULL DEFAULT ''",supplier_url:"TEXT NOT NULL DEFAULT ''",currency:"TEXT NOT NULL DEFAULT 'THB'",category_id:'TEXT',pack_type:"TEXT NOT NULL DEFAULT ''",units_per_pack:'REAL NOT NULL DEFAULT 1',each_quantity:'REAL NOT NULL DEFAULT 1',each_unit:"TEXT NOT NULL DEFAULT 'each'",equivalence_key:"TEXT NOT NULL DEFAULT ''",active:'INTEGER NOT NULL DEFAULT 1',notes:"TEXT NOT NULL DEFAULT ''",promotion:"TEXT NOT NULL DEFAULT ''",external_id:"TEXT NOT NULL DEFAULT ''",source_base_unit:"TEXT NOT NULL DEFAULT ''",source_unit_cost:"TEXT NOT NULL DEFAULT ''",last_updated:'TEXT'};
 const fixedPurchasingCategories=['Fresh Food','Frozen Food','Kitchen Supplies','Packaging','Shelf Items'];
 const canonicalCategoryKey=value=>String(value??'').trim().toLocaleLowerCase().replace(/[\s_-]+/g,' ');
@@ -93,7 +93,7 @@ export function migratePurchasing(db){
  // complete without generating default categories, including when an older binary rolls back.
  if(!db.prepare("SELECT 1 FROM purchasing_catalogue_meta WHERE key='defaults_seeded'").get()){
   db.exec('BEGIN IMMEDIATE');try{
-   db.prepare("INSERT INTO purchasing_catalogue_meta VALUES('defaults_seeded','1')").run();db.exec('COMMIT');
+   db.prepare("INSERT INTO purchasing_catalogue_meta(key,value) VALUES('defaults_seeded','1')").run();db.exec('COMMIT');
   }catch(e){db.exec('ROLLBACK');throw e}
  }
  db.prepare("UPDATE food_ingredients SET last_updated=substr(updated_at,1,10) WHERE last_updated IS NULL").run();
@@ -101,7 +101,7 @@ export function migratePurchasing(db){
 
 function history(db,user,id,before,after,effective,source){
  if(before===after)return;
- db.prepare('INSERT INTO purchasing_price_history VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),id,before,after,after-before,before===0?null:Math.round((after-before)/before*10000)/100,effective,stamp(),user.id,source);
+ db.prepare('INSERT INTO purchasing_price_history(id,item_id,previous_minor,new_minor,change_minor,change_percent,effective_date,recorded_at,actor_id,source) VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),id,before,after,after-before,before===0?null:Math.round((after-before)/before*10000)/100,effective,stamp(),user.id,source);
 }
 export function recordLegacyPriceChange(db,user,id,before,after){if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='purchasing_price_history'").get())history(db,user,id,before,after,stamp().slice(0,10),'legacy edit')}
 

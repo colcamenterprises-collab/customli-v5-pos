@@ -39,7 +39,7 @@ const costed=(db,recipe)=>{
  const margin=perServe!==null&&sell>0?Math.round((sell-perServe)/sell*10000)/100:null;
  return {...recipe,product:current,components,has_manual_lines:authoritative?.lines.some(l=>!l.item_id)||false,total_cost_minor:batch,cost_per_serve_minor:perServe,selling_price_minor:sell,estimated_gross_profit_minor:perServe!==null&&sell!==null?sell-perServe:null,estimated_food_cost_percent:perServe!==null&&sell>0?Math.round(perServe/sell*10000)/100:null,estimated_gross_margin_percent:margin,cost_status:calculated?'calculated':'incomplete'};
 };
-const audit=(db,user,entityType,id,action)=>db.prepare('INSERT INTO food_model_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,entityType,id,action,new Date().toISOString());
+const audit=(db,user,entityType,id,action)=>db.prepare('INSERT INTO food_model_audit(id,actor_id,entity_type,entity_id,action,created_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),user.id,entityType,id,action,new Date().toISOString());
 export function handleFoodModel(url,method,res,db,user,body){
  const path=url.pathname.replace(/^\/(?:v5|v5-test)\/api(?=\/|$)/,'');
  if(!path.startsWith('/food-model'))return false;
@@ -131,7 +131,7 @@ export function handleFoodModel(url,method,res,db,user,body){
  else db.prepare('INSERT INTO food_recipes(id,name,yield_quantity,packaging_cost_minor,waste_percent,target_price_minor,product_id,instructions,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(id,name,yieldQ,packaging,waste,target,product,instructions,now);
  db.prepare('DELETE FROM food_recipe_components WHERE recipe_id=?').run(id);
  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_cost_lines'").get())db.prepare('DELETE FROM recipe_cost_lines WHERE recipe_id=?').run(id);
- const ins=db.prepare('INSERT INTO food_recipe_components VALUES(?,?,?)');
+ const ins=db.prepare('INSERT INTO food_recipe_components(recipe_id,ingredient_id,quantity) VALUES(?,?,?)');
  for(const [ingredientId,amount] of resolved){ins.run(id,ingredientId,amount);if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_cost_lines'").get()){const unit=db.prepare('SELECT base_unit FROM food_ingredients WHERE id=?').get(ingredientId).base_unit;db.prepare("INSERT INTO recipe_cost_lines(id,recipe_id,item_id,line_type,quantity,unit_used,waste_percent) VALUES(?,?,?,'ingredient',?,?,0)").run(randomUUID(),id,ingredientId,amount,unit)}}
  audit(db,user,'recipe',id,method==='PATCH'?'updated':'created');
  db.exec('COMMIT');

@@ -48,7 +48,7 @@ export function seedProductPrices(db,productId,price){
  // New products start unpriced on partner channels, so an owner must explicitly set their partner prices.
 }
 const snapshot=db=>({channels:db.prepare('SELECT id,name,kind,active,is_default FROM sales_channels ORDER BY is_default DESC,name').all(),prices:db.prepare('SELECT channel_id,product_id,price_minor FROM channel_prices ORDER BY channel_id,product_id').all()});
-const audit=(db,channelId,productId,user,action,detail)=>db.prepare('INSERT INTO channel_price_audit VALUES(?,?,?,?,?,?,?)').run(randomUUID(),channelId,productId,user.id,action,JSON.stringify(detail),new Date().toISOString());
+const audit=(db,channelId,productId,user,action,detail)=>db.prepare('INSERT INTO channel_price_audit(id,channel_id,product_id,actor_id,action,detail,created_at) VALUES(?,?,?,?,?,?,?)').run(randomUUID(),channelId,productId,user.id,action,JSON.stringify(detail),new Date().toISOString());
 export function salesChannelRoute({db,p,method,b,user,res,send}){
  if(p==='/sales-channels'&&method==='GET')return send(res,200,db.prepare('SELECT id,name,kind,active,is_default FROM sales_channels WHERE active=1 OR ?=1 ORDER BY is_default DESC,name').all(user.role==='Owner'?1:0));
  if(p==='/sales-channels/prices'&&method==='GET')return send(res,200,snapshot(db));

@@ -142,7 +142,7 @@ function importMembers(db,tenant,b,commit){
   const p=importPlan(db,tenant,b);if(!p.canCommit)bad(409,'Resolve every invalid or duplicate row and preview again');
   const insert=db.prepare('INSERT INTO membership_members(id,tenant_id,card_code,first_name,mobile,email,registered_at,consent_at,source_key) VALUES(?,?,?,?,?,?,?,NULL,?)');
   for(const c of p.normalized)insert.run(randomUUID(),tenant,cardCode(),c.firstName,c.mobile,c.email,now(),'owner-csv');
-  db.prepare('INSERT INTO membership_imports VALUES(?,?,?,?)').run(tenant,hash,p.ready,now());
+  db.prepare('INSERT INTO membership_imports(tenant_id,preview_hash,imported,created_at) VALUES(?,?,?,?)').run(tenant,hash,p.ready,now());
   db.exec('COMMIT');return {imported:p.ready,replayed:false}
  }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
 }
@@ -164,7 +164,7 @@ export function membershipRoute({db,p,method,b,url,user,res,send}){
   if(method==='PUT'){
    if(b.enabled===true&&!available(tenant))bad(409,'Membership rollout is not available');
    const s=settings(db,tenant),token=s?.registration_token||randomBytes(24).toString('base64url');
-   db.prepare('INSERT INTO membership_settings VALUES(?,?,?,?) ON CONFLICT(tenant_id) DO UPDATE SET enabled=excluded.enabled,registration_enabled=excluded.registration_enabled').run(tenant,b.enabled===true?1:0,b.enabled===true&&b.registrationEnabled===true?1:0,token);
+   db.prepare('INSERT INTO membership_settings(tenant_id,enabled,registration_enabled,registration_token) VALUES(?,?,?,?) ON CONFLICT(tenant_id) DO UPDATE SET enabled=excluded.enabled,registration_enabled=excluded.registration_enabled').run(tenant,b.enabled===true?1:0,b.enabled===true&&b.registrationEnabled===true?1:0,token);
    return send(res,200,{available:available(tenant),enabled:b.enabled===true,registrationEnabled:b.enabled===true&&b.registrationEnabled===true,registrationToken:token});
   }
  }

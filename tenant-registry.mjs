@@ -15,10 +15,10 @@ export class TenantRegistry{
   const tenantDb=new DatabaseSync(path.join(dir,'pos.sqlite'));
   try{
    tenantDb.exec("PRAGMA foreign_keys=ON;CREATE TABLE users(id TEXT PRIMARY KEY,username TEXT UNIQUE NOT NULL,role TEXT NOT NULL,salt TEXT NOT NULL,password_hash TEXT NOT NULL,active INTEGER DEFAULT 1);CREATE TABLE restaurant_identity(id TEXT PRIMARY KEY,name TEXT NOT NULL,timezone TEXT NOT NULL,currency TEXT NOT NULL);");
-   tenantDb.prepare('INSERT INTO users VALUES(?,?,?,?,?,1)').run(randomUUID(),mail,'Owner',salt,hash);
-   tenantDb.prepare('INSERT INTO restaurant_identity VALUES(?,?,?,?)').run(id,name,timezone,currency);
+   tenantDb.prepare('INSERT INTO users(id,username,role,salt,password_hash,active) VALUES(?,?,?,?,?,1)').run(randomUUID(),mail,'Owner',salt,hash);
+   tenantDb.prepare('INSERT INTO restaurant_identity(id,name,timezone,currency) VALUES(?,?,?,?)').run(id,name,timezone,currency);
    this.db.exec('BEGIN IMMEDIATE');
-   try{this.db.prepare('INSERT INTO tenants VALUES(?,?,?,?,?)').run(id,name,slug,now,'provisioning');this.db.prepare('INSERT INTO accounts VALUES(?,?,?,?,?,?)').run(randomUUID(),id,mail,salt,hash,now);this.db.exec('COMMIT')}
+   try{this.db.prepare('INSERT INTO tenants(id,name,slug,created_at,status) VALUES(?,?,?,?,?)').run(id,name,slug,now,'provisioning');this.db.prepare('INSERT INTO accounts(id,tenant_id,email,salt,password_hash,created_at) VALUES(?,?,?,?,?,?)').run(randomUUID(),id,mail,salt,hash,now);this.db.exec('COMMIT')}
    catch(e){this.db.exec('ROLLBACK');throw e}
   }finally{tenantDb.close()}
   return {tenantId:id,slug,restaurantName:name,status:'provisioning'};

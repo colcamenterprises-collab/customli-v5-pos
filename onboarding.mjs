@@ -194,7 +194,7 @@ export function handleOnboarding({ db, p, method, b, user, res, send }) {
           ON CONFLICT(id) DO UPDATE SET profile_json=excluded.profile_json,updated_at=excluded.updated_at,approved_by=excluded.approved_by`)
           .run(profile.organizationId, profile.locationId, JSON.stringify(profile), profile.source, new Date().toISOString(), user.id);
         const templates = updateBlankReceiptTemplates(db, profile, 'onboarding:' + user.id);
-        db.prepare('INSERT INTO restaurant_setup_events VALUES(?,?,?,?,?,?)')
+        db.prepare('INSERT INTO restaurant_setup_events(id,organization_id,actor_id,action,occurred_at,details) VALUES(?,?,?,?,?,?)')
           .run(randomUUID(), profile.organizationId, user.id, 'website_intake_approved', new Date().toISOString(),
             JSON.stringify({ sourceVersion: profile.sourceVersion, templatesUpdated: templates }));
       }

@@ -64,7 +64,7 @@ export function migratePrint(db){db.exec(`
  CREATE TRIGGER IF NOT EXISTS print_snapshot_immutable BEFORE UPDATE OF snapshot,content_hash,batch_id,order_id,revision,printer_id,purpose,location_id ON print_jobs BEGIN SELECT RAISE(ABORT,'Print snapshot is immutable'); END;
  CREATE TRIGGER IF NOT EXISTS template_version_immutable BEFORE UPDATE ON receipt_template_versions BEGIN SELECT RAISE(ABORT,'Template version is immutable'); END;
  `);
- if(!db.prepare('SELECT id FROM print_location').get())db.prepare('INSERT INTO print_location VALUES(?)').run(randomUUID());
+ if(!db.prepare('SELECT id FROM print_location').get())db.prepare('INSERT INTO print_location(id) VALUES(?)').run(randomUUID());
  const loc=location(db);for(const purpose of purposes)if(!db.prepare('SELECT id FROM receipt_templates WHERE location_id=? AND purpose=?').get(loc,purpose)){const id=randomUUID(),t=defaults(purpose);db.prepare('INSERT INTO receipt_templates(id,location_id,purpose,name,version) VALUES(?,?,?,?,1)').run(id,loc,purpose,t.name);db.prepare('INSERT INTO receipt_template_versions(template_id,version,location_id,config,actor_id,created_at) VALUES(?,?,?,?,?,?)').run(id,1,loc,JSON.stringify(t),'system',now());}
 }
 export const location=db=>db.prepare('SELECT id FROM print_location').get().id;
@@ -130,7 +130,7 @@ export function resolvePacking(db,order){
  return {revision:1,lines,units:packingUnits(lines)};
 }
 export function packingUnits(lines){const units=[];for(const line of lines)for(const c of line.components){if(!Number.isSafeInteger(c.quantity)||c.quantity<1||c.quantity>3000)fail(400,'Invalid packing quantity.');const count=line.mode==='combined'?1:c.quantity;for(let i=0;i<count;i++)units.push({id:c.id+':'+i,lineId:line.lineId,componentId:c.id,name:c.name,quantity:line.mode==='combined'?c.quantity:1,parent:line.name,modifiers:line.modifiers,instructions:line.instructions,sku:c.sku,station:c.station||''});}if(units.length>1000)fail(400,'This order has too many separate packages.');return units;}
-export function snapshotPacking(db,order){const packing=resolvePacking(db,order);db.prepare('INSERT OR IGNORE INTO order_packing_snapshots VALUES(?,?,?)').run(order.id,location(db),JSON.stringify(packing));return packing;}
+export function snapshotPacking(db,order){const packing=resolvePacking(db,order);db.prepare('INSERT OR IGNORE INTO order_packing_snapshots(order_id,location_id,snapshot) VALUES(?,?,?)').run(order.id,location(db),JSON.stringify(packing));return packing;}
 export const sampleOrder=()=>({id:'preview',receipt_number:'SAMPLE',created_at:now(),status:'paid',payment_method:'QR',channel_id:'in-store',mode:'Takeaway',subtotal:30000,tax:0,total:30000,discount_total:0,refund_total:0,items:[{id:'sample-burger',product_id:'sample',name:'Double Burger / ดับเบิลเบอร์เกอร์',price:12000,quantity:2,modifiers:[{name:'No onion',quantity:1}],instructions:'Sauce on the side'},{id:'sample-fries',product_id:'fries',name:'French fries',price:6000,quantity:1,modifiers:[]}]});
 export function simplePacking(order){const lines=order.items.map(x=>({lineId:x.id,name:x.name,quantity:x.quantity,mode:'separate',components:[{id:x.id+':main',sku:x.product_id,name:x.name,quantity:x.quantity}],modifiers:x.modifiers||[],instructions:x.instructions||''}));return {revision:1,lines,units:packingUnits(lines)};}
 export function createDocuments(order,template,packing,meta={}){

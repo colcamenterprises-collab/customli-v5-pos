@@ -188,7 +188,7 @@ export function handleExpenses({db,p,url,method,b,user,res,send}) {
   const category=b.classification==='business'?requireCategory(b.category):'';
   db.exec('BEGIN IMMEDIATE');
   try{
-   db.prepare(`INSERT INTO shift_expense_reviews VALUES(?,?,?,?,?)
+   db.prepare(`INSERT INTO shift_expense_reviews(movement_id,classification,category,reviewed_by,reviewed_at) VALUES(?,?,?,?,?)
     ON CONFLICT(movement_id) DO UPDATE SET classification=excluded.classification,category=excluded.category,
     reviewed_by=excluded.reviewed_by,reviewed_at=excluded.reviewed_at`)
     .run(row.id,b.classification,category,user.id,new Date().toISOString());
@@ -215,7 +215,7 @@ export function handleExpenses({db,p,url,method,b,user,res,send}) {
   let inserted=0,duplicates=0;
   db.exec('BEGIN IMMEDIATE');
   try{
-   db.prepare('INSERT INTO expense_bank_batches VALUES(?,?,?,?)').run(batchId,filename,new Date().toISOString(),user.id);
+   db.prepare('INSERT INTO expense_bank_batches(id,filename,created_at,created_by) VALUES(?,?,?,?)').run(batchId,filename,new Date().toISOString(),user.id);
    const stmt=db.prepare(`INSERT OR IGNORE INTO expense_bank_transactions
      (id,batch_id,posted_date,description,amount_minor,direction,reference,occurrence_index,fingerprint,
      supplier,category,purpose,classification) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
@@ -268,7 +268,7 @@ export function handleExpenses({db,p,url,method,b,user,res,send}) {
    if(expenseId&&b.learnRule){
     const match=text(b.matchText||supplier,100).toLowerCase();
     if(match.length>=3)
-     db.prepare(`INSERT INTO expense_supplier_rules VALUES(?,?,?,?,?,?,?)
+     db.prepare(`INSERT INTO expense_supplier_rules(id,match_text,supplier,category,purpose,created_by,updated_at) VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(match_text) DO UPDATE SET supplier=excluded.supplier,category=excluded.category,
       purpose=excluded.purpose,created_by=excluded.created_by,updated_at=excluded.updated_at`)
       .run(randomUUID(),match,supplier,category,description,user.id,new Date().toISOString());

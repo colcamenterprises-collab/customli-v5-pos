@@ -83,7 +83,7 @@ export function handleDailyFormVisibility(db,user,s,method,body,{env=process.env
   const items=[...prior.items].sort((a,b)=>a[0].localeCompare(b[0])),categories=[...prior.categories].sort((a,b)=>a[0].localeCompare(b[0])),membership=source.membership;
   const revision=prior.revision+1,effectiveAt=clock().toISOString(),action=body.kind;
   const version=digest({tenantId:s.tenant,locationId:s.location,revision,effectiveAt,items,categories,membership,actorId:user.id,action});
-  db.prepare('INSERT INTO daily_form_visibility_revisions VALUES(?,?,?,?,?,?,?,?,?,?)').run(s.tenant,s.location,revision,effectiveAt,JSON.stringify(items),JSON.stringify(categories),JSON.stringify(membership),version,user.id,action);
+  db.prepare('INSERT INTO daily_form_visibility_revisions(tenant_id,location_id,revision,effective_at,item_preferences_json,category_preferences_json,membership_json,version,actor_id,action) VALUES(?,?,?,?,?,?,?,?,?,?)').run(s.tenant,s.location,revision,effectiveAt,JSON.stringify(items),JSON.stringify(categories),JSON.stringify(membership),version,user.id,action);
   const result={...projection(db,s),writeEnabled:true};db.exec('COMMIT');return result;
  }catch(e){db.exec('ROLLBACK');throw e;}
 }

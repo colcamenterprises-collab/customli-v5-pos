@@ -48,7 +48,7 @@ export function approveProspectiveCost({db,user,env=process.env,body,clock=Date.
   });
   const priceByItem=new Map();for(const l of lines){const prev=priceByItem.get(l.ingredientId);if(prev!==undefined&&Math.abs(prev-l.evidence.unitCostMinor)>1e-9)fail(409,'One ingredient has conflicting approved receipt prices. Choose a consistent cost source.');priceByItem.set(l.ingredientId,l.evidence.unitCostMinor);}
   initialize(db);const newId=randomUUID(),at=new Date(clock()).toISOString();
-  db.prepare('INSERT INTO verified_recipe_cost_revisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(newId,s.tenantId,s.locationId,b.recipeId,b.expectedRevision+1,id.hash,preview.fingerprint,user.id,at,b.reason,preview.prospectiveBatchCostMinor,preview.prospectiveCostPerServeMinor,JSON.stringify(lines));
+  db.prepare('INSERT INTO verified_recipe_cost_revisions(id,tenant_id,location_id,recipe_id,revision,recipe_fingerprint,preview_fingerprint,actor_id,approved_at,reason,batch_cost_minor,per_serve_cost_minor,lines_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(newId,s.tenantId,s.locationId,b.recipeId,b.expectedRevision+1,id.hash,preview.fingerprint,user.id,at,b.reason,preview.prospectiveBatchCostMinor,preview.prospectiveCostPerServeMinor,JSON.stringify(lines));
   const approved=current(db,s,b.recipeId);db.exec('COMMIT');return view(approved);
  }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e}
 }
