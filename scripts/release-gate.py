@@ -30,8 +30,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  _dspec=importlib.util.spec_from_file_location('release_gate_discovery',ROOT/'scripts/release-gate-discovery.py')
  _dmod=importlib.util.module_from_spec(_dspec);_dspec.loader.exec_module(_dmod)
  for _auto_test in _dmod.plan_discovered_tests(ROOT):
-  if _auto_test.endswith('.test.py'): run('python3', _auto_test)
-  else: run('node', '--test', _auto_test)
+  run(*_dmod.discovered_test_command(ROOT, _auto_test))
  run('node','qa/css-contract.mjs')
  run('npm','run','build');run('node','node_modules/vite/bin/vite.js','build','--base=/v5-test/','--outDir','test-dist',env={**os.environ,'VITE_API_BASE':'/v5-test/api'})
  tested=state()

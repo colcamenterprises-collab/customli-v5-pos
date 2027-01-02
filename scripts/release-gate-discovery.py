@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Discover all POS test files and enforce a fail-closed, non-growing quarantine manifest."""
 from __future__ import annotations
-import json, pathlib, re, subprocess
+import ast, json, pathlib, re, subprocess
 
 TEST_RE = re.compile(r'(?:^|/)(?:[^/]+\.(?:test|e2e|http|integration)\.(?:mjs|js|py|cjs)|test_[^/]+\.py)$')
 
@@ -67,6 +67,46 @@ def plan_discovered_tests(root: pathlib.Path) -> list[str]:
     if unaccounted:
         raise SystemExit('BLOCKED: un-gated integration/e2e test files not in release-gate.py or qa/test-quarantine.json: ' + ', '.join(unaccounted))
     return auto_run
+
+
+
+# unittest's module loader cannot import filenames containing hyphens.
+# Load those files by path, using the same unittest framework.
+UNITTEST_BY_PATH = (
+    "import importlib.util, pathlib, sys, unittest\n"
+    "p = pathlib.Path(sys.argv[1]).resolve()\n"
+    "sys.path.insert(0, str(p.parent))\n"
+    "spec = importlib.util.spec_from_file_location(p.name[:-3], p)\n"
+    "m = importlib.util.module_from_spec(spec)\n"
+    "sys.modules[spec.name] = m\n"
+    "spec.loader.exec_module(m)\n"
+    "suite = unittest.defaultTestLoader.loadTestsFromModule(m)\n"
+    "if suite.countTestCases() == 0:\n"
+    "    raise SystemExit('BLOCKED: no tests found in ' + str(p))\n"
+    "result = unittest.TextTestRunner().run(suite)\n"
+    "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
+)
+
+
+def discovered_test_command(root: pathlib.Path, test: str) -> tuple[str, ...]:
+    path = pathlib.PurePosixPath(test)
+    if path.suffix == '.py':
+        tree = ast.parse((root / test).read_text(encoding='utf-8'), filename=test)
+        uses_pytest = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(a.name.split('.')[0] == 'pytest' for a in node.names):
+                uses_pytest = True
+            elif isinstance(node, ast.ImportFrom) and (node.module or '').split('.')[0] == 'pytest':
+                uses_pytest = True
+        if uses_pytest:
+            return ('python3', '-m', 'pytest', '-q', test)
+        if path.name[:-3].isidentifier():
+            # Discovery starts in the test's directory, preserving sibling imports.
+            return ('python3', '-m', 'unittest', 'discover', '-s', str(path.parent), '-p', path.name)
+        return ('python3', '-c', UNITTEST_BY_PATH, test)
+    if path.suffix in ('.mjs', '.js', '.cjs'):
+        return ('node', '--test', test)
+    raise SystemExit(f'BLOCKED: no test runner for discovered file: {test}')
 
 
 if __name__ == '__main__':

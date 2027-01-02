@@ -1,4 +1,4 @@
-import json, pathlib, subprocess, tempfile, unittest, importlib.util
+import ast, json, pathlib, subprocess, tempfile, unittest, importlib.util
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('release_gate_discovery', ROOT / 'scripts/release-gate-discovery.py')
@@ -47,6 +47,55 @@ class ReleaseGateDiscoveryTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 mod.plan_discovered_tests(p)
             self.assertIn('un-gated integration/e2e', str(ctx.exception))
+
+    def test_discovered_python_files_use_python_runner(self):
+        expected = {
+            'qa/test_android_bootstrap.py': ('python3', '-m', 'unittest', 'discover', '-s', 'qa', '-p', 'test_android_bootstrap.py'),
+            'scripts/test_verify_fallback_package_tar.py': ('python3', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_verify_fallback_package_tar.py'),
+        }
+        for f, command in expected.items():
+            self.assertEqual(mod.discovered_test_command(ROOT, f), command)
+        for f in mod.plan_discovered_tests(ROOT):
+            command = mod.discovered_test_command(ROOT, f)
+            self.assertEqual(command[0], 'python3' if f.endswith('.py') else 'node', f)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            (p / 'qa').mkdir()
+            content = (
+                'import unittest\n'
+                'class T(unittest.TestCase):\n'
+                ' def test_ok(self): self.assertTrue(True)\n'
+            )
+            for f in ('qa/plain.test.py', 'qa/hyphen-name.test.py', 'qa/test_sample.py'):
+                (p / f).write_text(content)
+                command = mod.discovered_test_command(p, f)
+                self.assertEqual(command[0], 'python3')
+                result = subprocess.run(command, cwd=p, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('Ran 1 test', result.stderr)
+                (p / f).write_text(content.replace('assertTrue(True)', 'assertTrue(False)'))
+                result = subprocess.run(command, cwd=p, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, 'failing Python test must fail the gate')
+            (p / 'qa/test_pytest_style.py').write_text('import pytest\ndef test_ok(): pass\n')
+            self.assertEqual(mod.discovered_test_command(p, 'qa/test_pytest_style.py'),
+                             ('python3', '-m', 'pytest', '-q', 'qa/test_pytest_style.py'))
+
+        for f in ('qa/example.test.mjs', 'qa/example.test.js', 'qa/example.test.cjs'):
+            self.assertEqual(mod.discovered_test_command(ROOT, f), ('node', '--test', f))
+        with self.assertRaises(SystemExit):
+            mod.discovered_test_command(ROOT, 'qa/example.txt')
+
+        # Execute the actual dispatch loop from the release gate.
+        tree = ast.parse((ROOT / 'scripts/release-gate.py').read_text(encoding='utf-8'))
+        loops = [n for n in ast.walk(tree) if isinstance(n, ast.For)
+                 and isinstance(n.target, ast.Name) and n.target.id == '_auto_test']
+        self.assertEqual(len(loops), 1)
+        calls = []
+        namespace = {'ROOT': ROOT, '_dmod': mod, 'run': lambda *args: calls.append(args)}
+        exec(compile(ast.Module(body=loops, type_ignores=[]), 'scripts/release-gate.py', 'exec'), namespace)
+        self.assertEqual(calls, [mod.discovered_test_command(ROOT, f) for f in mod.plan_discovered_tests(ROOT)])
+        self.assertIn(expected['qa/test_android_bootstrap.py'], calls)
 
 if __name__ == '__main__':
     unittest.main()
