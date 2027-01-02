@@ -4,19 +4,19 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-permissions:
-  contents: read
-  statuses: write
+permissions: {}
 jobs:
   visual-and-regression:
     name: POS release gate
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           cache: npm
@@ -42,19 +42,52 @@ jobs:
           fi
           find release-package/node_modules -type d -name .bin -prune -exec rm -rf {} +
           (cd release-package && find . -mindepth 1 -printf '%P\0' | tar --no-recursion -czf ../pos-test-release.tar.gz --null -T -)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: pos-test-release-${{ github.run_attempt }}
           path: pos-test-release.tar.gz
           if-no-files-found: error
           retention-days: 3
-      - run: python3 scripts/publish-release-check.py
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: pos-release-evidence
           path: qa/release-results/
           retention-days: 14
+
+  publish-status:
+    name: Publish POS release guard status
+    needs: [visual-and-regression]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: pos-release-evidence
+          path: qa/release-results
+      - name: Verify attestation and publish commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          att = json.loads(pathlib.Path('qa/release-results/attestation.json').read_text(encoding='utf-8'))
+          expected = os.environ['EXPECTED_SHA']
+          if att.get('status') != 'PASS' or att.get('state', {}).get('commit') != expected:
+              raise SystemExit('BLOCKED: attestation status/commit mismatch')
+          payload = {
+              'state': 'success',
+              'context': 'POS release guard',
+              'description': 'Exact source/builds passed visual and backend release checks'
+          }
+          subprocess.run(
+              ['gh', 'api', '--method', 'POST', f'repos/colcamenterprises-collab/customli-v5-pos/statuses/{expected}', '--input', '-'],
+              input=json.dumps(payload), text=True, check=True, stdout=subprocess.DEVNULL
+          )
+          print('Published POS release guard PASS for ' + expected)
+          PY
