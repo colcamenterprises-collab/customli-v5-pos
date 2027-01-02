@@ -13,7 +13,7 @@ Usage:
   python3 scripts/migration-safety.py --list     # print current findings
 """
 from __future__ import annotations
-import argparse, hashlib, json, pathlib, re, subprocess, sys
+import argparse, bisect, hashlib, json, pathlib, re, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BASELINE = ROOT / 'qa/migration-safety-baseline.json'
@@ -41,6 +41,20 @@ def runtime_sources(root: pathlib.Path) -> list[str]:
     return sorted(out)
 
 
+# Whole-source variants also catch SQL split across source lines. Keep the
+# line-based patterns above unchanged so existing baseline fingerprints stay valid.
+MULTILINE_PATTERNS = {
+    'drop-table': [RULES['drop-table']],
+    'drop-column': [
+        re.compile(r'\bDROP\s+COLUMN\b', re.I),
+        re.compile(r'\bALTER\s+TABLE\b(?:(?!\bALTER\s+TABLE\b)[^;])*?\bDROP\b', re.I),
+    ],
+    'rename': [RULES['rename']],
+    'drop-schema-object': [RULES['drop-schema-object']],
+}
+DROP_WORD = re.compile(r'\bDROP\b', re.I)
+
+
 def normalise(line: str) -> str:
     return re.sub(r'\s+', ' ', line.strip())
 
@@ -52,10 +66,55 @@ def fingerprint(path: str, rule: str, line: str) -> str:
 def scan(root: pathlib.Path) -> list[dict]:
     findings = []
     for f in runtime_sources(root):
-        for number, line in enumerate((root / f).read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+        source = (root / f).read_text(encoding='utf-8', errors='replace')
+        chunks = source.splitlines(keepends=True)
+        lines = [chunk.splitlines()[0] for chunk in chunks]
+        offsets = [0]
+        for chunk in chunks:
+            offsets.append(offsets[-1] + len(chunk))
+
+        def line_index(offset: int) -> int:
+            return bisect.bisect_right(offsets, offset) - 1
+
+        def anchor(rule: str, match: re.Match, offset: int = 0) -> int:
+            # Both drop-column alternatives identify the same operation by DROP.
+            if rule == 'drop-column':
+                return offset + DROP_WORD.search(source, offset + match.start(), offset + match.end()).start()
+            return offset + match.start()
+
+        file_findings = []
+        detected = set()
+        for index, line in enumerate(lines):
             for rule, pattern in RULES.items():
-                if pattern.search(line):
-                    findings.append({'file': f, 'line': number, 'rule': rule, 'id': fingerprint(f, rule, line), 'text': normalise(line)[:200]})
+                matches = list(pattern.finditer(line))
+                if matches:
+                    file_findings.append((index, list(RULES).index(rule), len(file_findings), {
+                        'file': f, 'line': index + 1, 'rule': rule,
+                        'id': fingerprint(f, rule, line), 'text': normalise(line)[:200]}))
+                    for m in matches:
+                        if rule == 'drop-column':
+                            # Preserve the single-line behaviour: every DROP in a
+                            # matched span on this line belongs to that finding.
+                            for d in DROP_WORD.finditer(line, m.start(), m.end()):
+                                detected.add((rule, offsets[index] + d.start()))
+                        else:
+                            detected.add((rule, offsets[index] + m.start()))
+
+        for rule, patterns in MULTILINE_PATTERNS.items():
+            for pattern in patterns:
+                for m in pattern.finditer(source):
+                    first, last = line_index(m.start()), line_index(m.end() - 1)
+                    if first == last:
+                        continue
+                    key = (rule, anchor(rule, m))
+                    if key in detected:
+                        continue
+                    detected.add(key)
+                    text = normalise(' '.join(lines[first:last + 1]))
+                    file_findings.append((first, list(RULES).index(rule), len(file_findings), {
+                        'file': f, 'line': first + 1, 'rule': rule,
+                        'id': fingerprint(f, rule, text), 'text': text[:200]}))
+        findings.extend(item[3] for item in sorted(file_findings, key=lambda item: item[:3]))
     return findings
 
 
