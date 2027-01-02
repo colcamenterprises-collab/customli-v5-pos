@@ -93,6 +93,7 @@ with open(pathlib.Path(git('rev-parse','--git-path','v5-release-gate.lock')),'w'
  run('python3','scripts/migration-safety.py')
  run('node','qa/startup-migration-step.http.test.mjs')
  run('python3','scripts/explicit-columns-check.py')
+ run('node','qa/previous-release-db-compat.e2e.mjs')
  # Two processes of this exact source over disposable tenant-isolated DBs; not mixed-binary deployment proof.
  run('node','qa/zero-disruption-rolling.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT),'QA_AUDIT_ONLY':'0'})
  run('node','qa/one-writer-handoff.e2e.mjs',env={**os.environ,'QA_OLD_RUNTIME':str(ROOT),'QA_NEW_RUNTIME':str(ROOT)})
