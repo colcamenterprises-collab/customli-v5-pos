@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "max_count": 4,
+  "note": "Reviewed destructive schema statements already present in POS runtime source. max_count may only go down. Each entry is keyed by a fingerprint of file, rule and normalised statement text.",
+  "allowed": {
+    "4d1ad26a4d89b446": {"file": "purchasing.mjs", "reason": "Legacy one-time rebuild of food_ingredients to drop a global UNIQUE on name; copies every row and keeps IDs. Runs only when the legacy definition is detected. Pre-existing; must not be copied for new migrations."},
+    "96cdeabe8aa4f1d7": {"file": "purchasing.mjs", "reason": "Rename step of the same legacy food_ingredients rebuild."},
+    "40eacfa3d73903e6": {"file": "reporting.mjs", "reason": "Legacy one-time rebuild of users to add the Owner role to the CHECK constraint; copies every row. Pre-existing; must not be copied for new migrations."},
+    "e5afc10d0151ef90": {"file": "reporting.mjs", "reason": "Rename step of the same legacy users rebuild."}
+  }
+}

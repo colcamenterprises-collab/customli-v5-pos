@@ -38,9 +38,17 @@ export function createRuntimeDrain({enabled=false, onDrain=()=>{}}={}){
    onDrain();
    return result;
  }
- function installSignals(server){
+  // onDrained (optional) lets the owner exit once admitted work has finished.
+  // deadlineMs bounds the wait so a stuck handler cannot hold a stop past systemd's TimeoutStopSec.
+  function installSignals(server,{onDrained=null,deadlineMs=20000,onDeadline=()=>{}}={}){
    if(!enabled)return;
-   const shutdown=()=>{void begin(server);};
+   let stopping=false, finished=false;
+   const shutdown=()=>{
+    if(stopping)return;stopping=true;
+    let timer=null;
+    if(onDrained&&deadlineMs>0){timer=setTimeout(()=>{onDeadline();if(!finished){finished=true;onDrained('deadline');}},deadlineMs);timer.unref?.();}
+    begin(server).then(()=>{if(timer)clearTimeout(timer);if(onDrained&&!finished){finished=true;onDrained('drained');}});
+   };
    process.on('SIGTERM',shutdown);process.on('SIGINT',shutdown);
  }
  return {wrap,periodic,begin,installSignals,state:()=>({draining,active,listenerClosed})};
